@@ -640,6 +640,98 @@ fn evaluate_method_calls_operators_and_conditions() {
     std::fs::remove_dir_all(&dir).ok();
 }
 
+const CONDITIONAL_JAVA: &str = r#"package demo;
+
+public class Cond {
+    static class P { double d = 7.5; }
+    static class Base { int v = 2; }
+    static class Derived extends Base { double v = 2.0; }
+
+    static double pick(String s) { return 2.0; }
+    static int pick(int i) { return 2; }
+
+    public static void main(String[] args) {
+        Integer boxed = 4;
+        char c = 'a';
+        final int k = 3;
+        int n = 70000;
+        P loaded = new P();
+        P p = null;
+        Derived d = new Derived();
+        Base b = d;
+        System.out.println("stop");
+    }
+}
+"#;
+
+/// 条件表达式两支都是数值时，类型是二元数值提升的结果（JLS 15.25），不是被选中那一支的类型。
+#[test]
+fn evaluate_conditional_applies_numeric_promotion() {
+    let jdk = require_jdk!();
+    let dir = temp_dir("conditional");
+    let source = dir.join("src/demo/Cond.java");
+    write(&source, CONDITIONAL_JAVA);
+    let out = dir.join("out");
+    javac(&jdk, &out, &[&source]);
+
+    let mut client = Client::start();
+    client.request(
+        "launch",
+        json!({
+            "mainClass": "demo.Cond",
+            "projectRoot": dir,
+            "classPaths": [out],
+            "javaExec": java(&jdk),
+        }),
+    );
+    client.wait_event("initialized");
+    client.request(
+        "setBreakpoints",
+        json!({"source": {"path": source}, "breakpoints": [{"line": 20}]}),
+    );
+    client.request("configurationDone", json!({}));
+    let thread = client.wait_stopped("breakpoint");
+    let (frame, _, line, _) = client.top_frame(thread);
+    assert_eq!(line, 20);
+
+    for (expression, expected) in [
+        ("(true ? 3 : 2.0) / 2", "1.5"),
+        ("(true ? 1 : 2L) << 32", "4294967296"),
+        ("(false ? 1 : 2L) << 32", "8589934592"),
+        // byte / short / char 配上装得下的 int 常量表达式：结果是 char；装不下的是 int
+        ("true ? 'a' : 0", "'a'"),
+        ("false ? 1 : 'a'", "'a'"),
+        ("\"\" + (true ? 'a' : 1 + 2)", "\"a\""),
+        ("\"\" + (true ? 'a' : +0)", "\"a\""),
+        ("\"\" + (true ? 'a' : (true ? 1 : 2))", "\"a\""),
+        ("true ? 'a' : 70000", "97"),
+        // 不知道那个 int 是不是常量（`k` 是常量变量）：不猜，保留被选的值
+        ("\"\" + (true ? 'a' : k)", "\"a\""),
+        // 没被选中的那一支不求值（这里会 NullPointerException），类型照样参与提升
+        // （类型要从已加载的类里查，所以上面让 `P` 先加载）
+        ("p == null ? 1 : p.d", "1.0"),
+        ("boxed != null ? boxed : 2.5", "4.0"),
+        // 字段按表达式的静态类型：`b` 是 `Base`（`int v`），运行时的 `Derived` 另有 `double v`
+        ("(true ? 3 : b.v) / 2", "1"),
+        ("(true ? 3 : ((Base) d).v) / 2", "1"),
+        ("(true ? 3 : d.v) / 2", "1.5"),
+        // 内层类型拿不准（`'a'` 配非常量的 `n`）：外层不能把它当成确定的类型
+        ("\"\" + (true ? 65 : (true ? 'a' : n))", "\"65\""),
+        // 没被选中的那一支是方法调用：不提升，和以前一样
+        ("(true ? 3 : pick(1)) / 2", "1"),
+        // 两支同类型时不变
+        ("true ? 1 : 2", "1"),
+        ("true ? \"a\" : \"b\"", "\"a\""),
+    ] {
+        assert_eq!(client.evaluate(frame, expression), expected, "{expression}");
+    }
+
+    client.request("continue", json!({"threadId": thread}));
+    client.wait_event("terminated");
+    client.finish();
+    std::fs::remove_dir_all(&dir).ok();
+}
+
 #[test]
 fn launch_maven_project_without_class_paths() {
     let jdk = require_jdk!();

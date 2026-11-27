@@ -142,6 +142,39 @@ fn no_field_value() -> &'static str {
     trs!("JVM 没有返回字段值", "The JVM returned no field value")
 }
 
+/// 声明的类型（签名）的数值类型：基本类型，或者包装类拆箱后的类型。
+fn signature_numeric_tag(signature: &str) -> Option<u8> {
+    let tag = if signature.len() == 1 {
+        signature.bytes().next()
+    } else {
+        eval::unboxed_tag(signature)
+    };
+    tag.filter(|tag| matches!(tag, b'B' | b'S' | b'C' | b'I' | b'J' | b'F' | b'D'))
+}
+
+/// `expr` 是常量表达式吗。
+/// shortcut: 只认全由字面量、括号、一元和二元运算、条件、基本类型转换组成的；常量变量
+/// （`final int k = 3`）和 static final 字段也是常量表达式，这里认不出，要认的话在这里加。
+fn is_constant_expr(expr: &ast::Expr) -> bool {
+    use ast::Expr as E;
+    let all = |exprs: &[Option<ast::Expr>]| {
+        exprs
+            .iter()
+            .all(|e| e.as_ref().is_some_and(is_constant_expr))
+    };
+    match expr {
+        E::Literal(_) => true,
+        E::ParenExpr(paren) => all(&[paren.expr()]),
+        E::UnaryExpr(unary) => all(&[unary.operand()]),
+        E::BinaryExpr(binary) => all(&[binary.lhs(), binary.rhs()]),
+        E::ConditionalExpr(c) => all(&[c.condition(), c.then_expr(), c.else_expr()]),
+        E::CastExpr(cast) => {
+            matches!(cast.ty(), Some(ast::Type::PrimitiveType(_))) && all(&[cast.expr()])
+        }
+        _ => false,
+    }
+}
+
 fn null_pointer(expr: impl std::fmt::Display) -> String {
     tr!(
         "java.lang.NullPointerException: `{expr}` 是 null",
@@ -267,11 +300,14 @@ impl Session {
             E::BinaryExpr(binary) => self.eval_binary(cx, binary),
             E::ConditionalExpr(conditional) => {
                 let condition = self.eval(cx, &operand(conditional.condition())?)?;
-                if self.truthy(cx, &condition)? {
-                    self.eval(cx, &operand(conditional.then_expr())?)
+                let (chosen, other) = if self.truthy(cx, &condition)? {
+                    (conditional.then_expr(), conditional.else_expr())
                 } else {
-                    self.eval(cx, &operand(conditional.else_expr())?)
-                }
+                    (conditional.else_expr(), conditional.then_expr())
+                };
+                let (chosen, other) = (operand(chosen)?, operand(other)?);
+                let value = self.eval(cx, &chosen)?;
+                self.promote_conditional(cx, value, &chosen, &other)
             }
             E::InstanceofExpr(instanceof) => self.eval_instanceof(cx, instanceof),
             E::CastExpr(cast) => self.eval_cast(cx, cast),
@@ -602,6 +638,201 @@ impl Session {
             Val::Jdwp(Value::Object { id, .. }, _) if *id != 0 => unbox(&cx.vm, *id),
             _ => Ok(None),
         }
+    }
+
+    /// 条件表达式两支都是数值时，结果的类型是二元数值提升的结果，不是被选中那一支的类型
+    /// （`true ? 1 : 2.0` 是 `1.0`）。
+    ///
+    /// 只在两支的类型都能静态确定（见 [`Session::static_numeric_type`]）时才提升，其余一律保持被选中的值，
+    /// 和没有这个提升时一样。没被选中的那一支不求值。
+    fn promote_conditional(
+        &mut self,
+        cx: &mut Cx,
+        val: Val,
+        chosen: &ast::Expr,
+        other: &ast::Expr,
+    ) -> anyhow::Result<Val> {
+        let Some((own, own_const)) = self.static_numeric_type(cx, chosen)? else {
+            return Ok(val);
+        };
+        let Some((other_tag, other_const)) = self.static_numeric_type(cx, other)? else {
+            return Ok(val);
+        };
+        let Some(target) = eval::conditional_type(own, own_const, other_tag, other_const) else {
+            return Ok(val);
+        };
+        if target == own {
+            return Ok(val);
+        }
+        let Some(value) = self.primitive(cx, &val)? else {
+            bail!(null_pointer(chosen.syntax().text()));
+        };
+        Ok(Val::Jdwp(
+            eval::convert_primitive(value, target).map_err(anyhow::Error::msg)?,
+            None,
+        ))
+    }
+
+    /// `expr` 的数值类型（`B S C I J F D`，包装类拆箱后的）和它是 int 常量表达式时的值。
+    ///
+    /// 只认编译期就确定的：字面量、基本类型转换、局部变量（声明的类型）、接收者的静态类型已知的
+    /// 字段，以及由它们组成的运算和条件。别的（方法调用、其它名字和字段、拿不准的嵌套条件）
+    /// 返回 `None`：不知道就不提升。不读运行时的值来猜类型：字段按运行时的类找会得到子类里
+    /// 同名的另一个字段。
+    fn static_numeric_type(
+        &mut self,
+        cx: &mut Cx,
+        expr: &ast::Expr,
+    ) -> anyhow::Result<Option<(u8, Option<i64>)>> {
+        let Some(tag) = self.static_tag(cx, expr)? else {
+            return Ok(None);
+        };
+        // 常量表达式里没有变量、字段和方法调用，求值读不到运行时的状态
+        let constant = if tag == b'I' && is_constant_expr(expr) {
+            match self.eval(cx, expr) {
+                Ok(Val::Jdwp(Value::Int(v), _)) => Some(i64::from(v)),
+                _ => None,
+            }
+        } else {
+            None
+        };
+        Ok(Some((tag, constant)))
+    }
+
+    fn static_tag(&mut self, cx: &mut Cx, expr: &ast::Expr) -> anyhow::Result<Option<u8>> {
+        use ast::Expr as E;
+        use SyntaxKind as K;
+        let numeric = |tag: u8| matches!(tag, b'B' | b'S' | b'C' | b'I' | b'J' | b'F' | b'D');
+        let promoted = |tag: u8| {
+            if matches!(tag, b'B' | b'S' | b'C') {
+                b'I'
+            } else {
+                tag
+            }
+        };
+        Ok(match expr {
+            E::Literal(literal) => match literal.token().map(|t| eval::literal(&t)) {
+                Some(Ok(Lit::Value(value))) => eval::primitive_tag(&value).filter(|t| numeric(*t)),
+                _ => None,
+            },
+            E::ParenExpr(paren) => match paren.expr() {
+                Some(inner) => self.static_tag(cx, &inner)?,
+                None => None,
+            },
+            E::CastExpr(cast) => match cast.ty() {
+                Some(ty @ ast::Type::PrimitiveType(_)) => self
+                    .resolve_type(cx, &ty)
+                    .ok()
+                    .and_then(|signature| signature_numeric_tag(&signature)),
+                _ => None,
+            },
+            E::UnaryExpr(unary) => match (unary.op_token().map(|t| t.kind()), unary.operand()) {
+                (Some(K::PLUS | K::MINUS | K::TILDE), Some(operand)) => {
+                    self.static_tag(cx, &operand)?.map(promoted)
+                }
+                _ => None,
+            },
+            E::BinaryExpr(binary) => {
+                let (Some(op), Some(lhs), Some(rhs)) =
+                    (binary.op_kind(), binary.lhs(), binary.rhs())
+                else {
+                    return Ok(None);
+                };
+                let (Some(a), Some(b)) = (self.static_tag(cx, &lhs)?, self.static_tag(cx, &rhs)?)
+                else {
+                    return Ok(None);
+                };
+                match op {
+                    // 移位的结果类型只看左操作数
+                    K::SHL | K::SHR | K::USHR => Some(promoted(a)),
+                    K::PLUS
+                    | K::MINUS
+                    | K::STAR
+                    | K::SLASH
+                    | K::PERCENT
+                    | K::AMP
+                    | K::PIPE
+                    | K::CARET => Some(match (a, b) {
+                        (b'D', _) | (_, b'D') => b'D',
+                        (b'F', _) | (_, b'F') => b'F',
+                        (b'J', _) | (_, b'J') => b'J',
+                        _ => b'I',
+                    }),
+                    _ => None,
+                }
+            }
+            E::ConditionalExpr(conditional) => {
+                let (Some(then), Some(otherwise)) =
+                    (conditional.then_expr(), conditional.else_expr())
+                else {
+                    return Ok(None);
+                };
+                let (Some((a, a_const)), Some((b, b_const))) = (
+                    self.static_numeric_type(cx, &then)?,
+                    self.static_numeric_type(cx, &otherwise)?,
+                ) else {
+                    return Ok(None);
+                };
+                eval::conditional_type(a, a_const, b, b_const)
+            }
+            E::NameExpr(name) => match name.name_ref() {
+                Some(name_ref) => self
+                    .local_signature(cx, &name_ref.text())?
+                    .and_then(|signature| signature_numeric_tag(&signature)),
+                None => None,
+            },
+            E::FieldAccess(access) => {
+                let (Some(receiver), Some(name)) = (access.receiver(), access.name_ref()) else {
+                    return Ok(None);
+                };
+                match self.static_class(cx, &receiver)? {
+                    Some(class) => find_field(&cx.vm, class, &name.text())?
+                        .and_then(|(_, field)| signature_numeric_tag(&field.signature)),
+                    None => None,
+                }
+            }
+            _ => None,
+        })
+    }
+
+    /// 局部变量声明的类型（签名）。
+    fn local_signature(&mut self, cx: &Cx, name: &str) -> anyhow::Result<Option<String>> {
+        let vm = cx.vm.clone();
+        let frame = cx.frame;
+        Ok(self
+            .visible_locals(&vm, &frame)?
+            .and_then(|vars| vars.into_iter().rev().find(|v| v.name == name))
+            .map(|var| var.signature))
+    }
+
+    /// 表达式的静态类型对应的类：局部变量、`this` 和强制转换，且那个类只加载了一份。
+    fn static_class(&mut self, cx: &mut Cx, expr: &ast::Expr) -> anyhow::Result<Option<u64>> {
+        use ast::Expr as E;
+        let signature = match expr {
+            E::ParenExpr(paren) => match paren.expr() {
+                Some(inner) => return self.static_class(cx, &inner),
+                None => None,
+            },
+            E::ThisExpr(this) if this.qualifier().is_none() => {
+                return Ok(Some(cx.frame.location.class))
+            }
+            E::CastExpr(cast) => match cast.ty() {
+                Some(ty @ ast::Type::ClassType(_)) => self.resolve_type(cx, &ty).ok(),
+                _ => None,
+            },
+            E::NameExpr(name) => match name.name_ref() {
+                Some(name_ref) => self.local_signature(cx, &name_ref.text())?,
+                None => None,
+            },
+            _ => None,
+        };
+        let Some(signature) = signature.filter(|s| s.starts_with('L')) else {
+            return Ok(None);
+        };
+        Ok(match cx.vm.classes_by_signature(&signature)?.as_slice() {
+            [(_, class, _)] => Some(*class),
+            _ => None,
+        })
     }
 
     fn is_string(&self, val: &Val) -> bool {

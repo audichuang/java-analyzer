@@ -296,6 +296,48 @@ pub fn op_text(op: SyntaxKind) -> &'static str {
     }
 }
 
+/// 条件表达式 `c ? a : b` 两支都是数值时的类型（JLS 15.25）。`a`、`b` 是两支的基本类型签名字符，
+/// `a_const`、`b_const` 是该支确定是 int 常量表达式时的值。
+///
+/// 返回 `None`：不是两个数值（含 `Z`），或者拿不准——byte / short / char 配上 int 时，结果取决于
+/// 那个 int 是不是装得下的常量表达式，不知道它是不是常量就不猜。
+pub fn conditional_type(a: u8, a_const: Option<i64>, b: u8, b_const: Option<i64>) -> Option<u8> {
+    let numeric = |t: u8| matches!(t, b'B' | b'S' | b'C' | b'I' | b'J' | b'F' | b'D');
+    if !numeric(a) || !numeric(b) {
+        return None;
+    }
+    if a == b {
+        return Some(a);
+    }
+    if matches!((a, b), (b'B', b'S') | (b'S', b'B')) {
+        return Some(b'S');
+    }
+    // byte / short / char 配上 int：是装得下的常量，结果还是 byte / short / char，否则是 int
+    for (narrow, other, other_const) in [(a, b, b_const), (b, a, a_const)] {
+        if matches!(narrow, b'B' | b'S' | b'C') && other == b'I' {
+            return other_const.map(|value| {
+                let fits = match narrow {
+                    b'B' => i8::try_from(value).is_ok(),
+                    b'S' => i16::try_from(value).is_ok(),
+                    _ => u16::try_from(value).is_ok(),
+                };
+                if fits {
+                    narrow
+                } else {
+                    b'I'
+                }
+            });
+        }
+    }
+    // 其余按二元数值提升
+    Some(match (a, b) {
+        (b'D', _) | (_, b'D') => b'D',
+        (b'F', _) | (_, b'F') => b'F',
+        (b'J', _) | (_, b'J') => b'J',
+        _ => b'I',
+    })
+}
+
 /// 两个基本类型值的二元运算（字符串连接、引用比较和短路运算由调用方处理）。
 pub fn binary(op: SyntaxKind, lhs: Value, rhs: Value) -> Result<Value, String> {
     use SyntaxKind::*;
@@ -653,6 +695,24 @@ mod tests {
             lit("\"\"\"\n    hello\n      world\n    \"\"\""),
             Lit::Str("hello\n  world\n".into())
         );
+    }
+
+    #[test]
+    fn conditional_types() {
+        assert_eq!(conditional_type(b'I', None, b'D', None), Some(b'D'));
+        assert_eq!(conditional_type(b'I', Some(1), b'J', None), Some(b'J'));
+        assert_eq!(conditional_type(b'F', None, b'J', None), Some(b'F'));
+        assert_eq!(conditional_type(b'B', None, b'S', None), Some(b'S'));
+        assert_eq!(conditional_type(b'C', None, b'I', Some(0)), Some(b'C'));
+        assert_eq!(conditional_type(b'I', Some(65535), b'C', None), Some(b'C'));
+        assert_eq!(conditional_type(b'C', None, b'I', Some(65536)), Some(b'I'));
+        assert_eq!(conditional_type(b'C', None, b'I', Some(-1)), Some(b'I'));
+        // 不知道那个 int 是不是常量：不猜
+        assert_eq!(conditional_type(b'C', None, b'I', None), None);
+        assert_eq!(conditional_type(b'I', None, b'B', None), None);
+        assert_eq!(conditional_type(b'B', None, b'I', Some(200)), Some(b'I'));
+        assert_eq!(conditional_type(b'Z', None, b'Z', None), None);
+        assert_eq!(conditional_type(b'Z', None, b'I', None), None);
     }
 
     #[test]
