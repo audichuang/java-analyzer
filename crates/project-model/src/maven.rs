@@ -312,6 +312,43 @@ thread_local! {
     static ACTIVATION_JDK: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
 }
 
+/// 本机是不是这个操作系统（`<os><family>`）。
+fn os_family_matches(family: &str) -> bool {
+    match family {
+        "windows" => cfg!(windows),
+        "mac" | "mac os x" => cfg!(target_os = "macos"),
+        "unix" => cfg!(unix),
+        "linux" => cfg!(target_os = "linux"),
+        _ => false,
+    }
+}
+
+/// 运行 Maven 的 JVM 在本机上的 `os.name`（小写）：`<os><name>` 和它做等值比较（不是 family）。
+/// Windows 的 `os.name` 带版本号（`Windows 11`），认不出，这时 `<name>` 这一项不判断。
+fn os_name() -> Option<&'static str> {
+    if cfg!(target_os = "linux") {
+        Some("linux")
+    } else if cfg!(target_os = "macos") {
+        Some("mac os x")
+    } else {
+        None
+    }
+}
+
+/// 运行 Maven 的 JVM 在本机上的 `os.arch`（小写）：`<os><arch>` 和它比较，不是 Rust 的
+/// `target_arch`（x86_64 在 Linux / Windows 上是 `amd64`，在 macOS 上是 `x86_64`）。
+fn os_arch() -> &'static str {
+    match std::env::consts::ARCH {
+        "x86_64" if cfg!(target_os = "macos") => "x86_64",
+        "x86_64" => "amd64",
+        "x86" if cfg!(windows) => "x86",
+        "x86" => "i386",
+        "powerpc64" if cfg!(target_endian = "little") => "ppc64le",
+        "powerpc64" => "ppc64",
+        other => other,
+    }
+}
+
 /// profile 的激活条件是否满足：写了的条件都得满足（`jdk`、`os`、`property`、`file`）。
 /// 只有 `activeByDefault` 时不算条件激活。
 ///
@@ -330,20 +367,21 @@ fn activation_matches(activation: &XmlNode, dir: &Path) -> bool {
     }
     if let Some(os) = activation.child("os") {
         any = true;
-        let family = text(os, "family").or_else(|| text(os, "name"));
-        if let Some(family) = family {
-            let (negated, family) = match family.strip_prefix('!') {
+        // 写了的 family、name、arch 要全部满足，`!` 取反（Maven 的 `OperatingSystemProfileActivator`）
+        let conditions: [(&str, fn(&str) -> Option<bool>); 3] = [
+            ("family", |family| Some(os_family_matches(family))),
+            ("name", |name| os_name().map(|host| host == name)),
+            ("arch", |arch| Some(arch == os_arch())),
+        ];
+        for (name, host_matches) in conditions {
+            let Some(value) = text(os, name) else {
+                continue;
+            };
+            let (negated, value) = match value.strip_prefix('!') {
                 Some(rest) => (true, rest.to_ascii_lowercase()),
-                None => (false, family.to_ascii_lowercase()),
+                None => (false, value.to_ascii_lowercase()),
             };
-            let matches = match family.as_str() {
-                "windows" => cfg!(windows),
-                "mac" | "mac os x" => cfg!(target_os = "macos"),
-                "unix" => cfg!(unix),
-                "linux" => cfg!(target_os = "linux"),
-                _ => false,
-            };
-            if matches == negated {
+            if host_matches(&value) == Some(negated) {
                 return false;
             }
         }
@@ -2162,6 +2200,55 @@ mod tests {
         ));
         assert_eq!(value().as_deref(), Some("file"));
         ACTIVATION_JDK.with(|v| v.set(None));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// `<activation><os>` 里写了的 family、name、arch 要全部满足（Maven 的
+    /// `OperatingSystemProfileActivator`），`!` 取反。
+    #[test]
+    fn profiles_activated_by_os() {
+        let dir = temp_dir("profiles-os");
+        let pom_path = dir.join("pom.xml");
+        let active = |os: &str| {
+            write(
+                &pom_path,
+                &format!(
+                    "<project><groupId>g</groupId><artifactId>a</artifactId><version>1</version>\
+                     <properties><v>0</v></properties><profiles><profile><id>p</id>\
+                     <activation><os>{os}</os></activation>\
+                     <properties><v>1</v></properties></profile></profiles></project>"
+                ),
+            );
+            read_raw_pom(&pom_path)
+                .unwrap()
+                .properties
+                .iter()
+                .rev()
+                .any(|(k, v)| k == "v" && v == "1")
+        };
+        // 没有哪台机器的 `os.arch` 是这个值
+        assert!(!active("<arch>no-such-arch</arch>"));
+        assert!(active("<arch>!no-such-arch</arch>"));
+        assert!(!active("<family>unix</family><arch>no-such-arch</arch>"));
+        // family 和 name 同时写时两个都要满足，不是只看 family
+        assert!(!active("<family>unix</family><name>windows</name>"));
+        assert!(!active("<family>windows</family><name>linux</name>"));
+        // `name` 是 `os.name` 的等值比较，不是 family：Linux / macOS 上 `unix` 是 family，`os.name`
+        // 是 `Linux` / `Mac OS X`，不是 `unix`，所以取反的 `!unix` 满足。Windows 的 `os.name` 带版本号
+        // （`Windows 11`），认不出，`name` 这一项不判断
+        assert_eq!(
+            active("<family>unix</family><name>!unix</name>"),
+            cfg!(unix)
+        );
+        assert_eq!(active("<name>unix</name>"), cfg!(windows));
+        // 本机的 `os.arch` 满足，取反就不满足
+        let arch = os_arch();
+        assert!(active(&format!("<arch>{arch}</arch>")));
+        assert!(active(&format!(
+            "<arch>{}</arch>",
+            arch.to_ascii_uppercase()
+        )));
+        assert!(!active(&format!("<arch>!{arch}</arch>")));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
