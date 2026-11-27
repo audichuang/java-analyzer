@@ -753,8 +753,8 @@ fn report_missing(name: &str, range: TextRange, missing: &[String], out: &mut Ve
 }
 
 /// 菱形匿名类 `new S<>() { ... }`：没有登记成类，父类型取推断出来的 `new` 表达式的类型，
-/// 做 [`missing_implementation`] 和 [`override_checks`] 的检查。类型实参推断不完整、类体里有
-/// 泛型方法或形参类型说不准的方法时不报。
+/// 做 [`missing_implementation`] 和 [`override_checks`] 的检查。带构造器实参、类型实参推断
+/// 不完整或不在上界之内、类体里有泛型方法或形参类型说不准的方法时不报。
 fn diamond_anonymous_checks(
     db: &dyn Db,
     sema: &Semantics,
