@@ -723,8 +723,25 @@ fn unresolved_types(view: &View<'_>, out: &mut Vec<Diagnostic>) {
         if inherited_by_decl {
             continue;
         }
-        // 外围各层类的继承链必须完整，否则名字可能是没解析出来的父类型的成员类型
-        let mut enclosing = scope.class;
+        // 外围各层类的继承链必须完整，否则名字可能是没解析出来的父类型的成员类型。
+        // 类自己的头部（extends / implements / 注解 / 类型参数约束）里的名字不在自己的成员类型作用域里，
+        // 所以不看它自己的继承链：`implements Serializable` 里的 `Serializable` 不会是它自己继承来的。
+        // 记录的组件列表除外：组件类型能用记录继承来的成员类型
+        let in_record_components = node
+            .ancestors()
+            .find(|a| a.kind() == SyntaxKind::PARAM_LIST)
+            .and_then(|list| list.parent())
+            .is_some_and(|parent| parent.kind() == SyntaxKind::RECORD_DECL);
+        let in_own_header = scope.in_class_header && !in_record_components;
+        // 这是新增的报告位置：同模块里有 Kotlin 等源码时，父类型可能是它们的类，让出
+        if in_own_header && in_module_with_non_java_sources(db, file) {
+            continue;
+        }
+        let mut enclosing = if in_own_header {
+            scope.class.and_then(|class| hir::outer_class(db, class))
+        } else {
+            scope.class
+        };
         let mut reliable = true;
         while let Some(class) = enclosing {
             let ok = *resolved_hierarchy
@@ -762,6 +779,55 @@ fn unresolved_types(view: &View<'_>, out: &mut Vec<Diagnostic>) {
             unused: false,
         });
     }
+}
+
+/// 文件所在的模块有 Kotlin、Groovy、Scala 源码：这些语言的类 Java 这边看不到，"解析不了"
+/// 不可信（原有位置的检查另算，不受影响）。
+fn in_module_with_non_java_sources(db: &dyn Db, file: SourceFile) -> bool {
+    let ws = workspace(db);
+    match ws.files(db).get(file.file_id(db)).map(|entry| entry.kind) {
+        Some(FileKind::Workspace {
+            module: Some(module),
+            ..
+        }) => has_non_java_sources(db, ws, module),
+        _ => false,
+    }
+}
+
+// shortcut: 读文件系统，工程重新导入时重算；导入之后才新建的 `.kt` 要等下次导入才生效。
+// 第一次要走一遍源码根（遇到第一个就停），文件特别多的模块可以改成导入时记下来
+#[salsa::tracked]
+fn has_non_java_sources(db: &dyn Db, ws: base_db::Workspace, module: base_db::ModuleId) -> bool {
+    const SOURCE_SET_DIRS: [&str; 3] = ["kotlin", "groovy", "scala"];
+    const EXTENSIONS: [&str; 3] = ["kt", "groovy", "scala"];
+    fn has_file(dir: &std::path::Path) -> bool {
+        std::fs::read_dir(dir)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .any(|entry| {
+                let path = entry.path();
+                match entry.file_type() {
+                    Ok(kind) if kind.is_dir() => has_file(&path),
+                    Ok(kind) if kind.is_file() => path
+                        .extension()
+                        .and_then(|e| e.to_str())
+                        .is_some_and(|e| EXTENSIONS.contains(&e)),
+                    _ => false,
+                }
+            })
+    }
+    let project = ws.project(db);
+    let Some(data) = project.modules.get(module.0 as usize) else {
+        return false;
+    };
+    // Maven / Gradle 的约定布局：`src/<源码集>/kotlin`
+    let by_layout = std::fs::read_dir(data.root.join("src"))
+        .into_iter()
+        .flatten()
+        .flatten()
+        .any(|set| SOURCE_SET_DIRS.iter().any(|d| set.path().join(d).is_dir()));
+    by_layout || data.source_roots.iter().any(|root| has_file(&root.path))
 }
 
 /// 节点在没有登记成类的匿名类（菱形 `new T<>() { ... }`、`outer.new Inner() { ... }`）
@@ -2513,6 +2579,145 @@ class Main {
             ["EnableFeignClients", "Missing", "Nope"],
             "{diags:?}"
         );
+    }
+
+    #[test]
+    fn unresolved_supertype_names() {
+        let diags = check(
+            r#"
+class Bad implements Serializable {}
+class Child extends ArrayList<String> {}
+class Both extends Missing implements Nope {}
+class Generic<T extends Bound> {}
+
+class Outer extends Unknown {
+    // 名字可能是没解析出来的父类型 `Unknown` 继承来的成员类型：不报
+    class Inner implements Maybe {}
+    Later field;
+}
+
+// 记录的组件类型可以用记录继承来的成员类型：不报 `Maybe`、`Inner`，只报真正缺的父类型
+record R(Maybe x) implements Absent {}
+interface I extends Gone {}
+record R2(Deep y) implements I {}
+"#,
+        );
+        let unresolved: Vec<&str> = diags
+            .iter()
+            .filter(|(code, _)| *code == DiagnosticCode::UnresolvedType)
+            .map(|(_, text)| text.as_str())
+            .collect();
+        assert_eq!(
+            unresolved,
+            [
+                "Serializable",
+                "ArrayList",
+                "Missing",
+                "Nope",
+                "Bound",
+                "Unknown",
+                "Absent",
+                "Gone"
+            ],
+            "{diags:?}"
+        );
+    }
+
+    /// 模块里有 Kotlin、Groovy、Scala 源码时，Java 看不到它们的类：类自己头部里的"解析不了"让出，
+    /// 类体里的行为不变。
+    #[test]
+    fn supertype_names_stand_down_in_modules_with_non_java_sources() {
+        use base_db::{
+            salsa::Setter, workspace, FileEntry, FileKind, ModuleData, ModuleId, ProjectGraph,
+            SourceRoot, SourceRootKind,
+        };
+        use std::{path::PathBuf, sync::Arc};
+
+        struct TempDir(PathBuf);
+        impl Drop for TempDir {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let base = std::env::temp_dir().join(format!("ja-supertype-kotlin-{}", std::process::id()));
+        let _guard = TempDir(base.clone());
+        let (plain, kotlin_dir, kt_file) = (
+            base.join("plain"),
+            base.join("kotlin-dir"),
+            base.join("kt-file"),
+        );
+        for dir in [&plain, &kotlin_dir, &kt_file] {
+            std::fs::create_dir_all(dir.join("src/main/java/app")).unwrap();
+        }
+        std::fs::create_dir_all(kotlin_dir.join("src/main/kotlin")).unwrap();
+        std::fs::write(kt_file.join("src/main/java/app/K.kt"), "class K").unwrap();
+
+        let path = "/m/src/main/java/app/J.java";
+        let mut fx = fixture(
+            r#"
+//- /m/src/main/java/app/J.java
+package app;
+class J extends KBase {
+    KBase field;
+}
+"#,
+        );
+        let ws = workspace(&fx.db);
+        let mut files = (**ws.files(&fx.db)).clone();
+        let file = fx.file_by_path(path);
+        files.insert(
+            file.file_id,
+            FileEntry {
+                source: file.source,
+                kind: FileKind::Workspace {
+                    module: Some(ModuleId(0)),
+                    root: SourceRootKind::Main,
+                },
+            },
+        );
+        let source = file.source;
+        let text: String = source.text(&fx.db).to_string();
+        ws.set_files(&mut fx.db).to(Arc::new(files));
+        let body_start = text.find('{').unwrap();
+
+        // (模块根目录, 是否报 `extends` 里的 `KBase`)
+        for (root, reports_header) in [(&plain, true), (&kotlin_dir, false), (&kt_file, false)] {
+            let project = ProjectGraph {
+                modules: vec![ModuleData {
+                    name: "m".to_owned(),
+                    root: root.clone(),
+                    source_roots: vec![SourceRoot {
+                        path: root.join("src/main/java"),
+                        kind: SourceRootKind::Main,
+                    }],
+                    language_level: Some(21),
+                    api_release: None,
+                    test_language_level: None,
+                    preview: false,
+                    dependencies: Vec::new(),
+                    output_dirs: Vec::new(),
+                    encoding: None,
+                    transitive_dependencies: false,
+                }],
+                ..ProjectGraph::default()
+            };
+            ws.set_project(&mut fx.db).to(Arc::new(project));
+            let diags = diagnostics(&fx.db, source, &DiagnosticsConfig::default());
+            let unresolved = |in_header: bool| {
+                diags
+                    .iter()
+                    .filter(|d| d.code == DiagnosticCode::UnresolvedType)
+                    .filter(|d| (usize::from(d.range.start()) < body_start) == in_header)
+                    .count()
+            };
+            // 类体里的 `KBase field;`：原来的行为，不受影响（父类型没解析出来，名字可能是继承来的，
+            // 所以这里本来就不报）
+            assert_eq!(
+                (unresolved(true), unresolved(false)),
+                (usize::from(reports_header), 0),
+                "{root:?}: {diags:?}"
+            );
+        }
     }
 
     /// 每个文件里错误级的诊断（提示和警告不算）。
