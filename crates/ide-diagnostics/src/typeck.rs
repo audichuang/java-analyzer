@@ -764,7 +764,13 @@ fn diamond_anonymous_checks(
     range: TextRange,
     out: &mut Vec<Diagnostic>,
 ) {
-    if new_expr.qualifier().is_some() {
+    // 带构造器实参时推断只按实参定类型参数，不和目标类型合并（`Box<Number> b =
+    // new Box<>(5) {...}` 在 javac 里是 `Box<Number>`），不报
+    if new_expr.qualifier().is_some()
+        || new_expr
+            .arg_list()
+            .is_some_and(|list| list.args().next().is_some())
+    {
         return;
     }
     let Some(sup_ty) = sema.type_of_expr(file, &ast::Expr::NewExpr(new_expr.clone())) else {
@@ -774,10 +780,23 @@ fn diamond_anonymous_checks(
         return;
     };
     let sup = *sup;
+    // 通配符目标（`Num<?>`）推出的是 `Object` 而不是上界：推断结果不在上界之内时不报
+    let subst = Subst::for_class(db, sup, args);
+    let out_of_bounds = args.iter().enumerate().any(|(idx, arg)| {
+        let param = hir::TypeParamId {
+            owner: GenericOwner::Class(sup),
+            idx: idx as u32,
+        };
+        hir::type_param_bounds(db, param).iter().any(|bound| {
+            let bound = bound.subst(&subst);
+            !bound.contains_unknown() && !is_subtype(db, arg, &bound)
+        })
+    });
     if args.is_empty()
         || args.iter().any(|arg| {
             arg.contains_unknown() || matches!(arg, Ty::Wildcard(_) | Ty::Intersection(_))
         })
+        || out_of_bounds
         || uses_lombok(db, sup)
         || !hierarchy_is_resolved(db, sup)
     {
