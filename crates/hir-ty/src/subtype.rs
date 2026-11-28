@@ -504,7 +504,8 @@ impl<'a> Incompatibility<'a> {
             // 只有 `? super L` 捕获出来的变量有下界
             Ty::Wildcard(Wildcard::Super(bound)) => match wildcard {
                 Ty::Wildcard(Wildcard::Super(lower)) => self.not_subtype(bound, lower, depth + 1),
-                _ => true,
+                // 界是还没推断的方法类型变量时，JLS 18.2.3 可以解出 `K1 = CAP`，不下结论
+                _ => !self.is_unknown(bound),
             },
             // 捕获变量是一个新的类型，不等于任何具体类型。但 javac 把 `? super T` 捕获出来、
             // 上下界相同的变量当成 `T` 本身（`ListCellRenderer<? super Object>` 能赋给

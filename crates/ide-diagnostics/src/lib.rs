@@ -2836,4 +2836,52 @@ public class Main {
             .collect();
         assert!(mismatches.is_empty(), "{diags:?}");
     }
+
+    /// `Consumer<?>` 交给 `Consumer<? super K1>`（`K1` 是被调用方法还没推断的类型变量）：
+    /// JLS 18.2.3 由 `CAP#1 <: ? super K1` 得到 `K1 <: CAP#1`，取 `K1 = CAP#1` 就适用。javac 编译通过。
+    #[test]
+    fn capture_satisfies_a_super_bound_on_an_inferred_type_variable() {
+        let diags = check(
+            r#"
+interface Consumer<T> { void accept(T t); }
+
+public class G<K> {
+    <K1 extends K> G<K1> f(Consumer<? super K1> c) { return null; }
+    static void t(Consumer<?> c, G<Object> g) { g.f(c); }
+    static void u(Consumer<? extends Number> c, G<Object> g) { g.f(c); }
+}
+"#,
+        );
+        assert!(diags.is_empty(), "{diags:?}");
+    }
+
+    /// 界是作用域内的类型变量、具体类型或含类型变量的类型时，捕获变量仍确定不满足 `? super`。
+    /// javac 都拒绝。
+    #[test]
+    fn capture_does_not_satisfy_other_super_bounds() {
+        let diags = check(
+            r#"
+import java.util.List;
+
+interface Consumer<T> { void accept(T t); }
+
+class Main {
+    <T> void m(Consumer<?> c) { Consumer<? super T> d = c; }
+    static void s(Consumer<? super String> c) {}
+    static void t(Consumer<?> c) { s(c); }
+    static <K1> void h(Consumer<? super List<K1>> c) {}
+    static void u(Consumer<?> c) { h(c); }
+}
+"#,
+        );
+        assert_eq!(
+            diags,
+            [
+                (DiagnosticCode::UnusedLocal, "d".to_owned()),
+                (DiagnosticCode::TypeMismatch, "c".to_owned()),
+                (DiagnosticCode::ArgumentMismatch, "s".to_owned()),
+                (DiagnosticCode::ArgumentMismatch, "h".to_owned()),
+            ],
+        );
+    }
 }
