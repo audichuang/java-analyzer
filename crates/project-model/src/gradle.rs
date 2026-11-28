@@ -392,6 +392,7 @@ fn cache_key(root: &Path) -> u64 {
     let mut hasher = DefaultHasher::new();
     root.hash(&mut hasher);
     INIT_SCRIPT.hash(&mut hasher);
+    EXPORT_ARGS.hash(&mut hasher);
     for file in build_files(root) {
         file.hash(&mut hasher);
         if let Ok(content) = std::fs::read(&file) {
@@ -481,6 +482,18 @@ fn waited_for_wrapper_lock(stderr: &str) -> bool {
     stderr.contains("waiting for exclusive access to file") && stderr.contains("org.gradle.wrapper")
 }
 
+/// 导出时固定传给 Gradle 的参数，也参与缓存键：参数变了，旧参数导出的模型要作废。
+const EXPORT_ARGS: &[&str] = &[
+    // 导出任务在执行时读工程模型，和配置缓存不兼容；旧版本 Gradle 不认识的系统属性会被忽略
+    "-Dorg.gradle.configuration-cache=false",
+    "-Dorg.gradle.unsafe.configuration-cache=false",
+    // 导出任务要读每个工程的模型；按需配置会让子工程不被配置，它们的 afterEvaluate 注册不会执行
+    "-Dorg.gradle.configureondemand=false",
+    "-q",
+    "--console=plain",
+    ":javaAnalyzerModels",
+];
+
 fn run_export(
     program: &Path,
     root: &Path,
@@ -493,10 +506,7 @@ fn run_export(
         .arg("--init-script")
         .arg(script)
         .arg(format!("-DjavaAnalyzer.output={}", output.display()))
-        // 导出任务在执行时读工程模型，和配置缓存不兼容；旧版本 Gradle 不认识的系统属性会被忽略
-        .arg("-Dorg.gradle.configuration-cache=false")
-        .arg("-Dorg.gradle.unsafe.configuration-cache=false")
-        .args(["-q", "--console=plain", ":javaAnalyzerModels"])
+        .args(EXPORT_ARGS)
         .output()
 }
 
@@ -804,6 +814,11 @@ mod tests {
         let stderr = "Exception in thread \"main\" java.lang.RuntimeException: Timeout of 120000 reached waiting for exclusive access to file: /home/u/.gradle/wrapper/dists/gradle-9.9.1-bin/x/gradle-9.9.1-bin.zip\n\tat org.gradle.internal.file.locking.ExclusiveFileAccessManager.access(SourceFile:3)\n\tat org.gradle.wrapper.Install.createDist(SourceFile:21)\n";
         assert!(waited_for_wrapper_lock(stderr));
         assert!(!waited_for_wrapper_lock("FAILURE: Build failed with an exception.\n* What went wrong:\nCould not resolve all dependencies"));
+    }
+
+    #[test]
+    fn export_disables_configure_on_demand() {
+        assert!(EXPORT_ARGS.contains(&"-Dorg.gradle.configureondemand=false"));
     }
 
     #[test]
