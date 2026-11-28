@@ -540,29 +540,15 @@ fn cache_coordinates(jar: &Path) -> Option<String> {
     in_cache.then(|| format!("{group}:{name}:{version}"))
 }
 
-enum TestOutput {
-    No,
-    Yes,
-    Maybe,
-}
-
-/// 工程里算主代码的源码集（下标）：`main` 和它的 classpath 直接或间接用到的源码集。
-/// 没有 `main` 的工程（部分 Kotlin / Android 布局）看名字，名字里不带 test 的算主代码。
-// shortcut: 其余源码集（jmh、bench……）都并进测试根，所以 jmh 也看得到 integrationTest 等别的
-// 测试根，main 和测试代码里有同名类时解析到测试那份，只有 main 套用 module-info；
-// 等每个源码集能成为单独的分析模块时再改。
-fn main_source_sets(project: &GradleProject) -> FxHashSet<usize> {
-    let sets = &project.source_sets;
-    let Some(main) = sets.iter().position(|set| set.name == "main") else {
-        return (0..sets.len())
-            .filter(|&i| !sets[i].name.to_lowercase().contains("test"))
-            .collect();
-    };
-    let mut found = FxHashSet::default();
-    found.insert(main);
+/// 从 `seeds` 出发，把 classpath 里直接或间接用到其输出目录的源码集（避开 `excluded`）收齐。
+fn classpath_closure(
+    sets: &[GradleSourceSet],
+    mut found: FxHashSet<usize>,
+    excluded: &FxHashSet<usize>,
+) -> FxHashSet<usize> {
     loop {
         let used: Vec<usize> = (0..sets.len())
-            .filter(|i| !found.contains(i))
+            .filter(|i| !found.contains(i) && !excluded.contains(i))
             .filter(|&i| {
                 sets[i]
                     .output_dirs
@@ -577,46 +563,188 @@ fn main_source_sets(project: &GradleProject) -> FxHashSet<usize> {
     }
 }
 
-/// classpath 里指向工程 `project` 产物的条目是不是它的测试代码：不算主代码的源码集
-/// （见 [`main_source_sets`]）的输出目录是；名字里带 test 的 jar 可能是。
-fn test_output(project: &GradleProject, main_sets: &FxHashSet<usize>, entry: &Path) -> TestOutput {
-    if let Some(i) = project
-        .source_sets
+/// 工程里算主代码的源码集（下标）：`main` 和它的 classpath 直接或间接用到的源码集。
+/// 没有 `main` 的工程（部分 Kotlin / Android 布局）看名字，名字里不带 test 的算主代码。
+fn main_source_sets(project: &GradleProject) -> FxHashSet<usize> {
+    let sets = &project.source_sets;
+    let Some(main) = sets.iter().position(|set| set.name == "main") else {
+        return (0..sets.len())
+            .filter(|&i| !sets[i].name.to_lowercase().contains("test"))
+            .collect();
+    };
+    let mut seeds = FxHashSet::default();
+    seeds.insert(main);
+    classpath_closure(sets, seeds, &FxHashSet::default())
+}
+
+/// 工程里并进测试根的源码集（下标）：`test` 和它的 classpath 直接或间接用到、
+/// 且不算主代码的源码集（例如 `testFixtures`、`codeGen`）。没有 `test` 源码集时退回名字规则，
+/// 保留没有 `test` 的工程里的 `testFixtures` / `commonTest`。
+/// 既不在主代码也不在测试根里的源码集（例如多版本 jar 的 `java9`、`jmh`、`javaPoet`）
+/// 各自拆成独立模块，避免遮盖 `test` 对 `main` 同名类的解析。
+fn test_source_sets(project: &GradleProject, main_sets: &FxHashSet<usize>) -> FxHashSet<usize> {
+    let sets = &project.source_sets;
+    let Some(test) = sets
         .iter()
-        .position(|set| set.output_dirs.iter().any(|d| d == entry))
-    {
-        return if main_sets.contains(&i) {
-            TestOutput::No
-        } else {
-            TestOutput::Yes
-        };
+        .position(|set| set.name == "test")
+        .filter(|i| !main_sets.contains(i))
+    else {
+        return (0..sets.len())
+            .filter(|i| !main_sets.contains(i) && sets[*i].name.to_lowercase().contains("test"))
+            .collect();
+    };
+    let mut seeds = FxHashSet::default();
+    seeds.insert(test);
+    classpath_closure(sets, seeds, main_sets)
+}
+
+/// classpath 里指向工程 `owner_idx` 产物的条目对应的模块依赖目标。
+/// `allow_non_jar_fallback` 为假（同工程的独立源码集）时，既不匹配任何源码集输出目录
+/// 又不是 jar 的路径（例如 `build/resources/main`）跳过，避免误加对主代码的依赖。
+fn project_targets(
+    projects: &[GradleProject],
+    main_sets: &[FxHashSet<usize>],
+    test_sets: &[FxHashSet<usize>],
+    standalone_ids: &FxHashMap<(usize, usize), ModuleId>,
+    owner_idx: usize,
+    entry: &Path,
+    allow_non_jar_fallback: bool,
+) -> Vec<DependencyTarget> {
+    let project = &projects[owner_idx];
+    let owner_id = ModuleId(owner_idx as u32);
+    let matched_set = |pred: &dyn Fn(usize) -> bool| {
+        project
+            .source_sets
+            .iter()
+            .enumerate()
+            .position(|(i, set)| pred(i) && set.output_dirs.iter().any(|d| d == entry))
+    };
+    if matched_set(&|i| main_sets[owner_idx].contains(&i)).is_some() {
+        return vec![DependencyTarget::Module(owner_id)];
+    }
+    if matched_set(&|i| test_sets[owner_idx].contains(&i)).is_some() {
+        return vec![DependencyTarget::ModuleTests(owner_id)];
+    }
+    if let Some(set_idx) = matched_set(&|_| true) {
+        if let Some(&id) = standalone_ids.get(&(owner_idx, set_idx)) {
+            return vec![DependencyTarget::Module(id)];
+        }
+    }
+    let is_jar = entry.extension().is_some_and(|ext| ext == "jar");
+    if !is_jar && !allow_non_jar_fallback {
+        return Vec::new();
     }
     // 已知限制：jar 只能看文件名，名字里不带 test 的非主代码 jar（例如 feature 变体）算主代码
-    let test_jar = entry.extension().is_some_and(|ext| ext == "jar")
+    let test_jar = is_jar
         && entry
             .file_stem()
             .is_some_and(|stem| stem.to_string_lossy().to_lowercase().contains("test"));
     if test_jar {
-        TestOutput::Maybe
+        // 名字里带 test 的 jar 分不清是测试代码还是主代码，两样都算
+        vec![
+            DependencyTarget::Module(owner_id),
+            DependencyTarget::ModuleTests(owner_id),
+        ]
     } else {
-        TestOutput::No
+        vec![DependencyTarget::Module(owner_id)]
     }
+}
+
+fn push_dependency(dependencies: &mut Vec<Dependency>, target: DependencyTarget, scope: Scope) {
+    // 同一个依赖同时出现在 main 和 test 里时保留 Compile
+    match dependencies.iter_mut().find(|d| d.target == target) {
+        Some(existing) => {
+            if scope == Scope::Compile {
+                existing.scope = Scope::Compile;
+            }
+        }
+        None => dependencies.push(Dependency { target, scope }),
+    }
+}
+
+fn push_unresolved(
+    unresolved: &mut Vec<crate::UnresolvedDep>,
+    module: ModuleId,
+    coordinates: &[String],
+    scope: Scope,
+) {
+    for coordinate in coordinates {
+        let Some((group, artifact)) = coordinate.split_once(':') else {
+            continue;
+        };
+        match unresolved
+            .iter_mut()
+            .find(|d| d.module == module && d.group == group && d.artifact == artifact)
+        {
+            Some(existing) => {
+                if scope == Scope::Compile {
+                    existing.scope = Scope::Compile;
+                }
+            }
+            None => unresolved.push(crate::UnresolvedDep {
+                module,
+                group: group.to_owned(),
+                artifact: artifact.to_owned(),
+                scope,
+            }),
+        }
+    }
+}
+
+fn intern_library(
+    libraries: &mut Vec<LibraryData>,
+    library_ids: &mut FxHashMap<PathBuf, LibraryId>,
+    set: &GradleSourceSet,
+    entry: &Path,
+) -> LibraryId {
+    *library_ids.entry(entry.to_path_buf()).or_insert_with(|| {
+        // 有坐标的构件按 `group:name:version` 命名，和 Maven 导入的一致
+        let name = set
+            .coordinates
+            .get(entry)
+            .cloned()
+            .or_else(|| cache_coordinates(entry))
+            .unwrap_or_else(|| {
+                entry
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_default()
+            });
+        libraries.push(LibraryData {
+            name,
+            jar: entry.to_path_buf(),
+            sources: find_sources_jar(entry),
+        });
+        LibraryId((libraries.len() - 1) as u32)
+    })
 }
 
 fn convert(projects: Vec<GradleProject>) -> GradleImport {
     let mut import = GradleImport::default();
     let mut library_ids: FxHashMap<PathBuf, LibraryId> = FxHashMap::default();
 
-    // 先排好模块下标，classpath 里指向别的子工程产物的条目要转成模块依赖
+    // 先排好模块下标（主工程模块在前，独立源码集模块紧随其后），classpath 里的产物路径才能转成模块依赖
     let project_ids: Vec<ModuleId> = (0..projects.len()).map(|i| ModuleId(i as u32)).collect();
-    let owner_of = |path: &Path| -> Option<ModuleId> {
-        projects
-            .iter()
-            .zip(&project_ids)
-            .find(|(p, _)| path.starts_with(&p.build_dir))
-            .map(|(_, id)| *id)
+    let owner_of = |path: &Path| -> Option<usize> {
+        projects.iter().position(|p| path.starts_with(&p.build_dir))
     };
     let main_sets: Vec<FxHashSet<usize>> = projects.iter().map(main_source_sets).collect();
+    let test_sets: Vec<FxHashSet<usize>> = projects
+        .iter()
+        .enumerate()
+        .map(|(idx, p)| test_source_sets(p, &main_sets[idx]))
+        .collect();
+    let mut standalone: Vec<(usize, usize, ModuleId)> = Vec::new();
+    let mut standalone_ids: FxHashMap<(usize, usize), ModuleId> = FxHashMap::default();
+    for (idx, project) in projects.iter().enumerate() {
+        for set_idx in 0..project.source_sets.len() {
+            if !main_sets[idx].contains(&set_idx) && !test_sets[idx].contains(&set_idx) {
+                let id = ModuleId((projects.len() + standalone.len()) as u32);
+                standalone.push((idx, set_idx, id));
+                standalone_ids.insert((idx, set_idx), id);
+            }
+        }
+    }
 
     for (idx, project) in projects.iter().enumerate() {
         let mut source_roots = Vec::new();
@@ -624,7 +752,11 @@ fn convert(projects: Vec<GradleProject>) -> GradleImport {
         let mut dependencies: Vec<Dependency> = Vec::new();
 
         for (set_idx, set) in project.source_sets.iter().enumerate() {
-            let is_test = !main_sets[idx].contains(&set_idx);
+            let is_main = main_sets[idx].contains(&set_idx);
+            let is_test = test_sets[idx].contains(&set_idx);
+            if !is_main && !is_test {
+                continue;
+            }
             let kind = if is_test {
                 SourceRootKind::Test
             } else {
@@ -645,7 +777,7 @@ fn convert(projects: Vec<GradleProject>) -> GradleImport {
                     } else {
                         kind
                     };
-                    // 几个源码集共用同一个目录时（main 把 common 的源码并进来），只要 main 在编译就算主代码
+                    // 几个源码集共用同一个目录时（main 把别的源码集的目录并进来），只要 main 在编译就算主代码
                     match source_roots
                         .iter_mut()
                         .find(|r: &&mut SourceRoot| &r.path == dir)
@@ -666,82 +798,35 @@ fn convert(projects: Vec<GradleProject>) -> GradleImport {
                     continue;
                 }
                 let targets: Vec<DependencyTarget> = match owner_of(entry) {
-                    Some(module) if module == project_ids[idx] => continue,
-                    Some(module) => match test_output(
-                        &projects[module.0 as usize],
-                        &main_sets[module.0 as usize],
+                    Some(owner_idx) if owner_idx == idx => continue,
+                    Some(owner_idx) => project_targets(
+                        &projects,
+                        &main_sets,
+                        &test_sets,
+                        &standalone_ids,
+                        owner_idx,
                         entry,
-                    ) {
-                        TestOutput::No => vec![DependencyTarget::Module(module)],
-                        TestOutput::Yes => vec![DependencyTarget::ModuleTests(module)],
-                        // 名字里带 test 的 jar 分不清是测试代码还是主代码，两样都算
-                        TestOutput::Maybe => vec![
-                            DependencyTarget::Module(module),
-                            DependencyTarget::ModuleTests(module),
-                        ],
-                    },
+                        true,
+                    ),
                     None => {
                         if !entry.is_file() {
                             continue;
                         }
-                        let id = *library_ids.entry(entry.clone()).or_insert_with(|| {
-                            // 有坐标的构件按 `group:name:version` 命名，和 Maven 导入的一致
-                            let name = set
-                                .coordinates
-                                .get(entry)
-                                .cloned()
-                                .or_else(|| cache_coordinates(entry))
-                                .unwrap_or_else(|| {
-                                    entry
-                                        .file_name()
-                                        .map(|n| n.to_string_lossy().into_owned())
-                                        .unwrap_or_default()
-                                });
-                            import.libraries.push(LibraryData {
-                                name,
-                                jar: entry.clone(),
-                                sources: find_sources_jar(entry),
-                            });
-                            LibraryId((import.libraries.len() - 1) as u32)
-                        });
+                        let id =
+                            intern_library(&mut import.libraries, &mut library_ids, set, entry);
                         vec![DependencyTarget::Library(id)]
                     }
                 };
                 for target in targets {
-                    // 同一个依赖同时出现在 main 和 test 里时保留 Compile
-                    match dependencies.iter_mut().find(|d| d.target == target) {
-                        Some(existing) => {
-                            if scope == Scope::Compile {
-                                existing.scope = Scope::Compile;
-                            }
-                        }
-                        None => dependencies.push(Dependency { target, scope }),
-                    }
+                    push_dependency(&mut dependencies, target, scope);
                 }
             }
-            for coordinate in &set.unresolved {
-                let Some((group, artifact)) = coordinate.split_once(':') else {
-                    continue;
-                };
-                let module = project_ids[idx];
-                match import
-                    .unresolved
-                    .iter_mut()
-                    .find(|d| d.module == module && d.group == group && d.artifact == artifact)
-                {
-                    Some(existing) => {
-                        if scope == Scope::Compile {
-                            existing.scope = Scope::Compile;
-                        }
-                    }
-                    None => import.unresolved.push(crate::UnresolvedDep {
-                        module,
-                        group: group.to_owned(),
-                        artifact: artifact.to_owned(),
-                        scope,
-                    }),
-                }
-            }
+            push_unresolved(
+                &mut import.unresolved,
+                project_ids[idx],
+                &set.unresolved,
+                scope,
+            );
         }
 
         // 注解处理器生成的源码目录
@@ -768,6 +853,126 @@ fn convert(projects: Vec<GradleProject>) -> GradleImport {
         import.modules.push(ModuleData {
             name: project.name.clone(),
             root: project.dir.clone(),
+            source_roots,
+            language_level: project
+                .language_level
+                .as_deref()
+                .and_then(crate::jdk::parse_feature_version),
+            api_release: project.release,
+            test_language_level: None,
+            preview: project.preview,
+            dependencies,
+            output_dirs,
+            encoding: project.encoding.clone().filter(|e| !e.trim().is_empty()),
+            transitive_dependencies: false,
+        });
+    }
+
+    // 既不在 main 也不在 test classpath 上的自定义源码集（java9、jmh、javaPoet 等）：各自作为独立模块
+    for (idx, set_idx, module_id) in standalone {
+        let project = &projects[idx];
+        let set = &project.source_sets[set_idx];
+        let mut source_roots: Vec<SourceRoot> = Vec::new();
+        let mut output_dirs: Vec<SourceRoot> = Vec::new();
+        let mut dependencies: Vec<Dependency> = Vec::new();
+
+        for dir in &set.output_dirs {
+            if !output_dirs.iter().any(|d| &d.path == dir) {
+                output_dirs.push(SourceRoot {
+                    path: dir.clone(),
+                    kind: SourceRootKind::Main,
+                });
+            }
+        }
+        for dir in &set.src_dirs {
+            if !dir.is_dir() {
+                continue;
+            }
+            // 主工程模块已经在编译的目录留给主工程模块（避免共用源码目录重复注册）
+            if let Some(existing) = import.modules[idx]
+                .source_roots
+                .iter()
+                .find(|r| &r.path == dir)
+            {
+                let target = if existing.kind == SourceRootKind::Test {
+                    DependencyTarget::ModuleTests(project_ids[idx])
+                } else {
+                    DependencyTarget::Module(project_ids[idx])
+                };
+                push_dependency(&mut dependencies, target, Scope::Compile);
+                continue;
+            }
+            if !source_roots.iter().any(|r| &r.path == dir) {
+                let kind = if dir.starts_with(&project.build_dir) {
+                    SourceRootKind::Generated
+                } else {
+                    SourceRootKind::Main
+                };
+                source_roots.push(SourceRoot {
+                    path: dir.clone(),
+                    kind,
+                });
+            }
+        }
+        let ap_dir = project
+            .build_dir
+            .join("generated/sources/annotationProcessor/java")
+            .join(&set.name);
+        if ap_dir.is_dir()
+            && !import.modules[idx]
+                .source_roots
+                .iter()
+                .any(|r| r.path == ap_dir)
+            && !source_roots.iter().any(|r| r.path == ap_dir)
+        {
+            source_roots.push(SourceRoot {
+                path: ap_dir,
+                kind: SourceRootKind::Generated,
+            });
+        }
+
+        for entry in &set.classpath {
+            if set.output_dirs.contains(entry) {
+                continue;
+            }
+            let targets: Vec<DependencyTarget> = match owner_of(entry) {
+                Some(owner_idx) => project_targets(
+                    &projects,
+                    &main_sets,
+                    &test_sets,
+                    &standalone_ids,
+                    owner_idx,
+                    entry,
+                    owner_idx != idx,
+                ),
+                None => {
+                    if !entry.is_file() {
+                        continue;
+                    }
+                    let id = intern_library(&mut import.libraries, &mut library_ids, set, entry);
+                    vec![DependencyTarget::Library(id)]
+                }
+            };
+            for target in targets {
+                if target != DependencyTarget::Module(module_id) {
+                    push_dependency(&mut dependencies, target, Scope::Compile);
+                }
+            }
+        }
+        push_unresolved(
+            &mut import.unresolved,
+            module_id,
+            &set.unresolved,
+            Scope::Compile,
+        );
+
+        let root = source_roots
+            .first()
+            .map(|r| r.path.clone())
+            .unwrap_or_else(|| project.dir.join("src").join(&set.name));
+        import.modules.push(ModuleData {
+            name: format!("{}:{}", project.name, set.name),
+            root,
             source_roots,
             language_level: project
                 .language_level
@@ -932,7 +1137,7 @@ mod tests {
     }
 
     /// 名字里不带 test 的自定义源码集：被 main 用到的（连同它们再用到的）算主代码，
-    /// 其余（例如 classpath 里有 test 输出的 jmh）算测试代码。
+    /// 既不在 main 也不在 test classpath 上的（例如 classpath 里有 test 输出的 jmh）独立成模块。
     #[test]
     fn custom_source_sets_follow_main_classpath() {
         let dir = std::env::temp_dir().join(format!("ja-gradle-sets-{}", std::process::id()));
@@ -956,7 +1161,9 @@ mod tests {
                  "classpath": [main, test, guava, junit, jmh_core]}]}
         ]);
         let import = convert(serde_json::from_value(json).unwrap());
+        assert_eq!(import.modules.len(), 2);
         let module = &import.modules[0];
+        let jmh_module = &import.modules[1];
         let kinds = |roots: &[SourceRoot]| -> Vec<(PathBuf, SourceRootKind)> {
             roots.iter().map(|r| (r.path.clone(), r.kind)).collect()
         };
@@ -968,7 +1175,6 @@ mod tests {
                 (api_src, Main),
                 (util_src, Main),
                 (test_src, Test),
-                (jmh_src, Test)
             ]
         );
         assert_eq!(
@@ -978,21 +1184,29 @@ mod tests {
                 (api.clone(), Main),
                 (util.clone(), Main),
                 (test.clone(), Test),
-                (jmh.clone(), Test)
             ]
         );
-        let scope_of = |jar: &Path| {
+        assert_eq!(kinds(&jmh_module.source_roots), [(jmh_src, Main)]);
+        assert_eq!(kinds(&jmh_module.output_dirs), [(jmh.clone(), Main)]);
+        let scope_of = |m: &ModuleData, jar: &Path| {
             let id = import.libraries.iter().position(|l| l.jar == jar).unwrap();
-            module
-                .dependencies
+            m.dependencies
                 .iter()
                 .find(|d| d.target == DependencyTarget::Library(LibraryId(id as u32)))
                 .unwrap()
                 .scope
         };
-        assert_eq!(scope_of(&guava), Scope::Compile);
-        assert_eq!(scope_of(&junit), Scope::Test);
-        assert_eq!(scope_of(&jmh_core), Scope::Test);
+        assert_eq!(scope_of(module, &guava), Scope::Compile);
+        assert_eq!(scope_of(module, &junit), Scope::Test);
+        assert_eq!(scope_of(jmh_module, &jmh_core), Scope::Compile);
+        assert!(jmh_module.dependencies.contains(&Dependency {
+            target: DependencyTarget::Module(ModuleId(0)),
+            scope: Scope::Compile,
+        }));
+        assert!(jmh_module.dependencies.contains(&Dependency {
+            target: DependencyTarget::ModuleTests(ModuleId(0)),
+            scope: Scope::Compile,
+        }));
 
         let graph = base_db::ProjectGraph {
             modules: import.modules,
@@ -1005,7 +1219,16 @@ mod tests {
             [main.clone(), api.clone(), util.clone()]
         );
         let test_runtime = crate::runtime_class_path(&graph, ModuleId(0), true);
-        assert_eq!(test_runtime.output_dirs, [test, jmh, main, api, util]);
+        assert_eq!(
+            test_runtime.output_dirs,
+            [test.clone(), main.clone(), api.clone(), util.clone()]
+        );
+        let jmh_runtime = crate::runtime_class_path(&graph, ModuleId(1), false);
+        assert_eq!(jmh_runtime.output_dirs, std::slice::from_ref(&jmh));
+        assert_eq!(
+            jmh_runtime.entries,
+            [jmh, main, api, util, test, guava, junit, jmh_core]
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -1037,7 +1260,81 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// 别的工程的自定义源码集：被它的 main 用到的是主代码，其余是测试代码；
+    /// 多版本 jar 里的 `java9` 源码集既不在 `main` 也不在 `test` 的 classpath 上：
+    /// 不能并进 `test` 根（否则 `test` 里同名类会解析到 `java9` 那份），而是拆成独立模块；
+    /// 真正出现在 `test` classpath 上的 `testFixtures` 才并进测试根。
+    #[test]
+    fn source_set_outside_main_and_test_classpath_is_isolated() {
+        let dir = std::env::temp_dir().join(format!("ja-gradle-mr-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let touch = |relative: &str| crate::runtime::tests::touch(&dir, relative);
+        let [main, test, fixtures, java9] = ["main", "test", "testFixtures", "java9"]
+            .map(|s| touch(&format!("build/classes/java/{s}/")));
+        let main_src = touch("src/main/java/");
+        let test_src = touch("src/test/java/");
+        let fixtures_src = touch("src/testFixtures/java/");
+        let java9_src = touch("src/main/java9/");
+        let guava = touch("cache/guava-33.0.jar");
+        let json = serde_json::json!([
+            {"name": "mr", "dir": dir, "buildDir": dir.join("build"), "sourceSets": [
+                {"name": "java9", "srcDirs": [java9_src], "outputDirs": [java9],
+                 "classpath": [main, guava]},
+                {"name": "main", "srcDirs": [main_src], "outputDirs": [main],
+                 "classpath": [guava]},
+                {"name": "test", "srcDirs": [test_src], "outputDirs": [test],
+                 "classpath": [main, fixtures, guava]},
+                {"name": "testFixtures", "srcDirs": [fixtures_src], "outputDirs": [fixtures],
+                 "classpath": [main, guava]}]}
+        ]);
+        let import = convert(serde_json::from_value(json).unwrap());
+        let graph = base_db::ProjectGraph {
+            modules: import.modules,
+            libraries: import.libraries,
+            jdk: None,
+        };
+        let (mr_id, main_root) = graph
+            .source_root_of(&main_src.join("app/Impl.java"))
+            .unwrap();
+        assert_eq!(main_root.kind, SourceRootKind::Main);
+        let (test_mod, test_root) = graph
+            .source_root_of(&test_src.join("app/GreeterTest.java"))
+            .unwrap();
+        assert_eq!((test_mod, test_root.kind), (mr_id, SourceRootKind::Test));
+        let (fixtures_mod, fixtures_root) = graph
+            .source_root_of(&fixtures_src.join("app/Fixture.java"))
+            .unwrap();
+        assert_eq!(
+            (fixtures_mod, fixtures_root.kind),
+            (mr_id, SourceRootKind::Test)
+        );
+        // java9 独立成模块，不在 mr 的测试根里，mr 也不依赖它
+        let (java9_id, java9_root) = graph
+            .source_root_of(&java9_src.join("app/Impl.java"))
+            .unwrap();
+        assert_ne!(java9_id, mr_id);
+        assert_eq!(java9_root.kind, SourceRootKind::Main);
+        assert!(!graph
+            .module(mr_id)
+            .source_roots
+            .iter()
+            .any(|r| r.path == java9_src));
+        assert!(!graph.module(mr_id).dependencies.iter().any(|d| matches!(
+            d.target,
+            DependencyTarget::Module(id) | DependencyTarget::ModuleTests(id) if id == java9_id
+        )));
+        assert!(graph.module(java9_id).dependencies.contains(&Dependency {
+            target: DependencyTarget::Module(mr_id),
+            scope: Scope::Compile,
+        }));
+        let test_runtime = crate::runtime_class_path(&graph, mr_id, true);
+        assert_eq!(test_runtime.output_dirs, [test, fixtures, main.clone()]);
+        let java9_runtime = crate::runtime_class_path(&graph, java9_id, false);
+        assert_eq!(java9_runtime.output_dirs, std::slice::from_ref(&java9));
+        assert_eq!(java9_runtime.entries, [java9, main, guava]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 别的工程的自定义源码集：被它的 main 用到的是主代码，既不在 main 也不在 test classpath 上的是独立模块；
     /// 没有 main 源码集的工程照旧看名字。
     #[test]
     fn custom_source_sets_of_other_projects() {
@@ -1074,9 +1371,14 @@ mod tests {
             vec![
                 dep(DependencyTarget::Module(ModuleId(1)), Scope::Compile),
                 dep(DependencyTarget::Module(ModuleId(2)), Scope::Compile),
-                dep(DependencyTarget::ModuleTests(ModuleId(1)), Scope::Test),
+                dep(DependencyTarget::Module(ModuleId(3)), Scope::Test),
                 dep(DependencyTarget::ModuleTests(ModuleId(2)), Scope::Test),
             ]
+        );
+        assert_eq!(import.modules[3].name, "core:bench");
+        assert_eq!(
+            import.modules[3].dependencies,
+            vec![dep(DependencyTarget::Module(ModuleId(1)), Scope::Compile)]
         );
         let kinds: Vec<SourceRootKind> = import.modules[2]
             .output_dirs
