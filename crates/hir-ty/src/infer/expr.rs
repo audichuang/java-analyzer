@@ -770,6 +770,28 @@ impl InferCtx<'_> {
         })
     }
 
+    /// 当前位置这个名字能不能解析成一个变量：外层的局部变量，或者看得见的字段。
+    pub(super) fn name_has_variable(&self, name: &str) -> bool {
+        if self.lookup_local(name).is_some() {
+            return true;
+        }
+        let in_frames = (0..self.frames.len()).any(|depth| {
+            self.visible_field(&self.frames[depth].this_ty, name, depth > 0)
+                .is_some()
+        });
+        let mut receivers: Vec<Ty> = Vec::new();
+        let mut outer = self.outer_class(self.class);
+        while let Some(class) = outer {
+            receivers.push(this_ty(self.db, class));
+            outer = self.outer_class(class);
+        }
+        receivers.extend(self.static_import_classes(name).into_iter().map(Ty::class));
+        in_frames
+            || receivers
+                .iter()
+                .any(|receiver| self.visible_field(receiver, name, false).is_some())
+    }
+
     fn resolve_simple_name(&mut self, name_ref: &ast::NameRef) -> Value {
         let db = self.db;
         let name = name_ref.text();

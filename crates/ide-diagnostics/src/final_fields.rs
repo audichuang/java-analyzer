@@ -382,6 +382,7 @@ pub(crate) fn uninitialized_final_fields(view: &View<'_>, out: &mut Vec<Diagnost
                 reportable: Some(&uses.reads),
                 bad_reads: Vec::new(),
                 labeled_breaks: Vec::new(),
+                initializer: None,
             };
             // 初始化块和字段初值按顺序执行
             for (_, node) in initializers.iter().filter(|(s, _)| *s == is_static) {

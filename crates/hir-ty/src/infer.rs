@@ -256,6 +256,8 @@ pub(crate) struct BodyInference {
     /// 实参列表（`ARG_LIST`）范围 → 调用信息
     calls: FxHashMap<TextRange, CallInfo>,
     diagnostics: Vec<InferDiagnostic>,
+    /// 写明类型的局部变量，声明之前它的名字在初始化式处能解析成别的变量（外层的局部变量或字段）
+    own_initializer_shadows: Vec<LocalId>,
 }
 
 impl BodyInference {
@@ -323,6 +325,11 @@ impl InferenceResult {
 
     pub fn local(&self, id: LocalId) -> &LocalData {
         &self.locals[id as usize]
+    }
+
+    /// 在 `local` 自己的初始化式里，它的名字不算它时能不能解析成别的变量。
+    pub fn shadows_in_own_initializer(&self, local: LocalId) -> bool {
+        self.data.own_initializer_shadows.contains(&local)
     }
 
     pub fn locals(&self) -> &[LocalData] {
@@ -1408,6 +1415,16 @@ impl<'a> InferCtx<'a> {
             }
             let mut ty = declared.clone();
             let mut init_certain = false;
+            // 写明类型的局部变量在自己的初始化式里就在作用域内（JLS 6.3，`int a = a = 1;`）；
+            // `var` 不能引用自己（JLS 14.4.1），推断完初始化式才声明
+            let early = (!is_var).then(|| declarator.name()).flatten().map(|name| {
+                let shadows = self.name_has_variable(&name.text());
+                let id = self.declare(&name, declared.clone(), kind);
+                if shadows {
+                    self.result.own_initializer_shadows.push(id);
+                }
+                id
+            });
             if let Some(init) = declarator.initializer() {
                 let expected = if is_var { None } else { Some(&declared) };
                 self.declared_target = !is_var;
@@ -1452,7 +1469,7 @@ impl<'a> InferCtx<'a> {
                 }
             }
             if let Some(name) = declarator.name() {
-                let id = self.declare(&name, ty, kind);
+                let id = early.unwrap_or_else(|| self.declare(&name, ty, kind));
                 if is_var && !init_certain {
                     self.uncertain_locals.insert(id);
                 }

@@ -432,6 +432,13 @@ fn is_simple_reference(expr: &ast::Expr) -> bool {
 ///
 /// 也用来检查构造器是否给 blank final 字段赋了值：这时 `refs` 里是字段的简单名和 `this.x`
 /// 的名字。
+/// 条件运算的哪些部分会求值。
+enum Evaluated {
+    Only(bool),
+    Both,
+    Neither,
+}
+
 pub(crate) struct DefiniteAssignment<'a> {
     /// 该变量所有引用（`NAME_REF`）的范围
     pub(crate) refs: &'a FxHashSet<TextRange>,
@@ -445,6 +452,9 @@ pub(crate) struct DefiniteAssignment<'a> {
     pub(crate) bad_reads: Vec<TextRange>,
     /// 还没走到目标语句的 `break 标签`：(标签, 跳转时是否已赋值)
     pub(crate) labeled_breaks: Vec<(SmolStr, bool)>,
+    /// 分析的是变量自己的初始化式时为 `Some`：按 JLS 16 区分 `&&`、`||`、`?:` 里会不会求值的
+    /// 部分，并且走进 lambda 和匿名类。值是条件可能是算不出值的常量时，那部分要不要当作会求值
+    pub(crate) initializer: Option<bool>,
 }
 
 impl DefiniteAssignment<'_> {
@@ -492,7 +502,14 @@ impl DefiniteAssignment<'_> {
     /// 按求值顺序走一遍表达式（或任何不含需要单独处理的语句的节点）。
     pub(crate) fn expr(&mut self, node: &SyntaxNode) {
         match node.kind() {
+            SyntaxKind::LAMBDA_EXPR | SyntaxKind::CLASS_BODY if self.initializer.is_some() => {
+                for child in node.children() {
+                    self.expr(&child);
+                }
+            }
             SyntaxKind::LAMBDA_EXPR | SyntaxKind::CLASS_BODY => {}
+            SyntaxKind::BINARY_EXPR if self.initializer.is_some() && self.short_circuit(node) => {}
+            SyntaxKind::CONDITIONAL_EXPR if self.initializer.is_some() => self.conditional(node),
             SyntaxKind::NAME_REF => {
                 if self.refs.contains(&node.text_range()) {
                     self.read(node.text_range());
@@ -527,6 +544,92 @@ impl DefiniteAssignment<'_> {
                     self.expr(&child);
                 }
             }
+        }
+    }
+
+    /// `a && b`、`a || b`：`b` 只在 `a` 不是让它短路的常量时求值。不是这两种运算时返回 `false`。
+    fn short_circuit(&mut self, node: &SyntaxNode) -> bool {
+        let Some(binary) = ast::BinaryExpr::cast(node.clone()) else {
+            return false;
+        };
+        let and = match binary.op_kind() {
+            Some(SyntaxKind::AMP_AMP) => true,
+            Some(SyntaxKind::PIPE_PIPE) => false,
+            _ => return false,
+        };
+        let Some(lhs) = binary.lhs() else {
+            return false;
+        };
+        self.expr(lhs.syntax());
+        let evaluated = match self.condition_value(&lhs) {
+            Evaluated::Only(value) => value == and,
+            Evaluated::Both => true,
+            Evaluated::Neither => false,
+        };
+        let before = self.assigned;
+        if let Some(rhs) = binary.rhs().filter(|_| evaluated) {
+            self.expr(rhs.syntax());
+        }
+        // 右边不一定求值，里面的赋值不算数
+        self.assigned = before;
+        true
+    }
+
+    /// `c ? t : f`：常量条件只求值一边，否则两边都可能求值，之后两边都赋过值才算赋过值。
+    fn conditional(&mut self, node: &SyntaxNode) {
+        let Some(cond) = ast::ConditionalExpr::cast(node.clone()) else {
+            return;
+        };
+        let Some(condition) = cond.condition() else {
+            return;
+        };
+        self.expr(condition.syntax());
+        let then = cond.then_expr().map(|e| e.syntax().clone());
+        let other = cond.else_expr().map(|e| e.syntax().clone());
+        let entry = self.assigned;
+        self.assigned = match self.condition_value(&condition) {
+            Evaluated::Only(true) => self.branch(then, entry),
+            Evaluated::Only(false) => self.branch(other, entry),
+            Evaluated::Both => {
+                let after_then = self.branch(then, entry);
+                let after_else = self.branch(other, entry);
+                after_then && after_else
+            }
+            Evaluated::Neither => entry,
+        };
+    }
+
+    /// 初始化式里的条件决定了哪边求值。字面量 `true`/`false` 直接定下来；里面有方法调用、
+    /// `new`、赋值、这个变量本身等的肯定不是常量，两边都可能求值；其余可能是算不出值的常量
+    /// （`static final` 字段），按 `initializer` 的设定处理。
+    fn condition_value(&self, condition: &ast::Expr) -> Evaluated {
+        let condition = strip_parens(condition.clone());
+        if let ast::Expr::Literal(literal) = &condition {
+            match literal.syntax().first_token().map(|t| t.kind()) {
+                Some(SyntaxKind::TRUE_KW) => return Evaluated::Only(true),
+                Some(SyntaxKind::FALSE_KW) => return Evaluated::Only(false),
+                _ => {}
+            }
+        }
+        let not_constant = condition.syntax().descendants_with_tokens().any(|n| {
+            matches!(
+                n.kind(),
+                SyntaxKind::METHOD_CALL
+                    | SyntaxKind::NEW_EXPR
+                    | SyntaxKind::ARRAY_CREATION_EXPR
+                    | SyntaxKind::ASSIGN_EXPR
+                    | SyntaxKind::POSTFIX_EXPR
+                    | SyntaxKind::INSTANCEOF_EXPR
+                    | SyntaxKind::ARRAY_ACCESS
+                    | SyntaxKind::LAMBDA_EXPR
+                    | SyntaxKind::PLUS_PLUS
+                    | SyntaxKind::MINUS_MINUS
+            ) || (n.kind() == SyntaxKind::NAME_REF && self.refs.contains(&n.text_range()))
+        });
+        if not_constant || self.initializer == Some(true) {
+            Evaluated::Both
+        } else {
+            Evaluated::Neither
         }
     }
 
@@ -844,18 +947,23 @@ fn uninitialized_reads(
         let Some(declarator) = declarator else {
             continue;
         };
-        if declarator.initializer().is_some() {
-            continue;
-        }
+        let init = declarator.initializer();
         // 只处理直接写在块里的 `T x;`（for 的初始化部分、switch 分支里的声明不处理）
-        let Some(decl) = declarator
+        let decl = declarator
             .syntax()
             .parent()
             .filter(|p| p.kind() == SyntaxKind::LOCAL_VAR_DECL)
-        else {
+            .filter(|decl| decl.parent().is_some_and(|p| p.kind() == SyntaxKind::BLOCK));
+        if init.is_none() && decl.is_none() {
             continue;
+        }
+        // 绝大多数初始化式里根本没有这个名字
+        let mentions_self = |init: &ast::Expr| {
+            init.syntax()
+                .descendants()
+                .any(|n| n.kind() == SyntaxKind::NAME_REF && n.text() == local.name.as_str())
         };
-        if decl.parent().is_none_or(|p| p.kind() != SyntaxKind::BLOCK) {
+        if init.as_ref().is_some_and(|init| !mentions_self(init)) {
             continue;
         }
 
@@ -874,18 +982,29 @@ fn uninitialized_reads(
             reportable: None,
             bad_reads: Vec::new(),
             labeled_breaks: Vec::new(),
+            // 判断不了的部分照原来的结论：名字能解析成别的变量时原来不报错，就不走；否则原来
+            // 报 unresolved-name，这里当作会求值
+            initializer: init
+                .is_some()
+                .then(|| !result.shadows_in_own_initializer(idx as hir::LocalId)),
         };
-        // 同一条声明里靠后的声明符（`int a, b = a;`）
-        for later in decl
-            .children()
-            .filter(|c| c.text_range().start() > declarator.syntax().text_range().end())
-        {
-            analysis.expr(&later);
-        }
-        let mut next = decl.next_sibling();
-        while let Some(stmt) = next {
-            analysis.expr(&stmt);
-            next = stmt.next_sibling();
+        if let Some(init) = &init {
+            // 变量在自己的初始化式里就在作用域内：`int a = a + 1;` 读的是还没赋值的它，
+            // `int a = a = 1;` 先赋值再读。初始化式之后它就赋过值了
+            analysis.expr(init.syntax());
+        } else if let Some(decl) = decl {
+            // 同一条声明里靠后的声明符（`int a, b = a;`）
+            for later in decl
+                .children()
+                .filter(|c| c.text_range().start() > declarator.syntax().text_range().end())
+            {
+                analysis.expr(&later);
+            }
+            let mut next = decl.next_sibling();
+            while let Some(stmt) = next {
+                analysis.expr(&stmt);
+                next = stmt.next_sibling();
+            }
         }
         for range in analysis.bad_reads {
             out.push(Diagnostic {

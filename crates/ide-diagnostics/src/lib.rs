@@ -2241,6 +2241,106 @@ class Main {
         );
     }
 
+    /// 局部变量在自己的初始化式里就在作用域内（JLS 6.3）：`int x = x = 1;` 合法，
+    /// `int z = z + 1;`、遮蔽字段的 `int a = a;` 读的是还没赋值的局部变量（javac 报可能尚未初始化）。
+    /// `var` 不能引用自己，仍然报找不到。
+    #[test]
+    fn local_is_in_scope_in_its_own_initializer() {
+        let diags = check(
+            r#"
+class Main {
+    int a;
+    int f() {
+        int x = x = 1;
+        int y = (y = 2) + y;
+        int z = z + 1;
+        int a = a;
+        var v = v = 3;
+        return x + y + z + a + v;
+    }
+}
+"#,
+        );
+        let errors: Vec<(DiagnosticCode, &str)> = diags
+            .iter()
+            .filter(|(code, _)| {
+                matches!(
+                    code,
+                    DiagnosticCode::UninitializedVariable | DiagnosticCode::UnresolvedName
+                )
+            })
+            .map(|(code, text)| (*code, text.as_str()))
+            .collect();
+        assert_eq!(
+            errors,
+            [
+                (DiagnosticCode::UninitializedVariable, "z"),
+                (DiagnosticCode::UninitializedVariable, "a"),
+                (DiagnosticCode::UnresolvedName, "v"),
+            ],
+            "{diags:?}"
+        );
+    }
+
+    /// 初始化式里读自己时按 JLS 16 区分会不会求值：`false && x`、`true || y`、`true ? 1 : z`
+    /// 里不会求值的部分不报；条件不是常量时报；lambda 和匿名类里读自己也报（javac 都是
+    /// `might not have been initialized`）。`F` 是 `static final` 常量、又有同名字段时和原来一样不报。
+    #[test]
+    fn own_initializer_reads_follow_evaluation() {
+        let diags = check(
+            r#"
+class Main {
+    static final boolean F = false;
+    boolean x, y, w;
+    int z;
+    boolean shortCircuit() {
+        boolean x = false && x;
+        boolean y = true || y;
+        boolean w = F && w;
+        return x || y || w;
+    }
+    int ternary() {
+        int z = true ? 1 : z;
+        return z;
+    }
+    boolean param(boolean c) {
+        boolean p = c && p;
+        boolean q = c ? true : q;
+        return p && q;
+    }
+    Runnable lambda() {
+        Runnable self = () -> self.run();
+        return self;
+    }
+    Runnable anonymous() {
+        Runnable r = new Runnable() { public void run() { r.run(); } };
+        return r;
+    }
+}
+"#,
+        );
+        let errors: Vec<_> = diags
+            .iter()
+            .filter(|(code, _)| {
+                matches!(
+                    code,
+                    DiagnosticCode::UninitializedVariable | DiagnosticCode::UnresolvedName
+                )
+            })
+            .map(|(code, text)| (*code, text.as_str()))
+            .collect();
+        assert_eq!(
+            errors,
+            [
+                (DiagnosticCode::UninitializedVariable, "p"),
+                (DiagnosticCode::UninitializedVariable, "q"),
+                (DiagnosticCode::UninitializedVariable, "self"),
+                (DiagnosticCode::UninitializedVariable, "r"),
+            ],
+            "{diags:?}"
+        );
+    }
+
     #[test]
     fn definite_assignment_has_no_false_positives() {
         let diags = check(
