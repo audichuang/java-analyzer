@@ -634,12 +634,18 @@ impl InferCtx<'_> {
                 }
                 let results = self.yield_tys.pop().unwrap_or_default();
                 // 各分支结果按条件表达式的规则合并（`1` 和 `2L` 得到 long）
-                results
+                let results: Vec<Ty> = results
                     .into_iter()
                     .filter(|ty| !matches!(ty, Ty::Unknown | Ty::Null))
-                    .reduce(|a, b| self.merge_branches(&a, &b))
-                    .or_else(|| expected.cloned())
-                    .unwrap_or(Ty::Unknown)
+                    .collect();
+                self.merge_all(&results, |this, results| {
+                    results
+                        .iter()
+                        .cloned()
+                        .reduce(|a, b| this.merge_with(&a, &b, false).0)
+                })
+                .or_else(|| expected.cloned())
+                .unwrap_or(Ty::Unknown)
             }
         };
         Value::Ty(ty)
@@ -3108,9 +3114,12 @@ impl InferCtx<'_> {
             result = if returns.is_empty() {
                 Ty::Void
             } else {
-                returns
+                // 各个 `return` 的类型合并（最小上界），不是第一个的类型
+                let returns: Vec<Ty> = returns
                     .into_iter()
-                    .find(|ty| !matches!(ty, Ty::Unknown | Ty::Null))
+                    .filter(|ty| !matches!(ty, Ty::Unknown | Ty::Null))
+                    .collect();
+                self.merge_all(&returns, |_, returns| returns.first().cloned())
                     .unwrap_or(Ty::Unknown)
             };
         }
@@ -3315,15 +3324,42 @@ impl InferCtx<'_> {
 
     /// 条件表达式两个分支的合并类型（JLS §15.25 的简化版）。
     fn merge_branches(&self, a: &Ty, b: &Ty) -> Ty {
+        self.merge_with(a, b, true).0
+    }
+
+    /// 依次合并几个分支的类型。最小上界不可靠（交集、`Object`、算不出来）而退回第一个类型的
+    /// 只要出现一次，逐个合并的结果就和整体的最小上界、原来的结果都可能不同：这时整组按
+    /// `fallback`（原来的做法）算。
+    fn merge_all(
+        &self,
+        tys: &[Ty],
+        fallback: impl FnOnce(&Self, &[Ty]) -> Option<Ty>,
+    ) -> Option<Ty> {
+        let mut fell_back = false;
+        let merged = tys.iter().cloned().reduce(|a, b| {
+            let (ty, fell) = self.merge_with(&a, &b, true);
+            fell_back |= fell;
+            ty
+        });
+        if fell_back {
+            fallback(self, tys)
+        } else {
+            merged
+        }
+    }
+
+    /// 合并两个分支的类型；`use_lub` 为假时互不相干的引用类型取第一个（原来的做法）。
+    /// 第二个值表示最小上界不可靠而退回了第一个类型。
+    fn merge_with(&self, a: &Ty, b: &Ty, use_lub: bool) -> (Ty, bool) {
         let db = self.db;
         if a == b {
-            return a.clone();
+            return (a.clone(), false);
         }
         match (a, b) {
             // 另一个分支是 `null` 时结果就是那个推不出来的类型，不能当作 `null` 往下用
-            (Ty::Unknown, Ty::Null) | (Ty::Null, Ty::Unknown) => Ty::Unknown,
-            (Ty::Unknown, other) | (other, Ty::Unknown) => other.clone(),
-            (Ty::Null, other) | (other, Ty::Null) => other.boxed(db),
+            (Ty::Unknown, Ty::Null) | (Ty::Null, Ty::Unknown) => (Ty::Unknown, false),
+            (Ty::Unknown, other) | (other, Ty::Unknown) => (other.clone(), false),
+            (Ty::Null, other) | (other, Ty::Null) => (other.boxed(db), false),
             _ => {
                 if a.is_primitive() || b.is_primitive() {
                     // 基本类型和它的包装类（`byte` 和 `Byte`）得到这个基本类型，`byte` 和 `short`
@@ -3331,22 +3367,32 @@ impl InferCtx<'_> {
                     if let (Some(x), Some(y)) = (a.unboxed(db), b.unboxed(db)) {
                         use PrimitiveType::{Byte, Short};
                         if x == y {
-                            return Ty::Primitive(x);
+                            return (Ty::Primitive(x), false);
                         }
                         if matches!((x, y), (Byte, Short) | (Short, Byte)) {
-                            return Ty::Primitive(Short);
+                            return (Ty::Primitive(Short), false);
                         }
                     }
                     let numeric = self.numeric_result(a, b);
                     if !numeric.is_unknown() {
-                        return numeric;
+                        return (numeric, false);
                     }
                 }
                 let (a, b) = (a.boxed(db), b.boxed(db));
                 if is_subtype(db, &a, &b) {
-                    b
+                    (b, false)
+                } else if is_subtype(db, &b, &a) || !use_lub {
+                    (a, false)
                 } else {
-                    a
+                    // 互不相干的两个引用类型：最小上界（JLS §15.25.3）。是交集、`Object`（实参
+                    // 类型是 `Object` 时不拿来判断适用性，原来按第一个类型能报的错会漏掉）或者算不
+                    // 出来时照原来用第一个
+                    let lub = crate::subtype::lub(db, &[a.clone(), b]);
+                    if crate::method_resolution::lub_is_reliable(db, &lub) {
+                        (lub, false)
+                    } else {
+                        (a, true)
+                    }
                 }
             }
         }

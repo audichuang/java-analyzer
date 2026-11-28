@@ -1724,6 +1724,25 @@ fn constructor_target(text: &str) -> String {
     full.split(')').next().unwrap().to_owned() + ")"
 }
 
+/// 类型参数从几个实参得到的下界、条件表达式的两个分支取最小上界，不是第一个的类型。
+#[test]
+fn lub_picks_the_overload() {
+    let src = r#"
+class Base {}
+class Circle extends Base {}
+class Square extends Base {}
+class Main {
+    static <T> T pick(T a, T b) { return a; }
+    static int f(Base x) { return 1; }
+    static String f(Circle x) { return "c"; }
+    void use(boolean b) { f$0(pick(new Circle(), new Square())); f(b ? new Circle() : new Square()); }
+}
+"#;
+    assert_eq!(constructor_target(src), "static int f(Base x)");
+    let conditional = src.replace("f$0(", "f(").replace("f(b ?", "f$0(b ?");
+    assert_eq!(constructor_target(&conditional), "static int f(Base x)");
+}
+
 /// 菱形构造在 `Box(T)` 和更具体的 `Box(CharSequence)` 之间按 JLS 15.12.2.5 选后者，
 /// 和声明顺序无关；显式给出类型实参时 `T` 已经定下来，照常比较代换后的形参。
 #[test]

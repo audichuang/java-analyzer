@@ -1865,6 +1865,162 @@ class Main {
         assert!(unresolved.is_empty(), "{diags:?}");
     }
 
+    /// 类型参数从几个实参得到的下界、条件表达式的两个分支，类型都是最小上界
+    /// （JLS 18.4、15.25.3），不是第一个的类型：`pick(Circle, Square)` 和 `b ? Circle : Square`
+    /// 是 `Base`；按第一个实参算，`h(...)` 两个候选都适用，会误报有歧义。最小上界是交集或
+    /// `Object` 时照旧用第一个实参的类型（见下一个测试）。泛型类的类型实参
+    /// 各不相同时写成 `?`（`Rank<I1>` 和 `Rank<D1>` 是 `Rank<?>`），相同时保留（`listOf(SSpec<Fake,
+    /// String>, MSpec<Fake, String>)` 是 `Lst<Spec<Fake, String>>`）；通配符不能和 `Class<Fake>`
+    /// 给出的 `E = Fake` 合并成违反上界的 `Object`。javac
+    /// 编译无错误，选的是 `f(Base)`、`h(Named)`、`g(Object)`、`k(Rank)` 和 `add`。
+    #[test]
+    fn inference_and_conditional_take_the_lub() {
+        let diags = check(
+            r#"
+interface Shape {}
+interface Named {}
+class Base implements Shape {}
+class Circle extends Base implements Named {}
+class Square extends Base {}
+class Stone implements Named {}
+interface Rank<T> {}
+interface Lst<T> {}
+interface Spec<E, K> {}
+interface SSpec<E, K> extends Spec<E, K> {}
+interface MSpec<E, K> extends Spec<E, K> {}
+interface Ext {}
+class Fake implements Ext {}
+class Num {}
+class I1 extends Num implements Rank<I1> {}
+class D1 extends Num implements Rank<D1> {}
+public class Main {
+    static <T> T pick(T a, T b) { return a; }
+    static <T> T pick3(T a, T b, T c) { return a; }
+    static int k(Rank<? extends Num> r) { return 3; }
+    static <T> Lst<T> listOf(T a, T b) { return null; }
+    static <E extends Ext> int add(Class<E> type, Lst<Spec<E, ?>> specs) { return 4; }
+    static int f(Base x) { return 1; }
+    static String f(Circle x) { return "c"; }
+    static int g(Object x) { return 2; }
+    static String g(Circle x) { return "c"; }
+    static String h(Base x) { return "b"; }
+    static String h(Named x) { return "n"; }
+    void use(boolean b) {
+        int a1 = f(pick(new Circle(), new Square()));
+        int a2 = f(b ? new Circle() : new Square());
+        String a5 = h(pick(new Circle(), new Stone()));
+        int a6 = f(pick3(new Circle(), new Square(), new Circle()));
+        int a7 = g(pick3(new Stone(), new Square(), new Circle()));
+        int a8 = k(pick(new I1(), new D1()));
+    }
+    void specs(SSpec<Fake, String> s, MSpec<Fake, String> m) {
+        int a9 = add(Fake.class, listOf(s, m));
+    }
+}
+"#,
+        );
+        let wrong: Vec<_> = diags
+            .iter()
+            .filter(|(code, _)| {
+                matches!(
+                    code,
+                    DiagnosticCode::TypeMismatch
+                        | DiagnosticCode::ArgumentMismatch
+                        | DiagnosticCode::AmbiguousCall
+                )
+            })
+            .collect();
+        assert!(wrong.is_empty(), "{diags:?}");
+    }
+
+    /// 只合并下界：`List<? super T>` 收 `List<Object>` 给的是上界，`T` 仍是第一个实参的 `String`。
+    /// 最小上界是交集（`Cmp & Ser`）或 `Object` 时照旧用第一个实参的类型，明显不适用的调用照样
+    /// 报错：javac 对 `f(of(new P(), new Q()).get())` 报 `incompatible types`，对
+    /// `f(of(new P(), new Q2()).get())` 报找不到适用的方法；第一个调用编译无错误。
+    #[test]
+    fn inference_joins_only_lower_bounds() {
+        let diags = check(
+            r#"
+interface Sink<T> {}
+interface Cmp {}
+interface Ser {}
+class P implements Cmp, Ser {}
+class Q implements Cmp, Ser {}
+class Q2 {}
+class L {}
+interface Lst<E> { E get(); }
+public class Main {
+    static <T> T keep(T x, Sink<? super T> sink) { return x; }
+    static <E> Lst<E> of(E a, E b) { return null; }
+    static String f(Cmp x, int extra) { return "0"; }
+    static String f(L x) { return "1"; }
+    String use(Sink<Object> sink) {
+        String kept = keep("s", sink);
+        String other = f(of(new P(), new Q2()).get());
+        return f(of(new P(), new Q()).get());
+    }
+}
+"#,
+        );
+        let errors: Vec<_> = diags
+            .iter()
+            .filter(|(code, _)| {
+                matches!(
+                    code,
+                    DiagnosticCode::TypeMismatch
+                        | DiagnosticCode::ArgumentMismatch
+                        | DiagnosticCode::AmbiguousCall
+                )
+            })
+            .map(|(code, _)| *code)
+            .collect();
+        assert_eq!(
+            errors,
+            [
+                DiagnosticCode::ArgumentMismatch,
+                DiagnosticCode::ArgumentMismatch
+            ],
+            "{diags:?}"
+        );
+    }
+
+    /// 块体 lambda 的结果类型是各个 `return` 的最小上界，不是第一个 `return` 的：第一个返回
+    /// `W`、第二个返回 `Req` 时 `map` 的 `U` 是 `Req`，`orElse(r)` 适用。javac 编译无错误。
+    #[test]
+    fn lambda_result_is_the_lub_of_its_returns() {
+        let diags = check(
+            r#"
+interface Fn<A, B> { B apply(A a); }
+interface Opt<T> {
+    <U> Opt<U> map(Fn<? super T, ? extends U> f);
+    T orElse(T other);
+}
+interface Req {}
+class W implements Req {}
+public class Main {
+    Req first(Opt<String> o, Req r) {
+        return o.map(s -> { if (s == null) { return new W(); } return r; }).orElse(r);
+    }
+    Req second(Opt<String> o, Req r) {
+        return o.map(s -> { if (s == null) { return r; } return new W(); }).orElse(r);
+    }
+}
+"#,
+        );
+        let wrong: Vec<_> = diags
+            .iter()
+            .filter(|(code, _)| {
+                matches!(
+                    code,
+                    DiagnosticCode::TypeMismatch
+                        | DiagnosticCode::ArgumentMismatch
+                        | DiagnosticCode::AmbiguousCall
+                )
+            })
+            .collect();
+        assert!(wrong.is_empty(), "{diags:?}");
+    }
+
     /// 两个同参数个数的泛型构造器竞争、实参里夹着多态表达式（菱形构造）时，
     /// lambda 形参的类型要来自幸存候选解出来的签名，而不是第一个实参的类型。
     /// javac 编译无警告（JLS 18.5.2 / 18.5.4）。

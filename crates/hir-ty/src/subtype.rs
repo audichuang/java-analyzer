@@ -548,3 +548,89 @@ impl<'a> Incompatibility<'a> {
         }
     }
 }
+
+/// 几个类型的最小上界（JLS §4.10.4）：其中一个是其余所有的父类型时就是它；否则取擦除后的
+/// 公共父类型里最具体的那些（MEC），不止一个时是它们的交集。泛型类的类型实参逐个看：各个类型
+/// 在这个位置上都相同时就是它（JLS 的 lcta(U, U) = U），不同时不推，写成 `?`（真正的最小上界
+/// 是它的子类型）。继承链不全、有未知类型时返回 `Unknown`。
+pub fn lub(db: &dyn Db, tys: &[Ty]) -> Ty {
+    if tys.is_empty() || tys.iter().any(Ty::contains_unknown) {
+        return Ty::Unknown;
+    }
+    if let Some(top) = tys
+        .iter()
+        .find(|top| tys.iter().all(|ty| is_subtype(db, ty, top)))
+    {
+        return top.clone();
+    }
+    let mut classes = Vec::with_capacity(tys.len());
+    for ty in tys {
+        let Ty::Class(class, _) = ty else {
+            return Ty::Unknown;
+        };
+        classes.push(*class);
+    }
+    let with_supers = |class: ClassId| {
+        let mut res = hir_def::all_supers(db, class);
+        res.push(class);
+        res
+    };
+    // 继承链上有解析不了的父类型时，公共父类型可能少算
+    let resolved = |class: ClassId| {
+        hir_def::class_header(db, class).is_some_and(|data| {
+            data.superclass.iter().count() + data.interfaces.len()
+                == class_supertypes(db, class).len()
+        })
+    };
+    if !classes
+        .iter()
+        .all(|&class| with_supers(class).into_iter().all(resolved))
+    {
+        return Ty::Unknown;
+    }
+    let common: Vec<ClassId> = with_supers(classes[0])
+        .into_iter()
+        .filter(|&sup| {
+            classes
+                .iter()
+                .all(|&class| hir_def::is_subclass_of(db, class, sup))
+        })
+        .collect();
+    let mut minimal: Vec<Ty> = common
+        .iter()
+        .copied()
+        .filter(|&sup| {
+            !common
+                .iter()
+                .any(|&other| other != sup && hir_def::is_subclass_of(db, other, sup))
+        })
+        .map(|class| {
+            let n_params = hir_def::class_header(db, class).map_or(0, |d| d.type_params.len());
+            if n_params == 0 {
+                return Ty::class(class);
+            }
+            let seen: Option<Vec<Ty>> = tys
+                .iter()
+                .map(|ty| find_super(db, ty, class).filter(|s| s.type_args().len() == n_params))
+                .collect();
+            let args = (0..n_params)
+                .map(|i| match &seen {
+                    Some(seen)
+                        if seen
+                            .iter()
+                            .all(|s| s.type_args()[i] == seen[0].type_args()[i]) =>
+                    {
+                        seen[0].type_args()[i].clone()
+                    }
+                    _ => Ty::Wildcard(Wildcard::Unbounded),
+                })
+                .collect();
+            Ty::class_with_args(class, args)
+        })
+        .collect();
+    match minimal.len() {
+        0 => Ty::Unknown,
+        1 => minimal.pop().unwrap_or_default(),
+        _ => Ty::Intersection(minimal.into()),
+    }
+}

@@ -15,7 +15,7 @@ use hir_def::{GenericOwner, MethodId, TypeParamId};
 use crate::{
     lower::{method_sig, type_param_bounds, MethodSig},
     members::{functional_method, MethodCandidate},
-    subtype::{find_super, find_super_keeping_raw, is_assignable, is_subtype},
+    subtype::{find_super, find_super_keeping_raw, is_assignable, is_subtype, lub},
     ty::{Subst, Ty},
 };
 
@@ -45,6 +45,15 @@ pub struct Inference {
     /// 目标类型可以把变量定成它的参数化父类型（`T data` 接收 `new TreeList()`，目标要求
     /// `T = List<String>`，靠未经检查的转换适用）
     pub from_raw: Vec<TypeParamId>,
+    /// 绑定是由几个实参的下界合并（取最小上界）得到的类型参数：后面的实参只能接着合并，
+    /// 不能把绑定覆盖成自己的类型（即使合并出来的是 `Object` 或 `Unknown`）
+    pub joined: Vec<TypeParamId>,
+    /// `unify` 当前走到的位置给出的是下界（直接实参、`? extends`、数组元素）。`? super`、
+    /// 不变的类型实参给出的是上界或相等约束，不和已有的绑定合并
+    lower: bool,
+    /// 最小上界不可靠而照原来保留第一个实参类型的类型参数：之后不再合并（逐个合并不满足结合律，
+    /// 接着合并会得到和原来、和整体的最小上界都不同的类型）
+    kept_first: Vec<TypeParamId>,
 }
 
 impl Inference {
@@ -54,6 +63,9 @@ impl Inference {
             bindings: Subst::empty(),
             approximate: Vec::new(),
             from_raw: Vec::new(),
+            joined: Vec::new(),
+            lower: true,
+            kept_first: Vec::new(),
         }
     }
 
@@ -65,6 +77,7 @@ impl Inference {
     /// （多半来自 `Class<?>` 这类不带信息的实参）或者还不完整，后面更具体的实参可以覆盖它。
     fn can_bind_from_arg(&self, db: &dyn Db, param: TypeParamId) -> bool {
         self.owners.contains(&param.owner)
+            && !self.joined.contains(&param)
             && self
                 .bindings
                 .get(param)
@@ -78,7 +91,11 @@ impl Inference {
         }
         match formal {
             Ty::TypeParam(param) => {
-                if self.can_bind_from_arg(db, *param) {
+                if !self.can_bind_from_arg(db, *param) {
+                    if self.lower {
+                        self.join_lower_bound(db, *param, actual);
+                    }
+                } else {
                     // 类型实参不能是基本类型；通配符取它的界来近似捕获转换
                     self.bindings
                         .set(*param, actual.wildcard_bound(db).boxed(db));
@@ -104,7 +121,11 @@ impl Inference {
                     return;
                 }
                 let bound = formal.wildcard_bound(db);
+                let lower = self.lower;
+                self.lower =
+                    lower && !matches!(formal, Ty::Wildcard(crate::ty::Wildcard::Super(_)));
                 self.unify(db, &bound, &actual.wildcard_bound(db));
+                self.lower = lower;
             }
             Ty::Array(formal_element) => {
                 if let Ty::Array(actual_element) = actual {
@@ -122,12 +143,49 @@ impl Inference {
                     return;
                 }
                 if let Some(found) = find_super(db, &actual, *class) {
+                    let lower = self.lower;
                     for (formal_arg, actual_arg) in formal_args.iter().zip(found.type_args()) {
+                        // 不变的类型实参（`List<T>` 收 `List<String>`）是相等约束
+                        self.lower = lower && matches!(formal_arg, Ty::Wildcard(_));
                         self.unify(db, formal_arg, actual_arg);
                     }
+                    self.lower = lower;
                 }
             }
             _ => {}
+        }
+    }
+
+    /// 已经绑定的类型参数又从另一个实参得到一个下界：绑定取两者的最小上界（JLS §18.4），
+    /// 而不是留着第一个实参的类型。
+    fn join_lower_bound(&mut self, db: &dyn Db, param: TypeParamId, actual: &Ty) {
+        // 通配符不提供信息（`List<Spec<?, ?>>` 对 `List<Spec<E, ?>>` 不说明 `E` 是什么）
+        if !self.owners.contains(&param.owner)
+            || matches!(actual, Ty::Wildcard(_))
+            || self.kept_first.contains(&param)
+        {
+            return;
+        }
+        let Some(bound) = self.bindings.get(param).cloned() else {
+            return;
+        };
+        let actual = actual.wildcard_bound(db).boxed(db);
+        if is_subtype(db, &actual, &bound) {
+            return;
+        }
+        let joined = lub(db, &[bound.clone(), actual.clone()]);
+        // 最小上界不可靠：照原来的做法，只有现有绑定是 `Object` 或不完整时才换成这个实参
+        if !lub_is_reliable(db, &joined) {
+            if bound == Ty::object(db) || bound.contains_unknown() {
+                self.bindings.set(param, actual);
+            } else {
+                self.kept_first.push(param);
+            }
+            return;
+        }
+        self.bindings.set(param, joined);
+        if !self.joined.contains(&param) {
+            self.joined.push(param);
         }
     }
 
@@ -643,6 +701,12 @@ pub fn certainly_violates_bounds(db: &dyn Db, candidate: &MethodCandidate, args:
 }
 
 /// 未代换的形参类型（考虑可变参数展开）。
+/// 合并出来的最小上界能不能代替原来第一个实参（分支）的类型：交集的成员和适用性目前判断
+/// 不准；`Object` 作实参类型时不拿来判断适用性，原来按第一个类型能报的错会漏掉。
+pub(crate) fn lub_is_reliable(db: &dyn Db, lub: &Ty) -> bool {
+    !matches!(lub, Ty::Intersection(_)) && !lub.contains_unknown() && *lub != Ty::object(db)
+}
+
 fn raw_param(call: &Call, arg_idx: usize) -> Ty {
     let n = call.sig.params.len();
     if n == 0 {
