@@ -91,14 +91,14 @@ pub(crate) fn find_all_refs(
 fn accessor_group(db: &dyn Db, def: &Definition) -> Vec<(Definition, bool)> {
     let field = match def {
         Definition::Field(field) => Some(*field),
-        Definition::Method(method) => accessor_origin(db, *method).map(|(field, _)| field),
+        Definition::Method(method) => accessor_origin(db, *method).map(|(field, _, _)| field),
         _ => None,
     };
     let Some(field) = field else {
         return vec![(def.clone(), false)];
     };
     let mut res = vec![(Definition::Field(field), false)];
-    for (accessor, kind) in field_accessors(db, field) {
+    for (accessor, kind, _) in field_accessors(db, field) {
         res.push((Definition::Method(accessor), kind == AccessorKind::Setter));
     }
     res

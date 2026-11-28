@@ -331,6 +331,62 @@ impl AccessorKind {
         }
     }
 
+    /// 同 [`AccessorKind::of`]，字段名带 `@Accessors(prefix = ...)` 的前缀时也认：访问器按去掉前缀的
+    /// 名字生成（`fName` → `getName`）。同时返回去掉的前缀的字节数（没有前缀是 0）。
+    ///
+    /// 前缀本身没留下来，逐个长度试，名字对得上才算。调用方已经确认这个方法是由这个字段生成的
+    /// （声明位置相同），所以不会把别的字段的访问器认到这里。
+    pub fn of_prefixed(field: &FieldData, method: &MethodData) -> Option<(AccessorKind, usize)> {
+        if let Some(kind) = Self::of(field, method) {
+            return Some((kind, 0));
+        }
+        let name: &str = &field.name;
+        (1..name.len())
+            .filter(|&len| name.is_char_boundary(len))
+            .find_map(|len| {
+                let property = remove_prefix(name, &[name[..len].to_owned()])?;
+                let stripped = FieldData {
+                    name: Name::new(property),
+                    ..field.clone()
+                };
+                Self::of(&stripped, method).map(|kind| (kind, len))
+            })
+    }
+
+    /// 字段 `name` 去掉前缀 `prefix` 后的属性名（`fName`、`f` → `name`）；不符合 Lombok 的去前缀规则
+    /// 时返回 `None`。
+    pub fn property_name(name: &str, prefix: &str) -> Option<String> {
+        remove_prefix(name, &[prefix.to_owned()])
+    }
+
+    /// 同 [`AccessorKind::field_name_for`]，访问器是按去掉 `prefix_len` 字节前缀后的字段名生成的时候：
+    /// 结果带上同样的前缀（前缀以字母结尾时后面接大写，`fLabel`）。
+    pub fn field_name_for_prefixed(
+        self,
+        field: &FieldData,
+        accessor: &str,
+        prefix_len: usize,
+    ) -> Option<Name> {
+        if prefix_len == 0 {
+            return self.field_name_for(field, accessor);
+        }
+        let name: &str = &field.name;
+        let prefix = name.get(..prefix_len)?;
+        let stripped = FieldData {
+            name: Name::new(remove_prefix(name, &[prefix.to_owned()])?),
+            ..field.clone()
+        };
+        let plain = self.field_name_for(&stripped, accessor)?.to_string();
+        let rest = if prefix.chars().last().is_some_and(char::is_alphabetic) {
+            capitalize(&plain)
+        } else {
+            plain.clone()
+        };
+        let renamed = format!("{prefix}{rest}");
+        (remove_prefix(&renamed, &[prefix.to_owned()]).as_deref() == Some(plain.as_str()))
+            .then(|| Name::new(renamed))
+    }
+
     /// 字段（按它的名字和类型）对应的这种访问器的名字。
     pub fn name_for(self, field: &FieldData) -> Name {
         match self {
@@ -1820,6 +1876,45 @@ mod tests {
             back(AccessorKind::Getter, &upper, "getAction").as_deref(),
             Some("Action")
         );
+    }
+
+    #[test]
+    fn prefixed_accessor_names_map_back_to_field_names() {
+        use super::AccessorKind;
+        use crate::data::{FieldData, Modifiers, TypeRef};
+
+        let field = |name: &str| FieldData {
+            name: name.into(),
+            ty: TypeRef::class("java/lang/String"),
+            flags: Modifiers::default(),
+            decl: None,
+            constant: None,
+        };
+        let back = |kind: AccessorKind, name: &str, accessor: &str, prefix_len: usize| {
+            kind.field_name_for_prefixed(&field(name), accessor, prefix_len)
+                .map(|n| n.to_string())
+        };
+        // `@Accessors(prefix = "f")`：`fName` 的访问器是 `getName`，改名后字段保留前缀
+        assert_eq!(
+            back(AccessorKind::Getter, "fName", "getLabel", 1).as_deref(),
+            Some("fLabel")
+        );
+        // 前缀不以字母结尾（`_`）时直接接上
+        assert_eq!(
+            back(AccessorKind::Setter, "_name", "setLabel", 1).as_deref(),
+            Some("_label")
+        );
+        assert_eq!(
+            back(AccessorKind::Getter, "fName", "getLabel", 0).as_deref(),
+            Some("label")
+        );
+        assert_eq!(
+            AccessorKind::property_name("fName", "f").as_deref(),
+            Some("name")
+        );
+        // 前缀以字母结尾时后面不能紧跟小写字母；没有这个前缀的不是
+        assert_eq!(AccessorKind::property_name("fname", "f"), None);
+        assert_eq!(AccessorKind::property_name("title", "f"), None);
     }
 
     #[test]

@@ -210,8 +210,11 @@ fn is_synthetic_method(db: &dyn Db, method: MethodId) -> bool {
 }
 
 /// 合成的访问器（Lombok 的 getter / setter / wither / 构建器方法、记录的访问器）
-/// 是从哪个字段生成的、属于哪一种。
-pub(crate) fn accessor_origin(db: &dyn Db, method: MethodId) -> Option<(FieldId, AccessorKind)> {
+/// 是从哪个字段生成的、属于哪一种，以及生成时从字段名上去掉的前缀的字节数（`@Accessors(prefix)`）。
+pub(crate) fn accessor_origin(
+    db: &dyn Db,
+    method: MethodId,
+) -> Option<(FieldId, AccessorKind, usize)> {
     let data = class_data(db, method.class)?;
     let m = data.methods.get(method.idx as usize)?;
     if m.is_constructor || !m.flags.contains(Modifiers::SYNTHETIC) {
@@ -233,13 +236,21 @@ pub(crate) fn accessor_origin(db: &dyn Db, method: MethodId) -> Option<(FieldId,
             .enumerate()
             .filter(|(_, f)| f.decl == Some(decl))
             .find_map(|(idx, f)| {
-                AccessorKind::of(f, m).map(|kind| {
+                // 去前缀只对字段所在类自己的访问器：构建器类上的方法（`@Singular("name")` 的 `name(..)`）
+                // 名字和去掉前缀的字段名碰巧一样也不是前缀访问器
+                let matched = if data.flags.contains(Modifiers::SYNTHETIC) {
+                    AccessorKind::of(f, m).map(|kind| (kind, 0))
+                } else {
+                    AccessorKind::of_prefixed(f, m)
+                };
+                matched.map(|(kind, prefix_len)| {
                     (
                         FieldId {
                             class: owner,
                             idx: idx as u32,
                         },
                         kind,
+                        prefix_len,
                     )
                 })
             })
@@ -247,7 +258,7 @@ pub(crate) fn accessor_origin(db: &dyn Db, method: MethodId) -> Option<(FieldId,
 }
 
 /// 字段的全部合成访问器（包括 Lombok 构建器类上的同名方法）。
-pub(crate) fn field_accessors(db: &dyn Db, field: FieldId) -> Vec<(MethodId, AccessorKind)> {
+pub(crate) fn field_accessors(db: &dyn Db, field: FieldId) -> Vec<(MethodId, AccessorKind, usize)> {
     let Some(data) = class_data(db, field.class) else {
         return Vec::new();
     };
@@ -273,13 +284,19 @@ pub(crate) fn field_accessors(db: &dyn Db, field: FieldId) -> Vec<(MethodId, Acc
             {
                 continue;
             }
-            if let Some(kind) = AccessorKind::of(field_data, m) {
+            let matched = if class == field.class {
+                AccessorKind::of_prefixed(field_data, m)
+            } else {
+                AccessorKind::of(field_data, m).map(|kind| (kind, 0))
+            };
+            if let Some((kind, prefix_len)) = matched {
                 res.push((
                     MethodId {
                         class,
                         idx: idx as u32,
                     },
                     kind,
+                    prefix_len,
                 ));
             }
         }
@@ -422,12 +439,12 @@ pub(crate) fn rename(
     // 其它访问器跟着字段一起改
     let (def, new_name) = match &def {
         Definition::Method(method) => match accessor_origin(db, *method) {
-            Some((field, kind)) => {
+            Some((field, kind, prefix_len)) => {
                 let field_data = class_data(db, field.class)
                     .and_then(|d| d.fields.get(field.idx as usize).cloned())
                     .ok_or(base_db::trs!("找不到字段", "Cannot find the field"))?;
                 let field_name = kind
-                    .field_name_for(&field_data, new_name)
+                    .field_name_for_prefixed(&field_data, new_name, prefix_len)
                     .filter(|name| is_valid_identifier(name))
                     .ok_or_else(|| {
                         base_db::tr!(
@@ -531,11 +548,32 @@ pub(crate) fn rename(
             if let Some(field_data) =
                 class_data(db, field.class).and_then(|d| d.fields.get(field.idx as usize).cloned())
             {
-                let renamed = FieldData {
-                    name: Name::new(new_name),
-                    ..field_data
-                };
-                for (accessor, kind) in field_accessors(db, *field) {
+                for (accessor, kind, prefix_len) in field_accessors(db, *field) {
+                    // 访问器按去掉前缀（`@Accessors(prefix = "f")`）的字段名生成：新名字带同样的前缀时
+                    // 调用点换成新属性名的访问器。不带时认不出访问器会变成什么（可能是前缀清单里的另一个，
+                    // `prefix = {"f", "m"}` 里 `fName` 改 `mName` 属性名不变），和以前一样不动调用点
+                    let property = match field_data.name.get(..prefix_len) {
+                        Some("") => Some(new_name.to_owned()),
+                        // 新名字去掉旧前缀后得是大写字母开头：`prefix = {"f_", "f"}` 里 `f_Name` 实际按 `f_`
+                        // 去前缀（属性名没变），旧前缀 `f` 切出来的 `_Name` 不是真的属性，分不清时不动调用点
+                        Some(prefix)
+                            if new_name
+                                .get(prefix.len()..)
+                                .and_then(|rest| rest.chars().next())
+                                .is_some_and(char::is_uppercase) =>
+                        {
+                            AccessorKind::property_name(new_name, prefix)
+                        }
+                        Some(_) => None,
+                        None => None,
+                    };
+                    let Some(property) = property else {
+                        continue;
+                    };
+                    let renamed = FieldData {
+                        name: Name::new(property),
+                        ..field_data.clone()
+                    };
                     let accessor_name = kind.name_for(&renamed);
                     add_references_as(&Definition::Method(accessor), &accessor_name, &mut items);
                 }

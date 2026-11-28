@@ -1792,6 +1792,184 @@ class Main {
     );
 }
 
+/// `@Accessors(prefix = "f")` 的字段 `fName` 生成的访问器叫 `getName` / `setName`：
+/// 查引用、重命名都要把它们和字段算成一组，重命名字段时调用点换成新字段名生成的访问器名。
+const PREFIXED_FILES: &str = r#"
+//- /demo/Foo.java
+package demo;
+import lombok.Getter;
+import lombok.Setter;
+import lombok.experimental.Accessors;
+@Accessors(prefix = "f")
+@Getter
+@Setter
+public class Foo {
+    private String fName;
+    private int fSize;
+    String raw() { return fName; }
+}
+//- /demo/Bar.java
+package demo;
+public class Bar {
+    public void run() {
+        Foo foo = new Foo();
+        String t = foo.getName();
+        foo.setName("x");
+        int c = foo.getSize();
+    }
+}
+"#;
+
+#[test]
+fn references_of_prefixed_lombok_field_include_accessor_calls() {
+    for (needle, replacement) in [
+        ("private String fName;", "private String f$0Name;"),
+        ("foo.getName()", "foo.getNa$0me()"),
+    ] {
+        let fx = fixture(&PREFIXED_FILES.replace(needle, replacement));
+        let foo = fx.file_by_path("/demo/Foo.java").file_id;
+        let refs = references::find_all_refs(&fx.db, position(&fx), true).unwrap();
+        let text = |file_id, range: TextRange| {
+            let source = base_db::source_file(&fx.db, file_id).unwrap();
+            source.text(&fx.db)[usize::from(range.start())..usize::from(range.end())].to_owned()
+        };
+        let found: Vec<(bool, String, bool)> = refs
+            .iter()
+            .filter(|r| !r.is_declaration)
+            .map(|r| (r.file_id == foo, text(r.file_id, r.range), r.is_write))
+            .collect();
+        assert_eq!(
+            found,
+            vec![
+                (true, "fName".to_owned(), false),
+                (false, "getName".to_owned(), false),
+                (false, "setName".to_owned(), true),
+            ],
+            "{refs:?}"
+        );
+    }
+}
+
+#[test]
+fn rename_prefixed_lombok_field_renames_accessor_calls() {
+    let fx = fixture(&PREFIXED_FILES.replace("private String fName;", "private String f$0Name;"));
+    let change = crate::rename::rename(&fx.db, position(&fx), "fTitle").unwrap();
+    let files = apply_change(&fx, &change);
+    let text_of = |class: &str| {
+        files
+            .iter()
+            .find(|(_, text)| text.contains(&format!("public class {class}")))
+            .map(|(_, text)| text.clone())
+            .unwrap()
+    };
+    let (foo, bar) = (text_of("Foo"), text_of("Bar"));
+    assert!(foo.contains("private String fTitle;"), "{foo}");
+    assert!(foo.contains("return fTitle;"), "{foo}");
+    assert!(bar.contains("foo.getTitle()"), "{bar}");
+    assert!(bar.contains("foo.setTitle(\"x\")"), "{bar}");
+    assert!(bar.contains("foo.getSize()"), "{bar}");
+    // 新名字不带这个前缀时认不出访问器会变成什么（另一个前缀、或者没有）：和以前一样，
+    // 只改字段，不动访问器的调用点，也不拒绝
+    let change = crate::rename::rename(&fx.db, position(&fx), "title").unwrap();
+    let files = apply_change(&fx, &change);
+    let foo = text_of_class(&files, "Foo").unwrap();
+    assert!(foo.contains("private String title;"), "{foo}");
+    // 调用点没有被改（`Bar.java` 不在改动的文件里）
+    assert_eq!(text_of_class(&files, "Bar"), None, "{files:?}");
+}
+
+/// 改动的文件里声明了这个类的那个（没被改动的文件不在 `apply_change` 的结果里）。
+fn text_of_class(files: &[(String, String)], class: &str) -> Option<String> {
+    files
+        .iter()
+        .find(|(_, text)| text.contains(&format!("public class {class}")))
+        .map(|(_, text)| text.clone())
+}
+
+/// `@Accessors(prefix = {"f", "m"})`：把 `fName` 改成另一个合法前缀的 `mName`，属性名 `name` 没变，
+/// 访问器不用动：不能拒绝，也不能改调用点。
+#[test]
+fn rename_prefixed_lombok_field_to_another_listed_prefix() {
+    let files = PREFIXED_FILES.replace("prefix = \"f\"", "prefix = {\"f\", \"m\"}");
+    let fx = fixture(&files.replace("private String fName;", "private String f$0Name;"));
+    let change = crate::rename::rename(&fx.db, position(&fx), "mName").unwrap();
+    let renamed = apply_change(&fx, &change);
+    let foo = text_of_class(&renamed, "Foo").unwrap();
+    assert!(foo.contains("private String mName;"), "{foo}");
+    assert_eq!(text_of_class(&renamed, "Bar"), None, "{renamed:?}");
+}
+
+/// `@Accessors(prefix = {"f_", "f"})`：Lombok 取第一个匹配的前缀，`fName` 用 `f`、`f_Name` 用 `f_`，
+/// 属性名都是 `name`，访问器不用动：不能把调用点改成 `set_Name`。
+#[test]
+fn rename_prefixed_lombok_field_to_overlapping_prefix_keeps_accessor_calls() {
+    let files = PREFIXED_FILES.replace("prefix = \"f\"", "prefix = {\"f_\", \"f\"}");
+    let fx = fixture(&files.replace("private String fName;", "private String f$0Name;"));
+    let change = crate::rename::rename(&fx.db, position(&fx), "f_Name").unwrap();
+    let renamed = apply_change(&fx, &change);
+    let foo = text_of_class(&renamed, "Foo").unwrap();
+    assert!(foo.contains("private String f_Name;"), "{foo}");
+    assert_eq!(text_of_class(&renamed, "Bar"), None, "{renamed:?}");
+}
+
+/// 没有 `@Accessors` 的类里，`@Singular("name")` 的构建器方法叫 `name`，和字段 `fName` 去掉 `f`
+/// 之后的名字碰巧一样：它不是前缀访问器，重命名字段不能改 `.name(..)`。
+#[test]
+fn rename_field_keeps_explicit_singular_adder_that_looks_like_a_prefixed_name() {
+    let fx = fixture(
+        r#"
+//- /demo/F.java
+package demo;
+import java.util.List;
+import lombok.Builder;
+import lombok.Getter;
+import lombok.Singular;
+@Builder
+@Getter
+public class F {
+    @Singular("name") private List<String> f$0Name;
+}
+//- /demo/U.java
+package demo;
+import java.util.List;
+public class U {
+    void run() {
+        F f = F.builder().name("ok").fName(List.of("yes")).build();
+        List<String> l = f.getFName();
+    }
+}
+"#,
+    );
+    let change = crate::rename::rename(&fx.db, position(&fx), "fTitle").unwrap();
+    let files = apply_change(&fx, &change);
+    let (f, u) = (
+        text_of_class(&files, "F").unwrap(),
+        text_of_class(&files, "U").unwrap(),
+    );
+    assert!(f.contains("private List<String> fTitle;"), "{f}");
+    assert!(u.contains(".name(\"ok\")"), "{u}");
+    assert!(u.contains(".fTitle(List.of(\"yes\"))"), "{u}");
+    assert!(u.contains("f.getFTitle()"), "{u}");
+}
+
+#[test]
+fn rename_accessor_of_prefixed_lombok_field_renames_the_field() {
+    let fx = fixture(&PREFIXED_FILES.replace("foo.getName()", "foo.getNa$0me()"));
+    let change = crate::rename::rename(&fx.db, position(&fx), "getLabel").unwrap();
+    let files = apply_change(&fx, &change);
+    let text_of = |class: &str| {
+        files
+            .iter()
+            .find(|(_, text)| text.contains(&format!("public class {class}")))
+            .map(|(_, text)| text.clone())
+            .unwrap()
+    };
+    let (foo, bar) = (text_of("Foo"), text_of("Bar"));
+    assert!(foo.contains("private String fLabel;"), "{foo}");
+    assert!(bar.contains("foo.getLabel()"), "{bar}");
+    assert!(bar.contains("foo.setLabel(\"x\")"), "{bar}");
+}
+
 /// Lombok 字段和它生成的访问器算一组：从字段或者任一访问器的调用处查引用，
 /// 都列出字段的直接访问和全部访问器的调用点，setter 的调用算写入。
 #[test]
