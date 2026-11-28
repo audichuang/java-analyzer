@@ -714,11 +714,11 @@ struct Resolver {
 }
 
 impl Resolver {
-    /// 依赖声明里的版本。区间（`[1.0,2.0)`）和 Maven 一样取落在区间里的最高版本，候选是本地仓库里
-    /// 真有 pom 或 jar 的版本目录（`maven-metadata*.xml` 列出的版本也得有这样的目录才能用，
-    /// 只有 `*.lastUpdated` 的是下载失败留下的）。一个都没有时原样返回区间：按缺件交给 Maven，
-    /// 由它自己按区间下载。软性版本（`1.0`）原样返回。
-    fn resolve_version(&self, group: &str, artifact: &str, spec: &str) -> String {
+    /// 依赖声明里的版本。区间（`[1.0,2.0)`）和 Maven 一样取落在区间里的最高版本，候选只看本地仓库里的
+    /// 版本目录（不读 `maven-metadata*.xml`），而且目录里得有依赖要用的那个文件 `{artifact}-{v}{suffix}`
+    /// （见 `artifact_suffix`）：只有 `*.lastUpdated` 的是下载失败留下的，只有 pom 的 jar 依赖上不了
+    /// classpath。一个都没有时原样返回区间：按缺件交给 Maven，由它自己按区间下载。软性版本（`1.0`）原样返回。
+    fn resolve_version(&self, group: &str, artifact: &str, spec: &str, suffix: &str) -> String {
         let Some(ranges) = parse_range(spec) else {
             return spec.to_owned();
         };
@@ -746,9 +746,9 @@ impl Resolver {
             .filter_map(|entry| entry.file_name().into_string().ok())
             .filter(|v| ranges.iter().any(|range| in_range(v, range)))
             .filter(|v| {
-                ["pom", "jar"]
-                    .iter()
-                    .any(|ext| dir.join(v).join(format!("{artifact}-{v}.{ext}")).is_file())
+                dir.join(v)
+                    .join(format!("{artifact}-{v}{suffix}"))
+                    .is_file()
             })
             // `1.0` 和 `1.0.0` 相等时按字符串定下来，不受目录顺序影响
             .max_by(|a, b| compare_versions(a, b).then_with(|| a.cmp(b)))
@@ -921,7 +921,7 @@ impl Resolver {
             let Some(version) = bom
                 .version
                 .as_deref()
-                .map(|v| self.resolve_version(&bom.group, &bom.artifact, v))
+                .map(|v| self.resolve_version(&bom.group, &bom.artifact, v, ".pom"))
             else {
                 continue;
             };
@@ -1110,7 +1110,8 @@ impl Resolver {
                 .or_else(|| own_managed.and_then(|m| m.version.clone()))
                 .map(|v| {
                     let v = interpolate(&v, &dep_pom.properties);
-                    self.resolve_version(&transitive.group, &transitive.artifact, &v)
+                    let suffix = artifact_suffix(transitive);
+                    self.resolve_version(&transitive.group, &transitive.artifact, &v, &suffix)
                 });
             let Some(version) = version else { continue };
 
@@ -1160,7 +1161,8 @@ impl Resolver {
                 .or_else(|| managed.and_then(|m| m.version.clone()))
                 .map(|v| {
                     let v = interpolate(&v, &root.properties);
-                    self.resolve_version(&dep.group, &dep.artifact, &v)
+                    let suffix = artifact_suffix(dep);
+                    self.resolve_version(&dep.group, &dep.artifact, &v, &suffix)
                 })
             else {
                 self.messages.push(base_db::tr!(
@@ -1268,13 +1270,8 @@ impl Resolver {
                 });
             } else if kind != "pom" {
                 let dir = self.artifact_dir(&coord.group, &coord.artifact, &pending.version);
-                let classifier = match (&pending.dep.classifier, kind) {
-                    (Some(c), _) => format!("-{c}"),
-                    (None, "test-jar") => "-tests".to_owned(),
-                    _ => String::new(),
-                };
                 let stem = format!("{}-{}", coord.artifact, pending.version);
-                let jar = dir.join(format!("{stem}{classifier}.jar"));
+                let jar = dir.join(format!("{stem}{}", artifact_suffix(&pending.dep)));
                 if jar.is_file() {
                     let sources = dir.join(format!("{stem}-sources.jar"));
                     result.push(ResolvedDep::Library {
@@ -1312,6 +1309,17 @@ impl Resolver {
             self.enqueue_transitives(root, &coord, &pending.version, &pending, &mut queue);
         }
         result
+    }
+}
+
+/// 依赖在本地仓库里的文件名去掉 `{artifact}-{version}` 之后的部分：`.pom`、`.jar`、`-tests.jar`……
+fn artifact_suffix(dep: &RawDep) -> String {
+    let kind = dep.kind.as_deref().unwrap_or("jar");
+    match (&dep.classifier, kind) {
+        (_, "pom") => ".pom".to_owned(),
+        (Some(c), _) => format!("-{c}.jar"),
+        (None, "test-jar") => "-tests.jar".to_owned(),
+        _ => ".jar".to_owned(),
     }
 }
 
@@ -3408,21 +3416,15 @@ The following files have been resolved:\n\
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// guava 经由 equinox.preferences 依赖 `org.osgi.service.prefs:[1.1.0,1.2.0)`：
-    /// 1.1.0 在中央仓库里没有，本地只留下 `*.lastUpdated`，Maven 选的是 1.1.2。
+    /// 下载失败只留下 `*.lastUpdated` 的版本目录不是候选，即使它是区间里最高的
+    /// （guava 经由 equinox.preferences 依赖 `org.osgi.service.prefs:[1.1.0,1.2.0)` 时就有这样的目录）。
     #[test]
     fn version_range_skips_versions_without_artifacts() {
         let dir = temp_dir("range-osgi");
         let repo = dir.join("repo");
         let lib = repo.join("g/lib");
-        write(&lib.join("1.1.0/lib-1.1.0.jar.lastUpdated"), "");
-        write(&lib.join("1.1.0/lib-1.1.0.pom.lastUpdated"), "");
-        write(
-            &lib.join("maven-metadata-central.xml"),
-            "<metadata><groupId>g</groupId><artifactId>lib</artifactId><versioning><versions>\
-             <version>1.1.0</version><version>1.1.1</version><version>1.1.2</version>\
-             </versions></versioning></metadata>",
-        );
+        write(&lib.join("1.1.9/lib-1.1.9.jar.lastUpdated"), "");
+        write(&lib.join("1.1.9/lib-1.1.9.pom.lastUpdated"), "");
         install_version(&repo, "lib", "1.1.1", "");
         install_version(&repo, "lib", "1.1.2", "");
         // 和 guava 一样经由传递依赖到达
@@ -3435,6 +3437,30 @@ The following files have been resolved:\n\
         );
         assert_eq!(libs, ["g:mid:1", "g:lib:1.1.2"]);
         assert!(resolver.messages.is_empty(), "{:?}", resolver.messages);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 候选版本得有依赖要用的那个文件：只有 pom 的 3.8.2（junit 在本地仓库里常见的样子）
+    /// 不能顶掉有 jar 的 3.8.1；test-jar 依赖要的是 `-tests.jar`。
+    #[test]
+    fn version_range_requires_the_dependency_file() {
+        let dir = temp_dir("range-pom-only");
+        let repo = dir.join("repo");
+        install_version(&repo, "lib", "3.8.1", "");
+        install_version(&repo, "lib", "3.8.2", "");
+        std::fs::remove_file(repo.join("g/lib/3.8.2/lib-3.8.2.jar")).unwrap();
+        write(&repo.join("g/lib/3.8.1/lib-3.8.1-tests.jar"), "");
+        let (libs, resolver) = resolve_root(&dir, repo.clone(), &lib_dep("[3.8.1,3.8.3)"));
+        assert_eq!(libs, ["g:lib:3.8.1"]);
+        assert!(resolver.messages.is_empty(), "{:?}", resolver.messages);
+        install_version(&repo, "lib", "3.8.2", "");
+        let (libs, _) = resolve_root(
+            &dir,
+            repo,
+            "<dependencies><dependency><groupId>g</groupId><artifactId>lib</artifactId>\
+             <version>[3.8.1,3.8.3)</version><type>test-jar</type></dependency></dependencies>",
+        );
+        assert_eq!(libs, ["g:lib:3.8.1"]);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -3492,6 +3518,8 @@ The following files have been resolved:\n\
                      <version>{v}</version></dependency></dependencies></dependencyManagement>"
                 ),
             );
+            // BOM 只有 pom，没有 jar
+            std::fs::remove_file(repo.join(format!("g/bom/{v}/bom-{v}.jar"))).unwrap();
         }
         let (libs, resolver) = resolve_root(
             &dir,
