@@ -640,15 +640,23 @@ fn convert(projects: Vec<GradleProject>) -> GradleImport {
             }
             for dir in &set.src_dirs {
                 if dir.is_dir() {
-                    let generated = dir.starts_with(&project.build_dir);
-                    source_roots.push(SourceRoot {
-                        path: dir.clone(),
-                        kind: if generated {
-                            SourceRootKind::Generated
-                        } else {
-                            kind
-                        },
-                    });
+                    let kind = if dir.starts_with(&project.build_dir) {
+                        SourceRootKind::Generated
+                    } else {
+                        kind
+                    };
+                    // 几个源码集共用同一个目录时（main 把 common 的源码并进来），只要 main 在编译就算主代码
+                    match source_roots
+                        .iter_mut()
+                        .find(|r: &&mut SourceRoot| &r.path == dir)
+                    {
+                        Some(existing) if kind == SourceRootKind::Main => existing.kind = kind,
+                        Some(_) => {}
+                        None => source_roots.push(SourceRoot {
+                            path: dir.clone(),
+                            kind,
+                        }),
+                    }
                 }
             }
             let scope = if is_test { Scope::Test } else { Scope::Compile };
@@ -998,6 +1006,34 @@ mod tests {
         );
         let test_runtime = crate::runtime_class_path(&graph, ModuleId(0), true);
         assert_eq!(test_runtime.output_dirs, [test, jmh, main, api, util]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// main 把别的源码集的目录并进自己的 srcDirs（`main { java.srcDirs += sourceSets.common... }`）：
+    /// common 按名字排在 main 前面、又不在 main 的 classpath 上，但这个目录 main 也在编译，
+    /// 得按主代码算，不然 main 看不到里面的类。
+    #[test]
+    fn shared_source_dir_counts_as_main() {
+        let dir = std::env::temp_dir().join(format!("ja-gradle-shared-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let touch = |relative: &str| crate::runtime::tests::touch(&dir, relative);
+        let [common, main] = ["common", "main"].map(|s| touch(&format!("build/classes/java/{s}/")));
+        let [common_src, main_src] = ["common", "main"].map(|s| touch(&format!("src/{s}/java/")));
+        let json = serde_json::json!([
+            {"name": "app", "dir": dir, "buildDir": dir.join("build"), "sourceSets": [
+                {"name": "common", "srcDirs": [common_src], "outputDirs": [common], "classpath": []},
+                {"name": "main", "srcDirs": [main_src, common_src], "outputDirs": [main], "classpath": []}]}
+        ]);
+        let import = convert(serde_json::from_value(json).unwrap());
+        let graph = base_db::ProjectGraph {
+            modules: import.modules,
+            libraries: import.libraries,
+            jdk: None,
+        };
+        let (_, root) = graph
+            .source_root_of(&common_src.join("demo/Shared.java"))
+            .unwrap();
+        assert_eq!(root.kind, SourceRootKind::Main);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
