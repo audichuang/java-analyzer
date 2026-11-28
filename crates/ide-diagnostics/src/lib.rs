@@ -2850,9 +2850,73 @@ public class G<K> {
     static void t(Consumer<?> c, G<Object> g) { g.f(c); }
     static void u(Consumer<? extends Number> c, G<Object> g) { g.f(c); }
 }
+
+interface Box<T extends Number> { void put(T t); }
+interface Listener<K, V> { void on(K k, V v); }
+
+class H<K, V> {
+    <K1 extends K, V1 extends V> H<K1, V1> listen(Listener<? super K1, ? super V1> l) { return null; }
+    static void t(H<Object, Object> h, Listener<?, ?> l) { h.listen(l); }
+    static <K1 extends Number> void box(Box<? super K1> b) {}
+    static void u(Box<?> b) { box(b); }
+    static <K1 extends Comparable<K1>> void cmp(Consumer<? super K1> c) {}
+    static void v(Consumer<?> c) { cmp(c); }
+    static <K1 extends String> void str(Consumer<? super K1> c) {}
+    static void w(Consumer<? extends String> c) { str(c); }
+}
 "#,
         );
         assert!(diags.is_empty(), "{diags:?}");
+    }
+
+    /// 上一条的反面，javac 都拒绝：显式写出了类型实参；捕获变量确定不满足 `K1` 代换后的声明上界；
+    /// `K1` 还出现在别的形参或同一个形参的别处，由别的约束固定。
+    #[test]
+    fn capture_does_not_satisfy_a_super_bound_on_a_constrained_type_variable() {
+        let diags = check(
+            r#"
+import java.util.List;
+
+interface Consumer<T> { void accept(T t); }
+interface BiConsumer<T, U> { void accept(T t, U u); }
+interface Box<T extends Number> { void put(T t); }
+
+class G<K> {
+    <K1 extends K> G<K1> f(Consumer<? super K1> c) { return null; }
+    <K1> void any(Consumer<? super K1> c) {}
+    static void explicit(Consumer<?> c, G<Object> g) { g.<Object>f(c); }
+    <K2> void explicitParam(Consumer<?> c) { this.<K2>any(c); }
+    static void number(Consumer<?> c, G<Number> g) { g.f(c); }
+    static void integer(Consumer<? extends Number> c, G<Integer> g) { g.f(c); }
+    static <K2> void param(Consumer<?> c, G<K2> g) { g.f(c); }
+    static <K1 extends String> void str(Consumer<? super K1> c) {}
+    static void s(Consumer<?> c) { str(c); }
+    static <K1 extends Integer> void box(Box<? super K1> b) {}
+    static void b(Box<?> b) { box(b); }
+    static <T> void copy(List<? super T> dest, List<? extends T> src) {}
+    static void cp(List<?> d, List<String> s) { copy(d, s); }
+    static <K1> void second(Consumer<? super K1> c, K1 k) {}
+    static void sc(Consumer<?> c) { second(c, "s"); }
+    static <K1> void twice(BiConsumer<? super K1, ? super K1> c) {}
+    static void tw(BiConsumer<?, ?> c) { twice(c); }
+}
+"#,
+        );
+        assert_eq!(
+            diags,
+            [
+                (DiagnosticCode::ArgumentMismatch, "f".to_owned()),
+                (DiagnosticCode::ArgumentMismatch, "any".to_owned()),
+                (DiagnosticCode::ArgumentMismatch, "f".to_owned()),
+                (DiagnosticCode::ArgumentMismatch, "f".to_owned()),
+                (DiagnosticCode::ArgumentMismatch, "f".to_owned()),
+                (DiagnosticCode::ArgumentMismatch, "str".to_owned()),
+                (DiagnosticCode::ArgumentMismatch, "box".to_owned()),
+                (DiagnosticCode::ArgumentMismatch, "copy".to_owned()),
+                (DiagnosticCode::ArgumentMismatch, "second".to_owned()),
+                (DiagnosticCode::ArgumentMismatch, "twice".to_owned()),
+            ],
+        );
     }
 
     /// 界是作用域内的类型变量、具体类型或含类型变量的类型时，捕获变量仍确定不满足 `? super`。
