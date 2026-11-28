@@ -539,6 +539,10 @@ pub(crate) struct InferCtx<'a> {
     yield_tys: Vec<Vec<Ty>>,
     /// 是否抑制"无法解析"类诊断（没有 JDK、文件用了 Lombok 等会凭空生成成员的工具）
     suppress_unresolved: bool,
+    /// 是否连带限定符的成员也不报"找不到"、"实参不匹配"：没有 JDK，或者 Lombok 的
+    /// `@ExtensionMethod` 可能给任何类型的值加上方法。别的 Lombok 注解只给被注解的类生成成员，
+    /// 这些类由 `hierarchy_is_reliable` 排除
+    suppress_members: bool,
     /// 体里声明的局部类 / 记录 / 接口 / 枚举的名字
     local_type_names: FxHashSet<Name>,
     /// `instanceof` 模式变量的作用域
@@ -585,6 +589,15 @@ impl<'a> InferCtx<'a> {
         let no_jdk = Ty::object(db).is_unknown();
         let file_scope = file_scope(db, source.file);
         let generated_members = file_scope.imports_lombok();
+        // `@ExtensionMethod` 作用于被注解的类和它里面的类
+        let extension_methods = generated_members
+            && std::iter::successors(Some(class), |&c| hir_def::outer_class(db, c)).any(|c| {
+                class_header(db, c).is_some_and(|data| {
+                    data.annotations
+                        .iter()
+                        .any(|a| a.ends_with("ExtensionMethod"))
+                })
+            });
         InferCtx {
             db,
             source,
@@ -603,6 +616,7 @@ impl<'a> InferCtx<'a> {
             ret_expected: Vec::new(),
             yield_tys: Vec::new(),
             suppress_unresolved: no_jdk || generated_members,
+            suppress_members: no_jdk || extension_methods,
             local_type_names: FxHashSet::default(),
             pattern_scopes: pattern_scope::PatternScopes::default(),
             uncertain_locals: FxHashSet::default(),
