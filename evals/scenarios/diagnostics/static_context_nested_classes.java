@@ -43,6 +43,15 @@ public class Outer {
         };
     }
 
+    private int secret;
+
+    // 私有成员不被继承，匿名类里的 `secret` 是外层的实例字段
+    static Object privateViaAnon() {
+        return new Outer() {
+            int peek() { return /*@p*/secret; }
+        };
+    }
+
     static Object ok1() {
         return new ArrayList<String>() {
             int ok() { return size() + modCount; }
@@ -134,4 +143,5 @@ public class Outer {
 //? diag static-context b
 //? diag static-context h
 //? diag static-context a
+//? diag static-context p
 //? diag exact

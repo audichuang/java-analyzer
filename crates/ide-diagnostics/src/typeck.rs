@@ -338,7 +338,13 @@ fn static_context(
                         pass_through(class_body, class)
                     }
                 };
-                static_before(&this, &supplies, &|| true)
+                // 同名局部类时限定名可能解析成别的类：走出体还没碰到 `Outer` 的类体，
+                // 又不是体所在的类或它的外层类，就拿不准，不报
+                let outer_supplies = || {
+                    std::iter::successors(Some(body.class()), |&c| hir::outer_class(db, c))
+                        .any(|c| c == target)
+                };
+                static_before(&this, &supplies, &outer_supplies)
             }
             // 匿名类 / 局部类的类体有自己的 this
             None => static_before(&this, &|_| Some(true), &|| true),
@@ -390,11 +396,17 @@ fn static_context(
         if flags.is_static() || (what == base_db::trs!("字段", "field") && owner.is_interface()) {
             continue;
         }
-        // 提供名字的是声明或继承了成员的最近一层类。私有成员其实不被继承，这里也当作继承来的：
-        // 只会漏报，不会误报
+        // 提供名字的是声明或继承了成员的最近一层类（JLS 8.2 / 8.4.8）：私有成员不被继承，
+        // 包私有成员只被同一个包里的子类继承
+        let inherits = |class: ClassId| {
+            class == declaring
+                || (flags.visibility() != Visibility::Private
+                    && hir::is_subclass_of(db, class, declaring)
+                    && is_accessible(db, flags, declaring, Some(class)))
+        };
         let supplies = |class_body: &SyntaxNode| {
             let class = sema.local_class_of_body(file, class_body)?;
-            if hir::is_subclass_of(db, class, declaring) {
+            if inherits(class) {
                 Some(true)
             } else {
                 pass_through(class_body, class)
@@ -403,8 +415,7 @@ fn static_context(
         // 只经静态导入可见的实例成员不可能是隐含的 `this.x`：名字其实指向别的静态成员（hir-ty
         // 解析时没区分），不报
         let outer_supplies = || {
-            std::iter::successors(Some(body.class()), |&c| hir::outer_class(db, c))
-                .any(|c| hir::is_subclass_of(db, c, declaring))
+            std::iter::successors(Some(body.class()), |&c| hir::outer_class(db, c)).any(inherits)
         };
         if !static_before(&name, &supplies, &outer_supplies) {
             continue;
