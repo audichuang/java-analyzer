@@ -321,11 +321,12 @@ fn static_context(
         };
         (inner && crate::hierarchy_is_resolved(db, class)).then_some(false)
     };
-    // shortcut: 解析器 local_class_in 不区分块作用域与声明顺序，同体同名局部类可能使父类型指错，保守跳过
+    // shortcut: 解析器 local_class_in 不区分块作用域与声明顺序且共用字段 / 初始化块作用域，同体或同初始化作用域存在同名局部类时父类型首段可能指错，保守跳过
     let local_type_names = std::cell::OnceCell::new();
     let has_shadowed_super = |class_body: &SyntaxNode| -> bool {
         let names = local_type_names.get_or_init(|| {
-            node.descendants()
+            let mut set: rustc_hash::FxHashSet<_> = node
+                .descendants()
                 .filter(|n| n != node)
                 .filter_map(ast::TypeDecl::cast)
                 .filter(|decl| {
@@ -336,7 +337,16 @@ fn static_context(
                 })
                 .filter_map(|decl| decl.name())
                 .map(|n| n.text())
-                .collect::<rustc_hash::FxHashSet<_>>()
+                .collect();
+            if matches!(body, BodyId::Field(_) | BodyId::Initializer { .. }) {
+                let outer = body.class().binary_name(db);
+                for local in &hir::item_tree(db, file).local_classes {
+                    if !local.name.is_empty() && local.outer == outer && local.owner.is_none() {
+                        set.insert(local.name.clone());
+                    }
+                }
+            }
+            set
         });
         if names.is_empty() {
             return false;
@@ -344,21 +354,24 @@ fn static_context(
         let Some(decl) = class_body.parent() else {
             return false;
         };
-        let is_simple_local = |ty: ast::Type| match ty {
-            ast::Type::ClassType(ct) if ct.qualifier().is_none() => {
+        let starts_with_local = |ty: ast::Type| match ty {
+            ast::Type::ClassType(mut ct) => {
+                while let Some(q) = ct.qualifier() {
+                    ct = q;
+                }
                 ct.name_ref().is_some_and(|n| names.contains(&n.text()))
             }
             _ => false,
         };
         if let Some(new_expr) = ast::NewExpr::cast(decl.clone()) {
-            return new_expr.qualifier().is_none() && new_expr.ty().is_some_and(is_simple_local);
+            return new_expr.qualifier().is_none() && new_expr.ty().is_some_and(starts_with_local);
         }
         ast::TypeDecl::cast(decl).is_some_and(|td| {
             td.extends_clause()
                 .into_iter()
                 .flat_map(|c| c.types())
                 .chain(td.implements_clause().into_iter().flat_map(|c| c.types()))
-                .any(is_simple_local)
+                .any(starts_with_local)
         })
     };
     for this in node.descendants().filter(|n| {
@@ -411,8 +424,22 @@ fn static_context(
         let Some(parent) = name.parent() else {
             continue;
         };
+        // `X.this` / `X.super` / `X.class` 的限定名始终是类型，不当作实例字段
+        let in_type_qualifier = |expr: &SyntaxNode| {
+            let mut cur = expr.clone();
+            while let Some(p) = cur.parent() {
+                match p.kind() {
+                    SyntaxKind::FIELD_ACCESS => cur = p,
+                    SyntaxKind::THIS_EXPR | SyntaxKind::SUPER_EXPR | SyntaxKind::CLASS_LITERAL => {
+                        return true;
+                    }
+                    _ => return false,
+                }
+            }
+            false
+        };
         let unqualified = match parent.kind() {
-            SyntaxKind::NAME_EXPR => true,
+            SyntaxKind::NAME_EXPR => !in_type_qualifier(&parent),
             SyntaxKind::METHOD_CALL => {
                 ast::MethodCall::cast(parent.clone()).is_some_and(|c| c.receiver().is_none())
             }
