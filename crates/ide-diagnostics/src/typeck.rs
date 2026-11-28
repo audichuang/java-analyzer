@@ -281,12 +281,15 @@ fn static_context(
         BodyId::Field(field) => field_flags(db, field).is_some_and(|f| f.is_static()),
         BodyId::Initializer { .. } => has_static(node),
     };
-    // `supplies` 判断一层局部类 / 匿名类的类体是不是提供实例的类；`None` 表示拿不准，不报
-    let static_before = |from: &SyntaxNode, supplies: &dyn Fn(&SyntaxNode) -> Option<bool>| {
+    // `supplies` 判断一层局部类 / 匿名类的类体是不是提供实例的类；`None` 表示拿不准，不报。
+    // 走出体时由 `outer_supplies` 判断体所在的类或它的外层类是不是提供实例的类
+    let static_before = |from: &SyntaxNode,
+                         supplies: &dyn Fn(&SyntaxNode) -> Option<bool>,
+                         outer_supplies: &dyn Fn() -> bool| {
         let mut static_seen = false;
         for ancestor in from.ancestors().skip(1) {
             if &ancestor == node {
-                return static_seen || is_static;
+                return (static_seen || is_static) && outer_supplies();
             }
             match ancestor.kind() {
                 SyntaxKind::METHOD_DECL
@@ -335,10 +338,10 @@ fn static_context(
                         pass_through(class_body, class)
                     }
                 };
-                static_before(&this, &supplies)
+                static_before(&this, &supplies, &|| true)
             }
             // 匿名类 / 局部类的类体有自己的 this
-            None => static_before(&this, &|_| Some(true)),
+            None => static_before(&this, &|_| Some(true), &|| true),
         };
         if reported {
             out.push(error(
@@ -397,7 +400,13 @@ fn static_context(
                 pass_through(class_body, class)
             }
         };
-        if !static_before(&name, &supplies) {
+        // 只经静态导入可见的实例成员不可能是隐含的 `this.x`：名字其实指向别的静态成员（hir-ty
+        // 解析时没区分），不报
+        let outer_supplies = || {
+            std::iter::successors(Some(body.class()), |&c| hir::outer_class(db, c))
+                .any(|c| hir::is_subclass_of(db, c, declaring))
+        };
+        if !static_before(&name, &supplies, &outer_supplies) {
             continue;
         }
         out.push(error(
