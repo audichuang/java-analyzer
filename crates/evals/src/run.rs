@@ -129,11 +129,20 @@ impl Env {
             .collect();
         args.push(classes.display().to_string());
         let mut has_java = false;
+        let src = dir.join("src");
+        // JDK 包里的类（替身）只能作为 java.base 的一部分编译
+        if files.iter().any(|f| {
+            let path = f.path.trim_start_matches('/');
+            path.ends_with(".java")
+                && (path.starts_with("java/") || path.starts_with("jdk/internal/"))
+        }) {
+            args.push(format!("--patch-module=java.base={}", src.display()));
+        }
         for file in files {
             // 非 Java 文件（`META-INF/spring-configuration-metadata.json` 等）原样放进 jar
             let relative = file.path.trim_start_matches('/');
             let path = if relative.ends_with(".java") {
-                dir.join("src").join(relative)
+                src.join(relative)
             } else {
                 let relative = relative
                     .split_once("src/main/resources/")
@@ -234,6 +243,7 @@ impl Env {
                     name: name.to_owned(),
                     jar,
                     sources: None,
+                    boot: files.iter().any(|f| f.boot),
                 });
             }
         }

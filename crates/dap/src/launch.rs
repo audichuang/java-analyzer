@@ -1025,11 +1025,13 @@ mod tests {
                     name: "lib".into(),
                     jar: lib.clone(),
                     sources: None,
+                    boot: false,
                 },
                 LibraryData {
                     name: "junit".into(),
                     jar: test_lib.clone(),
                     sources: None,
+                    boot: false,
                 },
             ],
             jdk: None,

@@ -1794,7 +1794,12 @@ fn import_once(
     let mut library_ids: FxHashMap<PathBuf, LibraryId> = FxHashMap::default();
     let mut add_library = |import: &mut MavenImport, name: String, jar: PathBuf, sources| {
         *library_ids.entry(jar.clone()).or_insert_with(|| {
-            import.libraries.push(LibraryData { name, jar, sources });
+            import.libraries.push(LibraryData {
+                name,
+                jar,
+                sources,
+                boot: false,
+            });
             LibraryId((import.libraries.len() - 1) as u32)
         })
     };

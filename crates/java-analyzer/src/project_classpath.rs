@@ -247,11 +247,13 @@ mod tests {
                     name: "lib".into(),
                     jar: lib,
                     sources: None,
+                    boot: false,
                 },
                 LibraryData {
                     name: "junit".into(),
                     jar: junit,
                     sources: None,
+                    boot: false,
                 },
             ],
             jdk: Some(JdkInfo {

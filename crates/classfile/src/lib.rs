@@ -274,6 +274,14 @@ impl ClassPath {
             .is_some_and(|c| c.is_jdk())
     }
 
+    /// 第 `idx` 个容器自己的模块声明（不和别的容器去重），每次调用都重新读取。
+    pub fn container_modules(&self, idx: usize) -> Vec<ModuleDescriptor> {
+        self.containers
+            .get(idx)
+            .map(|c| c.modules())
+            .unwrap_or_default()
+    }
+
     /// 包含这个类的所有容器的下标：生效的那个在前，其余被它遮住的按顺序在后。
     pub fn containers_of(&self, binary_name: &str) -> impl Iterator<Item = u32> + '_ {
         self.classes
@@ -472,5 +480,66 @@ mod tests {
         assert!(mk("a/B$1Local").is_anonymous_or_local());
         assert!(!mk("a/B$Inner").is_anonymous_or_local());
         assert!(!mk("a/B").is_anonymous_or_local());
+    }
+
+    /// 只有类头、没有成员的 class 文件。
+    fn class_bytes(name: &str) -> Vec<u8> {
+        let mut bytes = vec![0xCA, 0xFE, 0xBA, 0xBE, 0, 0, 0, 52];
+        let utf8 = |bytes: &mut Vec<u8>, text: &str| {
+            bytes.push(1);
+            bytes.extend((text.len() as u16).to_be_bytes());
+            bytes.extend(text.as_bytes());
+        };
+        bytes.extend(5u16.to_be_bytes());
+        utf8(&mut bytes, name); // 1
+        bytes.push(7); // 2: Class
+        bytes.extend(1u16.to_be_bytes());
+        utf8(&mut bytes, "java/lang/Object"); // 3
+        bytes.push(7); // 4: Class
+        bytes.extend(3u16.to_be_bytes());
+        for value in [0x0421u16, 2, 4, 0, 0, 0, 0] {
+            bytes.extend(value.to_be_bytes());
+        }
+        bytes
+    }
+
+    #[test]
+    fn earlier_container_is_primary() {
+        use std::io::Write;
+        let dir = std::env::temp_dir().join(format!("ja-jdk-first-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let write_jar = |name: &str, classes: &[&str]| {
+            let path = dir.join(name);
+            let mut jar = zip::ZipWriter::new(std::fs::File::create(&path).unwrap());
+            for class in classes {
+                jar.start_file(
+                    format!("{class}.class"),
+                    zip::write::SimpleFileOptions::default(),
+                )
+                .unwrap();
+                jar.write_all(&class_bytes(class)).unwrap();
+            }
+            jar.finish().unwrap();
+            path
+        };
+        let handle = "java/lang/invoke/MethodHandle";
+        let var_handle = "java/lang/invoke/VarHandle";
+        let jdk = write_jar("rt.jar", &[handle]);
+        let stub = write_jar("stub-1.0.jar", &[handle, var_handle]);
+        // 平台类在前（`build_class_path` 的顺序）：JDK 的那份是主副本，jar 里的被它遮住
+        let class_path = ClassPath::build(vec![
+            Arc::new(JarContainer::jdk(jdk)),
+            Arc::new(JarContainer::new(stub)),
+        ]);
+        assert_eq!(class_path.containers_of(handle).collect::<Vec<_>>(), [0, 1]);
+        assert!(class_path.is_jdk_container(0));
+        assert!(class_path.is_shadowed(handle));
+        // 只有 jar 里有的类照样从 jar 里找到
+        assert_eq!(
+            class_path.containers_of(var_handle).collect::<Vec<_>>(),
+            [1]
+        );
+        assert!(!class_path.is_shadowed(var_handle));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

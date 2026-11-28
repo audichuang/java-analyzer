@@ -281,6 +281,7 @@ pub(crate) mod tests {
             name: name.to_owned(),
             jar,
             sources: None,
+            boot: false,
         };
         let libraries = vec![
             library("g:guava:32", jar("g/guava/32/guava-32.jar")),
@@ -398,6 +399,7 @@ pub(crate) mod tests {
                 name: "g:core:1".to_owned(),
                 jar: core_jar.clone(),
                 sources: None,
+                boot: false,
             }],
             jdk: None,
         };
@@ -415,6 +417,7 @@ pub(crate) mod tests {
                     name: name.to_owned(),
                     jar: PathBuf::from(jar),
                     sources: None,
+                    boot: false,
                 },
                 repo,
             )

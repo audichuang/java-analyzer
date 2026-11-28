@@ -9,9 +9,11 @@
 //! 不在任何模块里的散落文件、库源码文件以及生成代码不受限制（生成代码分不清主 / 测试，宽松处理）。
 //!
 //! 同名的类出现在多个模块、源码和 jar 或多个 jar 里时，每一份是一个独立的 `ClassId`。
-//! 从文件出发按名字解析时（[`lookup_class_from`]）按 javac 类路径的顺序挑看得到的那一份：
-//! 本模块（测试代码先看本模块的测试代码）→ 依赖（按依赖列表的顺序，模块和依赖库交错）→
-//! 散落文件 → 谁都能看到的类路径容器（JDK 等）。
+//! 从文件出发按名字解析时（[`lookup_class_from`]）按 javac 的查找顺序挑看得到的那一份：
+//! 本模块（测试代码先看本模块的测试代码）→ 平台类（启动类路径上的库、JDK，只算平台模块
+//! 无限定导出的包）→ 依赖（按依赖列表的顺序，模块和依赖库交错）→ 散落文件 →
+//! 谁都能看到的其余类路径容器。javac 先查平台再查类路径，所以 jar 里的 `java.lang.invoke.MethodHandle`
+//! 替身盖不过 JDK 的；平台模块不导出的包（`jdk.internal.misc`）则是类路径上的那份生效。
 
 use std::{path::Path, sync::Arc};
 
@@ -76,10 +78,28 @@ struct Sight {
     container_ranks: FxHashMap<u32, u32>,
 }
 
-/// 同名类各副本的先后：本模块的测试代码、本模块的主代码、依赖（按列表顺序）、散落文件、公共容器。
+/// 平台的类路径容器（JDK、启动类路径上的库）→ 它的模块无限定导出的包；`None` 表示导出全部包
+/// （没有模块声明的 JDK 8、普通 jar 当作的自动模块）。
+#[derive(Debug, Default, PartialEq, Eq)]
+struct Platform {
+    exports: FxHashMap<u32, Option<FxHashSet<String>>>,
+}
+
+impl Platform {
+    /// 容器 `container` 里包 `package` 的类是不是平台类。
+    fn provides(&self, container: u32, package: &str) -> bool {
+        self.exports
+            .get(&container)
+            .is_some_and(|exports| exports.as_ref().is_none_or(|set| set.contains(package)))
+    }
+}
+
+/// 同名类各副本的先后：本模块的测试代码、本模块的主代码、平台类、依赖（按列表顺序）、散落文件、
+/// 其余公共容器。
 const RANK_OWN_TESTS: u32 = 0;
 const RANK_OWN_MAIN: u32 = 1;
-const RANK_DEPENDENCY: u32 = 2;
+const RANK_PLATFORM: u32 = 2;
+const RANK_DEPENDENCY: u32 = 3;
 const RANK_UNRESTRICTED: u32 = 1 << 24;
 const RANK_SHARED: u32 = 1 << 25;
 
@@ -87,6 +107,7 @@ const RANK_SHARED: u32 = 1 << 25;
 pub struct VisibilityIndex {
     /// 每个模块两份：`[主代码, 测试代码]`
     modules: Vec<[Sight; 2]>,
+    platform: Platform,
 }
 
 /// 每个模块能看到什么。取决于工程图、类路径和哪些模块里有文件；文件增删后结果通常不变，
@@ -139,6 +160,31 @@ fn visibility_index(db: &dyn Db, ws: Workspace) -> Arc<VisibilityIndex> {
     }
 
     let mut index = VisibilityIndex::default();
+    let boot_jars: FxHashSet<&Path> = project
+        .libraries
+        .iter()
+        .filter(|l| l.boot)
+        .map(|l| l.jar.as_path())
+        .collect();
+    for idx in 0..container_count {
+        let boot = class_path
+            .container_path_at(idx)
+            .is_some_and(|path| boot_jars.contains(path));
+        if !boot && !class_path.is_jdk_container(idx as u32) {
+            continue;
+        }
+        let modules = class_path.container_modules(idx);
+        let modular = !modules.is_empty() && modules.iter().all(|m| !m.automatic);
+        let exports = modular.then(|| {
+            modules
+                .into_iter()
+                .flat_map(|m| m.exports)
+                .filter(|(_, targets)| targets.is_empty())
+                .map(|(package, _)| package)
+                .collect()
+        });
+        index.platform.exports.insert(idx as u32, exports);
+    }
     for (idx, module) in project.modules.iter().enumerate() {
         let sight = |test: bool| {
             let mut sight = Sight {
@@ -325,8 +371,13 @@ pub fn lookup_class_from(
                 .containers_of(binary_name)
                 .map(|container| ClassOrigin::Binary { container }),
         );
+    let package = classfile::package_of(binary_name);
+    // 同一个先后取第一个：类路径容器按下标从小到大，启动类路径上的库排在 JDK 前面
     let (_, best) = origins
-        .filter_map(|origin| Some((sight.rank(db, module, test, origin)?, origin)))
+        .filter_map(|origin| {
+            let rank = sight.rank(db, &visibility.platform, module, test, package, origin)?;
+            Some((rank, origin))
+        })
         .min_by_key(|(rank, _)| *rank)?;
     class_in_origin(db, binary_name, best)
 }
@@ -355,7 +406,15 @@ impl Sight {
     }
 
     /// 同名类的某一份对模块 `module`（`test`：测试代码）的先后，越小越靠前；看不到时为 `None`。
-    fn rank(&self, db: &dyn Db, module: ModuleId, test: bool, origin: ClassOrigin) -> Option<u32> {
+    fn rank(
+        &self,
+        db: &dyn Db,
+        platform: &Platform,
+        module: ModuleId,
+        test: bool,
+        package: &str,
+        origin: ClassOrigin,
+    ) -> Option<u32> {
         match origin {
             ClassOrigin::Source { file, .. } => match file_kind_of(db, file) {
                 Some(FileKind::Workspace {
@@ -376,6 +435,12 @@ impl Sight {
                 }
                 _ => Some(RANK_UNRESTRICTED),
             },
+            ClassOrigin::Binary { container }
+                if self.containers.contains(container as usize)
+                    && platform.provides(container, package) =>
+            {
+                Some(RANK_PLATFORM)
+            }
             ClassOrigin::Binary { container } => match self.container_ranks.get(&container) {
                 Some(pos) => Some(RANK_DEPENDENCY + pos),
                 None => self

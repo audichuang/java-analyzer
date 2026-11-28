@@ -80,6 +80,9 @@ public class Account {
 //- /org/testing/Checks.java lib:test-support scope:test    依赖库里的文件：用 javac 编译后打成 jar
 package org.testing;                                         挂到类路径上（不带源码）；scope 默认 compile
 public class Checks {}
+//- /android/view/View.java lib:android boot                 加 boot：库在启动类路径上（像 android.jar），
+                                                             和 JDK 一样算平台类；java/、jdk/internal/ 下的
+                                                             源文件用 --patch-module java.base 编译（JDK 类的替身）
 //- /app/Service.java                                        主源码根下的文件（默认）
 //- /app/ServiceTest.java root:test                          测试源码根下的文件
 //- /app/Service.java formatted                              不是输入：前面同路径的文件格式化之后

@@ -8,7 +8,9 @@
 //!   - `root:test`：这个文件在测试源码根下（默认在主源码根下）。
 //!   - `lib:名字 [scope:compile|provided|runtime|test]`：这个文件不是工作区源码，而是依赖库
 //!     `名字` 的一部分。评测时用 javac 编译、打成 jar 挂到类路径上（不带源码），
-//!     依赖的 scope 默认是 `compile`。非 Java 文件（如 `/META-INF/spring-configuration-metadata.json`）
+//!     依赖的 scope 默认是 `compile`。加 `boot` 时这个库在启动类路径上（像 Android 的
+//!     `android.jar`），和 JDK 一样算平台类。`java/`、`jdk/internal/` 下的源文件用
+//!     `--patch-module java.base=…` 编译，可以造出 JDK 类的替身。非 Java 文件（如 `/META-INF/spring-configuration-metadata.json`）
 //!     原样放进 jar，路径里 `src/main/resources/` 之前的部分会去掉。
 //!   - 不是 `.java` 的工作区文件（`application.yml`、元数据 JSON 等）作为资源文件交给分析器，
 //!     里面同样可以有标记，补全、悬停、跳转、诊断的预期都可以落在它们上面。
@@ -151,6 +153,8 @@ pub struct LibFile {
     pub scope: LibScope,
     pub path: String,
     pub text: String,
+    /// `boot`：这个库在启动类路径上（像 Android 的 `android.jar`）
+    pub boot: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -740,6 +744,7 @@ pub fn parse_scenario(name: &str, category: &str, source: &str) -> Result<Scenar
         let mut formatted = false;
         let mut open = false;
         let mut before = false;
+        let mut boot = false;
         let mut module = None;
         for attr in &raw.attrs {
             match attr.split_once(':') {
@@ -754,6 +759,7 @@ pub fn parse_scenario(name: &str, category: &str, source: &str) -> Result<Scenar
                 None if attr == "formatted" => formatted = true,
                 None if attr == "open" => open = true,
                 None if attr == "before" => before = true,
+                None if attr == "boot" => boot = true,
                 _ => return Err(format!("第 {} 行: 不认识的属性 `{attr}`", raw.line)),
             }
         }
@@ -794,6 +800,7 @@ pub fn parse_scenario(name: &str, category: &str, source: &str) -> Result<Scenar
                 scope,
                 path: path.clone(),
                 text: text.clone(),
+                boot,
             });
             if !open {
                 continue;

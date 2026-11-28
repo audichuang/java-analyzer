@@ -334,7 +334,12 @@ fn manual_graph(root: &Path, config: &ManualConfig, messages: &mut Vec<String>) 
                             .and_then(|s| s.strip_suffix(".jar"))
                             .map(|stem| PathBuf::from(format!("{stem}-sources.jar")))
                             .filter(|p| p.is_file());
-                        graph.libraries.push(LibraryData { name, jar, sources });
+                        graph.libraries.push(LibraryData {
+                            name,
+                            jar,
+                            sources,
+                            boot: false,
+                        });
                         LibraryId((graph.libraries.len() - 1) as u32)
                     }
                 };
@@ -858,7 +863,10 @@ fn merge_graph(into: &mut ProjectGraph, other: ProjectGraph) {
                 .iter()
                 .position(|existing| existing.jar == lib.jar)
             {
-                Some(idx) => LibraryId(idx as u32),
+                Some(idx) => {
+                    into.libraries[idx].boot |= lib.boot;
+                    LibraryId(idx as u32)
+                }
                 None => {
                     into.libraries.push(lib);
                     LibraryId((into.libraries.len() - 1) as u32)
@@ -895,16 +903,22 @@ fn merge_graph(into: &mut ProjectGraph, other: ProjectGraph) {
     }
 }
 
-/// 为工程图建立二进制类路径索引：依赖库在前，JDK 在后。
+/// 为工程图建立二进制类路径索引：启动类路径上的库（Android）在前，然后是 JDK，最后是其余的
+/// 依赖库。和 javac 一样，平台类优先于类路径上的同名类；只有 jar 里有的类（`--release 8` 下的
+/// `VarHandle` 等）照样从 jar 里找到。
 pub fn build_class_path(graph: &ProjectGraph) -> ClassPath {
+    let jar =
+        |lib: &LibraryData| Arc::new(JarContainer::new(lib.jar.clone())) as Arc<dyn ClassContainer>;
     let mut containers: Vec<Arc<dyn ClassContainer>> = graph
         .libraries
         .iter()
-        .map(|lib| Arc::new(JarContainer::new(lib.jar.clone())) as Arc<dyn ClassContainer>)
+        .filter(|lib| lib.boot)
+        .map(jar)
         .collect();
     if let Some(jdk) = &graph.jdk {
         containers.extend(jdk_containers(jdk, graph.api_release()));
     }
+    containers.extend(graph.libraries.iter().filter(|lib| !lib.boot).map(jar));
     ClassPath::build(containers)
 }
 
@@ -1106,6 +1120,7 @@ mod tests {
             name: jar.to_owned(),
             jar: PathBuf::from(jar),
             sources: None,
+            boot: false,
         };
         let module = |root: &str, dependencies: Vec<Dependency>| ModuleData {
             name: root.to_owned(),
@@ -1147,13 +1162,23 @@ mod tests {
                     ],
                 ),
             ],
-            libraries: vec![lib("/m2/slf4j.jar"), lib("/m2/guava.jar")],
+            libraries: vec![
+                lib("/m2/slf4j.jar"),
+                LibraryData {
+                    boot: true,
+                    ..lib("/m2/guava.jar")
+                },
+            ],
             jdk: None,
         };
         merge_graph(&mut first, second);
 
         assert_eq!(first.modules.len(), 3);
         assert_eq!(first.libraries.len(), 2, "guava 只保留一份");
+        assert!(
+            first.libraries[0].boot,
+            "另一张图里是启动类路径上的库，合并后也是"
+        );
         // /b/core 依赖 guava：合并后是 0 号库
         assert_eq!(
             first.modules[1].dependencies[0].target,
@@ -1168,6 +1193,39 @@ mod tests {
             first.modules[2].dependencies[1].target,
             DependencyTarget::Library(LibraryId(1))
         );
+    }
+
+    /// 类路径容器的顺序：启动类路径上的库、JDK、其余依赖库（和导入顺序无关）。
+    #[test]
+    fn platform_containers_come_before_libraries() {
+        let dir = std::env::temp_dir().join(format!("ja-cp-order-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let touch = |relative: &str| crate::runtime::tests::touch(&dir, relative);
+        let rt = touch("jdk/jre/lib/rt.jar");
+        let lib = |jar: PathBuf, boot: bool| LibraryData {
+            name: jar.display().to_string(),
+            jar,
+            sources: None,
+            boot,
+        };
+        let stub = touch("m2/stub.jar");
+        let android = touch("sdk/android.jar");
+        let graph = ProjectGraph {
+            modules: Vec::new(),
+            libraries: vec![lib(stub.clone(), false), lib(android.clone(), true)],
+            jdk: Some(base_db::JdkInfo {
+                home: dir.join("jdk"),
+                version: 8,
+                src_zip: None,
+            }),
+        };
+        let class_path = build_class_path(&graph);
+        let order: Vec<&Path> = (0..class_path.container_count())
+            .filter_map(|idx| class_path.container_path_at(idx))
+            .collect();
+        assert_eq!(order, [android.as_path(), rt.as_path(), stub.as_path()]);
+        assert!(class_path.is_jdk_container(1));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -1205,11 +1263,13 @@ mod tests {
                     name: "com.acme:lib:1.0-SNAPSHOT".to_owned(),
                     jar: PathBuf::from("/m2/lib.jar"),
                     sources: None,
+                    boot: false,
                 },
                 LibraryData {
                     name: "com.google:guava:33".to_owned(),
                     jar: PathBuf::from("/m2/guava.jar"),
                     sources: None,
+                    boot: false,
                 },
             ],
             jdk: None,

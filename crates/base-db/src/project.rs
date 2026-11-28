@@ -80,6 +80,9 @@ pub struct LibraryData {
     pub name: String,
     pub jar: PathBuf,
     pub sources: Option<PathBuf>,
+    /// 启动类路径上的库（Android 的 `android.jar`）：和 JDK 一样属于平台，同名的类排在
+    /// 普通依赖库前面
+    pub boot: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]

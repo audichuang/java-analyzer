@@ -99,13 +99,11 @@ allprojects { p ->
                             if (d.isDirectory()) srcDirsAll << d.absolutePath
                         }
                     }
-                    def agpCp = []
-                    boot.each { agpCp << it }
-                    cpAll.each { agpCp << it }
                     sets << [
                         name       : 'main',
                         srcDirs    : srcDirsAll.toList(),
-                        classpath  : agpCp,
+                        bootClasspath: boot,
+                        classpath  : cpAll.toList(),
                         outputDirs : [],
                         coordinates: [:],
                         unresolved : [],
@@ -239,6 +237,9 @@ struct GradleSourceSet {
     src_dirs: Vec<PathBuf>,
     #[serde(default)]
     classpath: Vec<PathBuf>,
+    /// 启动类路径（Android 的 `android.jar`）：平台类，同名的类排在依赖库前面
+    #[serde(default)]
+    boot_classpath: Vec<PathBuf>,
     #[serde(default)]
     output_dirs: Vec<PathBuf>,
     /// classpath 里来自仓库的构件 → `group:name:version`
@@ -620,7 +621,10 @@ fn convert(projects: Vec<GradleProject>) -> GradleImport {
                 }
             }
             let scope = if is_test { Scope::Test } else { Scope::Compile };
-            for entry in &set.classpath {
+            let boot_entries = set.boot_classpath.iter().map(|entry| (entry, true));
+            for (entry, boot) in
+                boot_entries.chain(set.classpath.iter().map(|entry| (entry, false)))
+            {
                 // 本工程自己的输出目录（test 依赖 main）不算依赖
                 if set.output_dirs.contains(entry) || entry.starts_with(&project.build_dir) {
                     continue;
@@ -657,9 +661,11 @@ fn convert(projects: Vec<GradleProject>) -> GradleImport {
                                 name,
                                 jar: entry.clone(),
                                 sources: find_sources_jar(entry),
+                                boot,
                             });
                             LibraryId((import.libraries.len() - 1) as u32)
                         });
+                        import.libraries[id.0 as usize].boot |= boot;
                         vec![DependencyTarget::Library(id)]
                     }
                 };
@@ -852,6 +858,46 @@ mod tests {
             }]
         );
         assert!(import.libraries.is_empty());
+    }
+
+    /// Android 的启动类路径单独导出：`android.jar` 标成启动类路径上的库，依赖排在最前面。
+    #[test]
+    fn android_boot_classpath_is_marked() {
+        let dir = std::env::temp_dir().join(format!("ja-gradle-boot-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let touch = |relative: &str| crate::runtime::tests::touch(&dir, relative);
+        let android = touch("sdk/platforms/android-34/android.jar");
+        let appcompat = touch("cache/appcompat-1.6.jar");
+        let json = serde_json::json!([
+            {"name": "app", "dir": dir.join("app"), "buildDir": dir.join("app/build"),
+             "sourceSets": [{"name": "main", "srcDirs": [], "outputDirs": [],
+                             "bootClasspath": [android], "classpath": [appcompat]}]}
+        ]);
+        let projects: Vec<GradleProject> = serde_json::from_value(json).unwrap();
+        let import = convert(projects);
+        let _ = std::fs::remove_dir_all(&dir);
+        let libraries: Vec<(&Path, bool)> = import
+            .libraries
+            .iter()
+            .map(|lib| (lib.jar.as_path(), lib.boot))
+            .collect();
+        assert_eq!(
+            libraries,
+            [(android.as_path(), true), (appcompat.as_path(), false)]
+        );
+        assert_eq!(
+            import.modules[0].dependencies,
+            vec![
+                Dependency {
+                    target: DependencyTarget::Library(LibraryId(0)),
+                    scope: Scope::Compile
+                },
+                Dependency {
+                    target: DependencyTarget::Library(LibraryId(1)),
+                    scope: Scope::Compile
+                },
+            ]
+        );
     }
 
     #[test]
