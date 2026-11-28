@@ -378,44 +378,104 @@ fn static_context(
         if !unqualified {
             continue;
         }
-        let (flags, declaring, what) = match result.resolution(name.text_range()) {
+        let (flags, picked, is_field) = match result.resolution(name.text_range()) {
             Some(Resolution::Field(field)) => match field_flags(db, *field) {
-                Some(flags) => (flags, field.class, base_db::trs!("字段", "field")),
+                Some(flags) => (flags, (field.class, field.idx), true),
                 None => continue,
             },
             Some(Resolution::Method(method)) => match method_flags(db, *method) {
-                Some((flags, false)) => (flags, method.class, base_db::trs!("方法", "method")),
+                Some((flags, false)) => (flags, (method.class, method.idx), false),
                 _ => continue,
             },
             _ => continue,
         };
+        let what = if is_field {
+            base_db::trs!("字段", "field")
+        } else {
+            base_db::trs!("方法", "method")
+        };
         // 接口里的字段隐含 static
-        let Some(owner) = class_header(db, declaring) else {
+        let Some(owner) = class_header(db, picked.0) else {
             continue;
         };
-        if flags.is_static() || (what == base_db::trs!("字段", "field") && owner.is_interface()) {
+        if flags.is_static() || (is_field && owner.is_interface()) {
             continue;
         }
-        // 提供名字的是声明或继承了成员的最近一层类（JLS 8.2 / 8.4.8）：私有成员不被继承，
-        // 包私有成员只被同一个包里的子类继承
-        let inherits = |class: ClassId| {
-            class == declaring
-                || (flags.visibility() != Visibility::Private
-                    && hir::is_subclass_of(db, class, declaring)
-                    && is_accessible(db, flags, declaring, Some(class)))
+        // 哪一层类提供这个简单名牵涉继承和可访问性的细节（跨包的包私有、私有成员挡不住接口
+        // 常量……），这里只认没有歧义的情形，拿不准就不报。`Some(true)`：这层类提供的就是
+        // 解析到的实例成员；`Some(false)`：这层类没有这个名字的成员，继续往外找
+        let decide = |class: ClassId| -> Option<bool> {
+            // 声明在这层类里的成员一定是它的成员（字段还会隐藏父类型里的同名字段）
+            if picked.0 == class {
+                return Some(true);
+            }
+            if !hierarchy_is_resolved(db, class) {
+                return None;
+            }
+            // 类自身和所有祖先里同名同种的成员：（声明它的类，下标，修饰符，是不是接口成员）。
+            // 父类型的私有方法不被继承，不算；父类型的私有字段虽然不被继承，却会隐藏更上层的
+            // 同名字段，只在全是私有字段时才能确定这层类没有这个字段
+            let text = name.text().to_string();
+            let mut members = Vec::new();
+            let mut private_super_field = false;
+            for c in std::iter::once(class).chain(hir::all_supers(db, class)) {
+                let data = class_data(db, c)?;
+                let iface = data.is_interface();
+                let found: Vec<_> = if is_field {
+                    data.field_named(&text)
+                        .map(|(i, f)| (i, f.flags))
+                        .into_iter()
+                        .collect()
+                } else {
+                    data.methods_named(&text)
+                        .map(|(i, m)| (i, m.flags))
+                        .collect()
+                };
+                for (idx, flags) in found {
+                    if c == class || flags.visibility() != Visibility::Private {
+                        members.push((c, idx, flags, iface));
+                    } else {
+                        private_super_field |= is_field;
+                    }
+                }
+            }
+            if members.is_empty() {
+                return Some(false);
+            }
+            if private_super_field {
+                return None;
+            }
+            // 声明在父类型里时要求同名成员都是公开 / 受保护的实例成员：一定被继承，选中哪个
+            // 都是实例成员
+            let unambiguous = members.iter().any(|&(c, idx, ..)| (c, idx) == picked)
+                && members.iter().all(|&(_, _, flags, iface)| {
+                    let public = match flags.visibility() {
+                        Visibility::Public | Visibility::Protected => true,
+                        Visibility::Package => iface,
+                        Visibility::Private => false,
+                    };
+                    public && !flags.is_static() && !(is_field && iface)
+                });
+            unambiguous.then_some(true)
         };
         let supplies = |class_body: &SyntaxNode| {
             let class = sema.local_class_of_body(file, class_body)?;
-            if inherits(class) {
-                Some(true)
-            } else {
-                pass_through(class_body, class)
+            match decide(class)? {
+                true => Some(true),
+                false => pass_through(class_body, class),
             }
         };
-        // 只经静态导入可见的实例成员不可能是隐含的 `this.x`：名字其实指向别的静态成员（hir-ty
-        // 解析时没区分），不报
+        // 走出体之后，体所在的类和它的外层类由内向外第一个有这个名字成员的类决定；都没有时是只经
+        // 静态导入可见的实例成员，名字其实指向别的静态成员（hir-ty 解析时没区分），不报
         let outer_supplies = || {
-            std::iter::successors(Some(body.class()), |&c| hir::outer_class(db, c)).any(inherits)
+            for class in std::iter::successors(Some(body.class()), |&c| hir::outer_class(db, c)) {
+                match decide(class) {
+                    Some(true) => return true,
+                    Some(false) => {}
+                    None => return false,
+                }
+            }
+            false
         };
         if !static_before(&name, &supplies, &outer_supplies) {
             continue;
