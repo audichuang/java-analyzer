@@ -715,9 +715,9 @@ struct Resolver {
 
 impl Resolver {
     /// 依赖声明里的版本。区间（`[1.0,2.0)`）和 Maven 一样取落在区间里的最高版本，候选只看本地仓库里的
-    /// 版本目录（不读 `maven-metadata*.xml`），而且目录里得有 pom 或依赖要用的那个文件
-    /// `{artifact}-{v}{suffix}`（见 `artifact_suffix`）：只有 `*.lastUpdated` 的是下载失败留下的。
-    /// 只有 pom 的版本也算，Maven 照样选它再去下载，这里则按缺件交给 Maven 补下载，不退回更低的版本。
+    /// 版本目录（不读 `maven-metadata*.xml`），而且目录里得有依赖要用的那个文件
+    /// `{artifact}-{v}{suffix}`（见 `artifact_suffix`）：只有 `*.lastUpdated` 的是下载失败留下的；
+    /// 只有 pom 没有构件文件的目录不算候选，避免离线或远程仓库不可达时因别的工程留下的 pom 导致导入失败。
     /// 一个都没有时原样返回区间：按缺件交给 Maven，由它自己按区间下载。软性版本（`1.0`）原样返回。
     fn resolve_version(&self, group: &str, artifact: &str, spec: &str, suffix: &str) -> String {
         let Some(ranges) = parse_range(spec) else {
@@ -747,9 +747,9 @@ impl Resolver {
             .filter_map(|entry| entry.file_name().into_string().ok())
             .filter(|v| ranges.iter().any(|range| in_range(v, range)))
             .filter(|v| {
-                [".pom", suffix]
-                    .iter()
-                    .any(|ext| dir.join(v).join(format!("{artifact}-{v}{ext}")).is_file())
+                dir.join(v)
+                    .join(format!("{artifact}-{v}{suffix}"))
+                    .is_file()
             })
             // `1.0` 和 `1.0.0` 相等时按字符串定下来，不受目录顺序影响
             .max_by(|a, b| compare_versions(a, b).then_with(|| a.cmp(b)))
@@ -1272,16 +1272,19 @@ impl Resolver {
             } else if kind != "pom" {
                 let dir = self.artifact_dir(&coord.group, &coord.artifact, &pending.version);
                 let stem = format!("{}-{}", coord.artifact, pending.version);
-                let jar = dir.join(format!("{stem}{}", artifact_suffix(&pending.dep)));
-                if jar.is_file() {
-                    let sources = dir.join(format!("{stem}-sources.jar"));
-                    result.push(ResolvedDep::Library {
-                        name: format!("{}:{}:{}", coord.group, coord.artifact, pending.version),
-                        jar,
-                        sources: sources.is_file().then_some(sources),
-                        scope: pending.scope,
-                        version: pending.version.clone(),
-                    });
+                let suffix = artifact_suffix(&pending.dep);
+                let file = dir.join(format!("{stem}{suffix}"));
+                if file.is_file() {
+                    if suffix.ends_with(".jar") {
+                        let sources = dir.join(format!("{stem}-sources.jar"));
+                        result.push(ResolvedDep::Library {
+                            name: format!("{}:{}:{}", coord.group, coord.artifact, pending.version),
+                            jar: file,
+                            sources: sources.is_file().then_some(sources),
+                            scope: pending.scope,
+                            version: pending.version.clone(),
+                        });
+                    }
                 } else {
                     self.note_missing(MissingArtifact {
                         group: coord.group.clone(),
@@ -1313,14 +1316,22 @@ impl Resolver {
     }
 }
 
-/// 依赖在本地仓库里的文件名去掉 `{artifact}-{version}` 之后的部分：`.pom`、`.jar`、`-tests.jar`……
+/// 依赖在本地仓库里的文件名去掉 `{artifact}-{version}` 之后的部分：`.pom`、`.jar`、`-tests.jar`、`.war`、`.zip`……
 fn artifact_suffix(dep: &RawDep) -> String {
     let kind = dep.kind.as_deref().unwrap_or("jar");
+    let ext = match kind {
+        "jar" | "test-jar" | "ejb" | "ejb-client" | "maven-plugin" | "bundle"
+        | "eclipse-plugin" | "java-source" | "javadoc" => "jar",
+        other => other,
+    };
     match (&dep.classifier, kind) {
         (_, "pom") => ".pom".to_owned(),
-        (Some(c), _) => format!("-{c}.jar"),
+        (Some(c), _) => format!("-{c}.{ext}"),
         (None, "test-jar") => "-tests.jar".to_owned(),
-        _ => ".jar".to_owned(),
+        (None, "ejb-client") => "-client.jar".to_owned(),
+        (None, "java-source") => "-sources.jar".to_owned(),
+        (None, "javadoc") => "-javadoc.jar".to_owned(),
+        _ => format!(".{ext}"),
     }
 }
 
@@ -3441,29 +3452,20 @@ The following files have been resolved:\n\
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// 只有 pom 的版本也是候选：Maven 照样选区间里最高的 3.8.2，再去下载它的 jar。
-    /// 这里不能退回有 jar 的 3.8.1，要把 3.8.2 的 jar 记成缺件，交给 Maven 补下载。
-    /// test-jar 依赖缺的是 `-tests.jar`，也一样。
+    /// 候选版本得有依赖要用的那个文件：只有 pom 的 3.8.2 不能顶掉有 jar 的 3.8.1；
+    /// test-jar 依赖要的是 `-tests.jar`。
     #[test]
-    fn version_range_counts_pom_only_versions() {
+    fn version_range_requires_the_dependency_file() {
         let dir = temp_dir("range-pom-only");
         let repo = dir.join("repo");
         install_version(&repo, "lib", "3.8.1", "");
         install_version(&repo, "lib", "3.8.2", "");
         std::fs::remove_file(repo.join("g/lib/3.8.2/lib-3.8.2.jar")).unwrap();
         write(&repo.join("g/lib/3.8.1/lib-3.8.1-tests.jar"), "");
-        let missing = |resolver: &Resolver| {
-            let mut missing: Vec<_> = resolver
-                .missing
-                .iter()
-                .map(|m| format!("{}:{}:{}", m.artifact, m.version, m.kind))
-                .collect();
-            missing.sort();
-            missing
-        };
         let (libs, resolver) = resolve_root(&dir, repo.clone(), &lib_dep("[3.8.1,3.8.3)"));
-        assert!(libs.is_empty(), "{libs:?}");
-        assert_eq!(missing(&resolver), ["lib:3.8.2:jar"]);
+        assert_eq!(libs, ["g:lib:3.8.1"]);
+        assert!(resolver.missing.is_empty(), "{:?}", resolver.missing);
+        assert!(resolver.messages.is_empty(), "{:?}", resolver.messages);
         install_version(&repo, "lib", "3.8.2", "");
         let (libs, resolver) = resolve_root(
             &dir,
@@ -3471,13 +3473,30 @@ The following files have been resolved:\n\
             "<dependencies><dependency><groupId>g</groupId><artifactId>lib</artifactId>\
              <version>[3.8.1,3.8.3)</version><type>test-jar</type></dependency></dependencies>",
         );
-        assert!(libs.is_empty(), "{libs:?}");
-        assert_eq!(missing(&resolver), ["lib:3.8.2:test-jar"]);
+        assert_eq!(libs, ["g:lib:3.8.1"]);
+        assert!(resolver.missing.is_empty(), "{:?}", resolver.missing);
+        assert!(resolver.messages.is_empty(), "{:?}", resolver.messages);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// 区间也用在 zip 这类不是 jar 的依赖上：本地仓库里只有 pom 和 zip，
-    /// 照样得选出具体版本，才能读到它的 pom、展开传递依赖。
+    /// 1.0 有 pom 和 jar，1.1 只有 pom（别的工程留下的）：区间 `[1.0,2.0)` 选已有 jar 的 1.0，
+    /// 不选只有 pom 的 1.1，不报缺件。
+    #[test]
+    fn version_range_skips_pom_only_higher_version() {
+        let dir = temp_dir("range-pom-only-1-1");
+        let repo = dir.join("repo");
+        install_version(&repo, "lib", "1.0", "");
+        install_version(&repo, "lib", "1.1", "");
+        std::fs::remove_file(repo.join("g/lib/1.1/lib-1.1.jar")).unwrap();
+        let (libs, resolver) = resolve_root(&dir, repo, &lib_dep("[1.0,2.0)"));
+        assert_eq!(libs, ["g:lib:1.0"]);
+        assert!(resolver.missing.is_empty(), "{:?}", resolver.missing);
+        assert!(resolver.messages.is_empty(), "{:?}", resolver.messages);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 区间也用在 zip 这类不是 jar 的依赖上：候选按 `.zip` 判断，只有 pom 的更高版本不算；
+    /// 选中 1.2 后不报缺件，照样读它的 pom、展开传递依赖。
     #[test]
     fn version_range_on_non_jar_type() {
         let dir = temp_dir("range-zip");
@@ -3486,13 +3505,17 @@ The following files have been resolved:\n\
         install_version(&repo, "dist", "1.2", &lib_dep("1.0"));
         std::fs::remove_file(repo.join("g/dist/1.2/dist-1.2.jar")).unwrap();
         write(&repo.join("g/dist/1.2/dist-1.2.zip"), "");
-        let (libs, _) = resolve_root(
+        install_version(&repo, "dist", "1.3", "");
+        std::fs::remove_file(repo.join("g/dist/1.3/dist-1.3.jar")).unwrap();
+        let (libs, resolver) = resolve_root(
             &dir,
             repo,
             "<dependencies><dependency><groupId>g</groupId><artifactId>dist</artifactId>\
              <version>[1.0,2.0)</version><type>zip</type></dependency></dependencies>",
         );
         assert_eq!(libs, ["g:lib:1.0"]);
+        assert!(resolver.missing.is_empty(), "{:?}", resolver.missing);
+        assert!(resolver.messages.is_empty(), "{:?}", resolver.messages);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
