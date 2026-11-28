@@ -146,6 +146,44 @@ class Main {
 }
 
 #[test]
+fn inaccessible_unimported_types_do_not_use_up_the_limit() {
+    let fx = fixture(
+        r#"
+//- /lib/SerA.java
+package lib;
+class SerA {}
+//- /lib/SerB.java
+package lib;
+class SerB {}
+//- /lib/SerC.java
+package lib;
+class SerC {}
+//- /lib/Server.java
+package lib;
+public class Server {}
+//- /app/Main.java
+package app;
+
+class Main {
+    void f() {
+        Ser$0
+    }
+}
+"#,
+    );
+    let (file, _, offset) = fx.position();
+    // 包私有的 `SerA` 们名字更短、排在前面，但这里用不了，不能占掉未导入类型的名额
+    let config = CompletionConfig {
+        unimported_limit: 1,
+        ..CompletionConfig::default()
+    };
+    let items = completions(&fx.db, file, offset, &config).items;
+    let labels = labels(&items);
+    assert!(labels.contains(&"Server"), "{labels:?}");
+    assert!(!labels.contains(&"SerA"), "{labels:?}");
+}
+
+#[test]
 fn java_lang_type_needs_no_import() {
     let items = complete(
         r#"

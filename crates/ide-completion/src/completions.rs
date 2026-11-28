@@ -7,7 +7,7 @@ use hir::{
     LocalKind, MethodCandidate, Modifiers, Ty, TypeNs,
 };
 use ide_db::{
-    symbol_index::{binary_class_index, source_type_index},
+    symbol_index::{binary_class_index, source_type_index, SymbolEntry},
     SymbolKind,
 };
 use smol_str::SmolStr;
@@ -631,19 +631,50 @@ pub(crate) fn types_in_scope(
     let limit = ctx.config.unimported_limit;
     let source = source_type_index(db);
     let binary = binary_class_index(db);
-    let hits = source.search(&ctx.prefix, limit * 2).into_iter().chain(
+    // 筛掉的候选不占名额，但每看一个都可能要第一次加载那个类，所以看的条数也有上限
+    let scan = UNIMPORTED_SCAN_FACTOR;
+    add_unimported(
+        acc,
+        ctx,
+        location,
+        limit * 2,
+        source.search(&ctx.prefix, limit * 2 * scan).into_iter(),
+    );
+    add_unimported(
+        acc,
+        ctx,
+        location,
+        limit,
         binary
-            .search(&ctx.prefix, limit)
+            .search(&ctx.prefix, limit * scan)
             .into_iter()
             .map(|(fuzzy, name, entry)| (fuzzy, name, entry.clone())),
     );
+}
+
+/// 未导入类型每个索引最多看名额的几倍条候选
+const UNIMPORTED_SCAN_FACTOR: usize = 16;
+
+/// 按索引的排名加入未导入的类，至多 `limit` 个。看不到、访问不了、这个位置用不了的类
+/// 不占名额，否则它们会把排在后面、能用的类挤掉。
+fn add_unimported<'a>(
+    acc: &mut Completions,
+    ctx: &CompletionContext<'_>,
+    location: TypeLocation,
+    limit: usize,
+    hits: impl Iterator<Item = (i32, &'a SmolStr, SymbolEntry)>,
+) {
+    let mut added = 0;
     for (fuzzy, name, entry) in hits {
+        if added == limit {
+            break;
+        }
         let Definition::Class(class) = &entry.def else {
             continue;
         };
         // 索引里的打分反映名字的匹配质量，折算进相关度
         let bonus = (fuzzy / 8).clamp(0, 10);
-        acc.add_class(
+        if acc.add_class(
             ctx,
             *class,
             name,
@@ -652,7 +683,9 @@ pub(crate) fn types_in_scope(
             score::TYPE_UNIMPORTED + bonus,
             location,
             true,
-        );
+        ) {
+            added += 1;
+        }
     }
 }
 

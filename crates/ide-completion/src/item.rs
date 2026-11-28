@@ -534,7 +534,7 @@ impl Completions {
         self.add(item);
     }
 
-    /// 加入一个类。`import` 为真时按需附带 import 编辑（或改用全限定名）。
+    /// 加入一个类，返回是否真的加入了。`import` 为真时按需附带 import 编辑（或改用全限定名）。
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn add_class(
         &mut self,
@@ -546,17 +546,20 @@ impl Completions {
         base_score: i32,
         location: TypeLocation,
         import: bool,
-    ) {
-        if !hir::is_preferred_from(ctx.db, ctx.file, class) || !class_accessible(ctx, class) {
-            return;
-        }
+    ) -> bool {
         let accepted = match location {
             TypeLocation::Annotation => kind == SymbolKind::Annotation,
             TypeLocation::New => !matches!(kind, SymbolKind::Annotation | SymbolKind::Enum),
             _ => true,
         };
-        if !accepted || !Self::matches(ctx, name) || !self.seen_classes.insert(class) {
-            return;
+        // 便宜的检查放前面：未导入类型可能要逐个筛掉很多候选
+        if !accepted
+            || !Self::matches(ctx, name)
+            || !hir::is_preferred_from(ctx.db, ctx.file, class)
+            || !class_accessible(ctx, class)
+            || !self.seen_classes.insert(class)
+        {
+            return false;
         }
         let db = ctx.db;
         // `@Target` 不允许写在这里的注解：被注解的东西确定时不给，否则排到最后
@@ -569,7 +572,7 @@ impl Completions {
                 .is_none_or(|data| data.annotation_targets().intersects(site.accepts));
             if !applicable {
                 if site.certain {
-                    return;
+                    return false;
                 }
                 not_applicable = -2 * score::EXPECTED_TYPE;
             }
@@ -676,6 +679,7 @@ impl Completions {
             binary_name: class.key(db),
         });
         self.add(item);
+        true
     }
 
     /// 已经加载过签名的类（作用域内的类）。
