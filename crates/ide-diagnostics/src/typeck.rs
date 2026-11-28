@@ -9799,6 +9799,7 @@ pub(crate) fn record_constructor_initialization(
                     returns: Vec::new(),
                     labeled_breaks: Vec::new(),
                     jumps: Vec::new(),
+                    own_initializer: false,
                 };
                 analysis.expr(block.syntax());
                 let unassigned_return = analysis

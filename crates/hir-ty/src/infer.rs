@@ -486,6 +486,8 @@ pub(crate) struct BodyInference {
     /// 实参列表（`ARG_LIST`）范围 → 调用信息
     calls: FxHashMap<TextRange, CallInfo>,
     diagnostics: Vec<InferDiagnostic>,
+    /// 写明类型的局部变量，声明之前它的名字在初始化式处能解析成别的变量（外层的局部变量或字段）
+    own_initializer_shadows: Vec<LocalId>,
 }
 
 impl BodyInference {
@@ -553,6 +555,11 @@ impl InferenceResult {
 
     pub fn local(&self, id: LocalId) -> &LocalData {
         &self.locals[id as usize]
+    }
+
+    /// 在 `local` 自己的初始化式里，它的名字不算它时能不能解析成别的变量。
+    pub fn shadows_in_own_initializer(&self, local: LocalId) -> bool {
+        self.data.own_initializer_shadows.contains(&local)
     }
 
     pub fn locals(&self) -> &[LocalData] {
@@ -790,7 +797,7 @@ pub(crate) struct InferCtx<'a> {
     /// 是否抑制"无法解析"类诊断（没有 JDK 时什么都解析不了）。Lombok 不再按文件整体抑制：
     /// 成员查找看接收者所属的类是否带 Lombok 注解（见 `hierarchy_is_reliable`）。
     suppress_unresolved: bool,
-    /// 当前类或外层类带了 Lombok 的 `@ExtensionMethod`：它给任意接收者类型加方法，
+    /// 当前类或外层类带了 Lombok 的 ``ExtensionMethod`：它给任意接收者类型加方法，
     /// 成员查找不完整。
     extension_methods: bool,
     /// 没有 JDK：连不带限定的简单名也不报"无法解析"（见 `can_report_unqualified`）
@@ -2215,6 +2222,16 @@ impl<'a> InferCtx<'a> {
             }
             let mut ty = declared.clone();
             let mut init_certain = false;
+            // 写明类型的局部变量在自己的初始化式里就在作用域内（JLS 6.3，`int a = a = 1;`）；
+            // `var` 不能引用自己（JLS 14.4.1），推断完初始化式才声明
+            let early = (!is_var).then(|| declarator.name()).flatten().map(|name| {
+                let shadows = self.name_has_variable(&name.text());
+                let id = self.declare(&name, declared.clone(), kind);
+                if shadows {
+                    self.result.own_initializer_shadows.push(id);
+                }
+                id
+            });
             if let Some(init) = declarator.initializer() {
                 let expected = if is_var { None } else { Some(&declared) };
                 self.declared_target = !is_var;
@@ -2263,7 +2280,7 @@ impl<'a> InferCtx<'a> {
                 }
             }
             if let Some(name) = declarator.name() {
-                let id = self.declare(&name, ty, kind);
+                let id = early.unwrap_or_else(|| self.declare(&name, ty, kind));
                 if is_var && !init_certain {
                     self.uncertain_locals.insert(id);
                 }

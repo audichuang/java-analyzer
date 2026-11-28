@@ -679,6 +679,8 @@ pub(crate) struct DefiniteAssignment<'a> {
     pub(crate) labeled_breaks: Vec<(SmolStr, bool)>,
     /// 还没走到目标循环 / switch 的普通 `break` / `continue`，每层一个栈帧
     pub(crate) jumps: Vec<JumpState>,
+    /// 分析的是变量自己的初始化式：lambda 体和匿名类体里读它也要检查
+    pub(crate) own_initializer: bool,
 }
 
 /// 一层循环 / switch 收集到的普通跳转：(跳转时是否已赋值)。
@@ -742,6 +744,15 @@ impl DefiniteAssignment<'_> {
                     self.expr(body.syntax());
                 } else if let Some(body) = lambda.body_expr() {
                     self.expr(body.syntax());
+                }
+                self.assigned = saved;
+            }
+            // 变量自己的初始化式：lambda 体、匿名类体里读它同样要求已赋值（JLS 16.1.10、16.2.2），
+            // 里面的赋值不算到外面
+            SyntaxKind::LAMBDA_EXPR | SyntaxKind::CLASS_BODY if self.own_initializer => {
+                let saved = self.assigned;
+                for child in node.children() {
+                    self.expr(&child);
                 }
                 self.assigned = saved;
             }
@@ -1322,6 +1333,25 @@ fn stmt_completes(stmt: &SyntaxNode) -> bool {
     }
 }
 
+/// 表达式里有没有决定别的部分会不会执行的条件：`&&`、`||`、`?:`，以及（lambda、匿名类里的）
+/// `if` 和循环。
+fn has_condition(expr: &ast::Expr) -> bool {
+    expr.syntax().descendants().any(|n| match n.kind() {
+        SyntaxKind::CONDITIONAL_EXPR
+        | SyntaxKind::IF_STMT
+        | SyntaxKind::WHILE_STMT
+        | SyntaxKind::DO_WHILE_STMT
+        | SyntaxKind::FOR_STMT => true,
+        SyntaxKind::BINARY_EXPR => ast::BinaryExpr::cast(n).is_some_and(|binary| {
+            matches!(
+                binary.op_kind(),
+                Some(SyntaxKind::AMP_AMP | SyntaxKind::PIPE_PIPE)
+            )
+        }),
+        _ => false,
+    })
+}
+
 /// 读取时不一定已经赋值的局部变量。
 fn uninitialized_reads(
     db: &dyn Db,
@@ -1359,18 +1389,30 @@ fn uninitialized_reads(
         let Some(declarator) = declarator else {
             continue;
         };
-        if declarator.initializer().is_some() {
-            continue;
-        }
-        // 只处理直接写在块里的 `T x;`（for 的初始化部分、switch 分支里的声明不处理）
-        let Some(decl) = declarator
+        let init = declarator.initializer();
+        // 没有初始化式时只处理直接写在块里的 `T x;`（for 的初始化部分、switch 分支里的声明不处理）
+        let decl = declarator
             .syntax()
             .parent()
             .filter(|p| p.kind() == SyntaxKind::LOCAL_VAR_DECL)
-        else {
+            .filter(|decl| decl.parent().is_some_and(|p| p.kind() == SyntaxKind::BLOCK));
+        if init.is_none() && decl.is_none() {
             continue;
+        }
+        // 绝大多数初始化式里根本没有这个名字
+        let mentions_self = |init: &ast::Expr| {
+            init.syntax()
+                .descendants()
+                .any(|n| n.kind() == SyntaxKind::NAME_REF && n.text() == local.name.as_str())
         };
-        if decl.parent().is_none_or(|p| p.kind() != SyntaxKind::BLOCK) {
+        if init.as_ref().is_some_and(|init| !mentions_self(init)) {
+            continue;
+        }
+        // 名字不算它时能解析成别的变量（字段、外层局部变量）时原来不报错。初始化式里有条件
+        // 时，条件可能是这里算不出值的常量（`N > 0 && w`），哪部分会执行定不下来，照原来不报
+        if init.as_ref().is_some_and(|init| {
+            result.shadows_in_own_initializer(idx as hir::LocalId) && has_condition(init)
+        }) {
             continue;
         }
 
@@ -1392,18 +1434,25 @@ fn uninitialized_reads(
             returns: Vec::new(),
             labeled_breaks: Vec::new(),
             jumps: Vec::new(),
+            own_initializer: init.is_some(),
         };
-        // 同一条声明里靠后的声明符（`int a, b = a;`）
-        for later in decl
-            .children()
-            .filter(|c| c.text_range().start() > declarator.syntax().text_range().end())
-        {
-            analysis.expr(&later);
-        }
-        let mut next = decl.next_sibling();
-        while let Some(stmt) = next {
-            analysis.expr(&stmt);
-            next = stmt.next_sibling();
+        if let Some(init) = &init {
+            // 变量在自己的初始化式里就在作用域内：`int a = a + 1;` 读的是还没赋值的它，
+            // `int a = a = 1;` 先赋值再读。初始化式之后它就赋过值了
+            analysis.expr(init.syntax());
+        } else if let Some(decl) = decl {
+            // 同一条声明里靠后的声明符（`int a, b = a;`）
+            for later in decl
+                .children()
+                .filter(|c| c.text_range().start() > declarator.syntax().text_range().end())
+            {
+                analysis.expr(&later);
+            }
+            let mut next = decl.next_sibling();
+            while let Some(stmt) = next {
+                analysis.expr(&stmt);
+                next = stmt.next_sibling();
+            }
         }
         for range in analysis.bad_reads {
             out.push(Diagnostic {

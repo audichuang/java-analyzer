@@ -1107,9 +1107,8 @@ impl InferCtx<'_> {
             type_var = class_literal_type_param(&inner);
             inner
         } else if let Some(e) = it.expr() {
-            // `T.class` 解析成 `CLASS_LITERAL(NameExpr)`：名字的解析结果还是类型变量时
-            // 它没有被局部变量或字段遮住
-            let value = self.infer_value(&e, None);
+            // `T.class` 解析成 `CLASS_LITERAL(NameExpr)`
+            let value = self.infer_type_qualifier(&e);
             if let ast::Expr::NameExpr(name) = &e {
                 if let Some(name_ref) = name.name_ref() {
                     if let Some(Resolution::TypeParam(param)) =
@@ -1204,7 +1203,7 @@ impl InferCtx<'_> {
                 };
             }
             ast::Expr::ThisExpr(it) => match it.qualifier() {
-                Some(qualifier) => match self.infer_value(&qualifier, None) {
+                Some(qualifier) => match self.infer_type_qualifier(&qualifier) {
                     Value::Type(class) => match self.lexically_encloses(class) {
                         Some(true) => this_ty(db, class),
                         Some(false) => {
@@ -1227,7 +1226,7 @@ impl InferCtx<'_> {
             },
             ast::Expr::SuperExpr(it) => match it.qualifier() {
                 // `Iface.super.method()` / `Outer.super.method()`
-                Some(qualifier) => match self.infer_value(&qualifier, None) {
+                Some(qualifier) => match self.infer_type_qualifier(&qualifier) {
                     Value::Type(class) => {
                         if self.qualified_super_is_enclosing(&qualifier, class) == Some(false) {
                             // `X.super`：X 既不是直接父接口，也不是词法外层类
@@ -1860,6 +1859,38 @@ impl InferCtx<'_> {
         }
     }
 
+    /// 只能是类型名的限定符（`X.class`、`X.this`、`X.super`）：简单名不找局部变量和字段。
+    fn infer_type_qualifier(&mut self, expr: &ast::Expr) -> Value {
+        match expr {
+            ast::Expr::NameExpr(name) => match name.name_ref() {
+                Some(name_ref) => self.resolve_simple_type_name(&name_ref),
+                None => Value::Ty(Ty::Unknown),
+            },
+            _ => self.infer_value(expr, None),
+        }
+    }
+
+    /// 当前位置这个名字能不能解析成一个变量：外层的局部变量，或者看得见的字段。
+    pub(super) fn name_has_variable(&self, name: &str) -> bool {
+        if self.lookup_local(name).is_some() {
+            return true;
+        }
+        let mut receivers: Vec<Ty> = self.frames.iter().map(|f| f.this_ty.clone()).collect();
+        let mut outer = self.outer_class(self.class);
+        while let Some(class) = outer {
+            receivers.push(this_ty(self.db, class));
+            outer = self.outer_class(class);
+        }
+        receivers.extend(
+            self.static_import_classes_with_kind(name)
+                .into_iter()
+                .map(|(class, _)| Ty::class(class)),
+        );
+        receivers
+            .iter()
+            .any(|receiver| !matches!(self.visible_field(receiver, name), InheritedField::None))
+    }
+
     fn resolve_simple_name(&mut self, name_ref: &ast::NameRef) -> Value {
         let db = self.db;
         let name = name_ref.text();
@@ -1961,6 +1992,15 @@ impl InferCtx<'_> {
             return Value::Ty(ty);
         }
 
+        self.resolve_simple_type_name(name_ref)
+    }
+
+    /// 只能是类型（或包）的简单名：`X.class`、`X.this`、`X.super` 的 `X`（JLS 6.5.1）。局部变量和
+    /// 字段遮不住它。
+    fn resolve_simple_type_name(&mut self, name_ref: &ast::NameRef) -> Value {
+        let db = self.db;
+        let name = name_ref.text();
+        let range = name_ref.syntax().text_range();
         let mut scope = self.scope;
         // 局部类只在声明之后可见：把位置换成声明下标界限
         scope.decl_limit = Some(self.source.decl_limit(range.start()));
