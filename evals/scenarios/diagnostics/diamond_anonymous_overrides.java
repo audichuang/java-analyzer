@@ -82,6 +82,26 @@ class Main {
         }.reversed();
     }
 
+    static class Token {}
+
+    abstract static class Src<T> {
+        static class Token {}
+        abstract Token get(T t);
+    }
+
+    abstract static class Many<T> extends Src<T> {
+        abstract void put(List<Token> tokens);
+    }
+
+    // 类体里的 `Token` 是继承来的 `Src.Token`，不是外层的 `Main.Token`
+    Src<String> ok15 = new Src<>() {
+        Token get(String t) { return null; }
+    };
+    Many<String> ok16 = new Many<>() {
+        Token get(String t) { return null; }
+        void put(List<Token> tokens) {}
+    };
+
     <T extends Comparable<T>> Comparator<T> ok6() {
         return new Comparator<>() {
             public int compare(T a, T b) { return a.compareTo(b); }

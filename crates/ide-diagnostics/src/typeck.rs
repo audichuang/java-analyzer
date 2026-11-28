@@ -814,6 +814,21 @@ fn diamond_anonymous_checks(
     let Some(from_data) = class_header(db, from) else {
         return;
     };
+    // 类体里的类型名按匿名类自己的作用域解析，父类型继承来的同名成员类型会遮住外层的，
+    // 而这里按外层作用域解析：签名里的名字可能是继承来的成员类型时不报
+    let supers: Vec<ClassId> = std::iter::once(sup)
+        .chain(hir::all_supers(db, sup))
+        .collect();
+    let may_be_inherited_type = |node: &SyntaxNode| {
+        node.descendants_with_tokens()
+            .filter_map(|e| e.into_token())
+            .filter(|t| t.kind() == SyntaxKind::IDENT)
+            .any(|t| {
+                supers
+                    .iter()
+                    .any(|&c| hir::nested_class(db, c, t.text()).is_some())
+            })
+    };
     let mut own = Vec::new();
     let mut name_ranges = Vec::new();
     for member in body.members() {
@@ -840,7 +855,16 @@ fn diamond_anonymous_checks(
         else {
             return;
         };
-        if method.type_param_list().is_some() || flags.is_abstract() || method.extra_dims() > 0 {
+        if method.type_param_list().is_some()
+            || flags.is_abstract()
+            || method.extra_dims() > 0
+            || may_be_inherited_type(ret.syntax())
+            || params.params().any(|param| {
+                param
+                    .ty()
+                    .is_some_and(|ty| may_be_inherited_type(ty.syntax()))
+            })
+        {
             return;
         }
         let mut param_tys = Vec::new();
