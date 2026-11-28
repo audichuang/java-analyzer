@@ -199,7 +199,7 @@ impl<'db> Semantics<'db> {
     }
 
     /// 类体（`CLASS_BODY`）所属的局部类或匿名类。
-    fn local_class_of_body(&self, file: SourceFile, body: &SyntaxNode) -> Option<ClassId> {
+    pub fn local_class_of_body(&self, file: SourceFile, body: &SyntaxNode) -> Option<ClassId> {
         if body.kind() != SyntaxKind::CLASS_BODY {
             return None;
         }
