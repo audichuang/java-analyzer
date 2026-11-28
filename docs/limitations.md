@@ -12,8 +12,8 @@ reported. The gaps below are known and deliberate trade-offs or not yet implemen
   fields read inside lambdas and local / anonymous classes are not checked.
 - **Class-path copies of JDK classes**: a class-path class loses to a JDK class of the same name
   in a package a JDK module exports, as in javac. Incubator modules (`jdk.incubator.*`) are always
-  counted as JDK modules, so a jar copy of one of their classes is shadowed even when javac would
-  not resolve the module (no `--add-modules`, `--release` lower than the JDK).
+  counted as JDK modules, so a jar copy of one of their classes is shadowed even though javac
+  resolves them only with `--add-modules` or a `--release` equal to the JDK's own version.
 - **Generic inference**: type parameters that cannot be inferred stay unknown (no error, but some
   completions may be missing).
 - **Nullness** tracks locals, parameters and `@Nullable` fields of `this` within a method; other

@@ -14,7 +14,7 @@
 //! 无限定导出的包）→ 依赖（按依赖列表的顺序，模块和依赖库交错）→ 散落文件 →
 //! 谁都能看到的其余类路径容器。javac 先查平台再查类路径，所以 jar 里的 `java.lang.invoke.MethodHandle`
 //! 替身盖不过 JDK 的；平台模块不导出的包（`jdk.internal.misc`）则是类路径上的那份生效。
-//! `--release` 9、10 下 javac 默认不解析 `java.se.ee` 里的模块（`java.xml.bind` 等），它们也不算平台模块。
+//! `--release` 9、10 下 javac 默认不解析的模块（`java.se.ee` 里的 `java.xml.bind` 等、`java.smartcardio`）不算平台模块。
 
 use std::{path::Path, sync::Arc};
 
