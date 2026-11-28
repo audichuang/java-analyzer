@@ -764,6 +764,254 @@ fn unresolved_types(view: &View<'_>, out: &mut Vec<Diagnostic>) {
     }
 }
 
+/// 注解元素值里解析不了的名字：`@Target(undefinedName.TYPE)`、`@Foo({ Missing.class })`。
+///
+/// 这些名字不在任何体里，推断看不到（见 [`infer_diagnostics`]），所以和跳转一样按常量表达式的名字
+/// 静态解析（`Semantics::annotation_value_name`）。只报确定的，前提和体里的名字相同：按需 import
+/// 和 static import 都解析得了，外围各层类的继承链完整、不依赖 Lombok（名字可能是父类型继承来的
+/// 常量，或工具生成的）。类自己的注解不在类体的作用域里，所以不看它自己的继承链。
+fn unresolved_annotation_value_names(view: &View<'_>, out: &mut Vec<Diagnostic>) {
+    let (db, file, sema) = (view.db, view.file, &view.sema);
+    if !type_names_checkable(db, file)
+        || has_unresolved_imports(db, file)
+        || in_module_with_unmodeled_sources(db, file)
+    {
+        return;
+    }
+    let mut reliable_classes: FxHashMap<hir::ClassId, bool> = FxHashMap::default();
+    let mut static_imports_ok: Option<bool> = None;
+    for node in view.nodes() {
+        let Some(name_expr) = ast::NameExpr::cast(node.clone()) else {
+            continue;
+        };
+        if !node
+            .ancestors()
+            .any(|a| a.kind() == SyntaxKind::ANNOTATION_ARG_LIST)
+        {
+            continue;
+        }
+        // 方法体里的注解（局部变量、局部类、匿名类、lambda）可以引用方法里的局部常量，
+        // 静态解析看不到局部作用域：不查
+        if node.ancestors().any(|a| a.kind() == SyntaxKind::BLOCK) {
+            continue;
+        }
+        // `a.b.C` / `a.B.class` 开头的名字可能是缺 jar 的包名，不能说是写错了；
+        // 单独的 `X`、`X.class`、两段的 `X.MEMBER`（`X` 不可能是包）才报
+        let qualifier_of_chain = node.parent().is_some_and(|parent| {
+            parent.kind() == SyntaxKind::FIELD_ACCESS
+                && parent.children().next().as_ref() == Some(&node)
+                && parent.parent().is_some_and(|grand| {
+                    matches!(
+                        grand.kind(),
+                        SyntaxKind::FIELD_ACCESS | SyntaxKind::CLASS_LITERAL
+                    )
+                })
+        });
+        if qualifier_of_chain {
+            continue;
+        }
+        let Some(name_ref) = name_expr.name_ref() else {
+            continue;
+        };
+        if sema.annotation_value_name(file, &name_ref).is_some() {
+            continue;
+        }
+        let static_imports_ok = *static_imports_ok.get_or_insert_with(|| {
+            hir::file_scope(db, file).static_imports().all(|import| {
+                let class_path = if import.is_on_demand {
+                    &import.segments[..]
+                } else {
+                    &import.segments[..import.segments.len().saturating_sub(1)]
+                };
+                hir::resolve_qualified_class_from(db, Some(file), class_path).is_some()
+            })
+        });
+        if !static_imports_ok {
+            continue;
+        }
+        let scope = sema.type_scope(file, &node);
+        let mut enclosing = if scope.in_class_header {
+            scope.class.and_then(|class| hir::outer_class(db, class))
+        } else {
+            scope.class
+        };
+        let mut reliable = true;
+        while let Some(class) = enclosing {
+            let ok = *reliable_classes
+                .entry(class)
+                .or_insert_with(|| hierarchy_is_resolved(db, class) && !uses_lombok(db, class));
+            if !ok {
+                reliable = false;
+                break;
+            }
+            enclosing = hir::outer_class(db, class);
+        }
+        if !reliable {
+            continue;
+        }
+        let name = name_ref.text();
+        out.push(Diagnostic {
+            range: name_ref.syntax().text_range(),
+            message: base_db::tr!("无法解析符号 `{name}`", "Cannot resolve symbol `{name}`"),
+            severity: Severity::Error,
+            code: DiagnosticCode::UnresolvedName,
+            unused: false,
+        });
+    }
+}
+
+/// 文件里有解析不了的 import（缺 jar）：类路径不完整，名字"解析不了"不能说明写错了。
+/// 判断和 import 的诊断一致。
+#[salsa::tracked]
+fn has_unresolved_imports(db: &dyn Db, file: SourceFile) -> bool {
+    hir::item_tree(db, file).imports.iter().any(|import| {
+        let segments = &import.segments;
+        let resolved = if import.is_on_demand {
+            hir::resolve_qualified_class_visible(db, file, segments).is_some()
+                || (!import.is_static && hir::package_visible_from(db, file, &segments.join("/")))
+        } else if import.is_static {
+            segments.len() >= 2
+                && hir::resolve_qualified_class_visible(db, file, &segments[..segments.len() - 1])
+                    .is_some()
+        } else {
+            hir::resolve_qualified_class_visible(db, file, segments).is_some()
+        };
+        !resolved
+    })
+}
+
+/// 文件所在的模块、或者它依赖的任何模块，有 Java 看不到的源码：Kotlin、Groovy、Scala，或者不在源码根里
+/// 的产生码目录（注解处理器的输出）。这时注解参数里的名字"解析不了"不可信（方法体里的检查另算，不受影响）。
+fn in_module_with_unmodeled_sources(db: &dyn Db, file: SourceFile) -> bool {
+    let ws = workspace(db);
+    match ws.files(db).get(file.file_id(db)).map(|entry| entry.kind) {
+        Some(FileKind::Workspace {
+            module: Some(module),
+            ..
+        }) => module_or_dependency_has_unmodeled_sources(db, ws, module),
+        _ => false,
+    }
+}
+
+#[salsa::tracked]
+fn module_or_dependency_has_unmodeled_sources(
+    db: &dyn Db,
+    ws: base_db::Workspace,
+    module: base_db::ModuleId,
+) -> bool {
+    let project = ws.project(db);
+    let mut seen = FxHashSet::default();
+    let mut stack = vec![module];
+    while let Some(current) = stack.pop() {
+        if !seen.insert(current) {
+            continue;
+        }
+        if has_non_java_sources(db, ws, current) || has_unmodeled_generated_sources(db, ws, current)
+        {
+            return true;
+        }
+        let Some(data) = project.modules.get(current.0 as usize) else {
+            continue;
+        };
+        for dependency in &data.dependencies {
+            if let base_db::DependencyTarget::Module(id)
+            | base_db::DependencyTarget::ModuleTests(id) = dependency.target
+            {
+                stack.push(id);
+            }
+        }
+    }
+    false
+}
+
+// shortcut: 只看 Maven / Gradle 约定的产生码目录；读文件系统，工程重新导入时重算
+#[salsa::tracked]
+fn has_unmodeled_generated_sources(
+    db: &dyn Db,
+    ws: base_db::Workspace,
+    module: base_db::ModuleId,
+) -> bool {
+    const GENERATED: [&str; 5] = [
+        "target/generated-sources",
+        "target/generated-test-sources",
+        "build/generated/sources",
+        "build/generated/source",
+        "build/generated",
+    ];
+    fn has_java_outside(dir: &std::path::Path, roots: &[base_db::SourceRoot]) -> bool {
+        std::fs::read_dir(dir)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .any(|entry| {
+                let path = entry.path();
+                match entry.file_type() {
+                    Ok(kind) if kind.is_dir() => has_java_outside(&path, roots),
+                    Ok(kind) if kind.is_file() => {
+                        path.extension().is_some_and(|e| e == "java")
+                            && !roots.iter().any(|root| path.starts_with(&root.path))
+                    }
+                    _ => false,
+                }
+            })
+    }
+    let project = ws.project(db);
+    let Some(data) = project.modules.get(module.0 as usize) else {
+        return false;
+    };
+    GENERATED
+        .iter()
+        .any(|rel| has_java_outside(&data.root.join(rel), &data.source_roots))
+}
+
+// shortcut: 读文件系统，工程重新导入时重算；导入之后才新建的 `.kt` 要等下次导入才生效。
+// 第一次要走一遍源码根（遇到第一个就停），文件特别多的模块可以改成导入时记下来
+#[salsa::tracked]
+fn has_non_java_sources(db: &dyn Db, ws: base_db::Workspace, module: base_db::ModuleId) -> bool {
+    const SOURCE_SET_DIRS: [&str; 3] = ["kotlin", "groovy", "scala"];
+    const EXTENSIONS: [&str; 3] = ["kt", "groovy", "scala"];
+    fn has_file(dir: &std::path::Path) -> bool {
+        std::fs::read_dir(dir)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .any(|entry| {
+                let path = entry.path();
+                match entry.file_type() {
+                    Ok(kind) if kind.is_dir() => has_file(&path),
+                    Ok(kind) if kind.is_file() => path
+                        .extension()
+                        .and_then(|e| e.to_str())
+                        .is_some_and(|e| EXTENSIONS.contains(&e)),
+                    _ => false,
+                }
+            })
+    }
+    let project = ws.project(db);
+    let Some(data) = project.modules.get(module.0 as usize) else {
+        return false;
+    };
+    // Maven / Gradle 的约定布局：`src/<源码集>/kotlin`
+    let by_layout = std::fs::read_dir(data.root.join("src"))
+        .into_iter()
+        .flatten()
+        .flatten()
+        .any(|set| SOURCE_SET_DIRS.iter().any(|d| set.path().join(d).is_dir()));
+    by_layout || data.source_roots.iter().any(|root| has_file(&root.path))
+}
+
+/// 类或它的祖先带 Lombok 注解，或者所在文件 import 了 Lombok：会凭空生成成员。
+fn uses_lombok(db: &dyn Db, class: hir::ClassId) -> bool {
+    std::iter::once(class)
+        .chain(hir::all_supers(db, class))
+        .any(|c| {
+            hir::class_header(db, c)
+                .is_some_and(|data| data.annotations.iter().any(|a| a.contains("lombok")))
+                || hir::class_source_file(db, c)
+                    .is_some_and(|file| hir::file_scope(db, file).imports_lombok())
+        })
+}
+
 /// 节点在没有登记成类的匿名类（菱形 `new T<>() { ... }`、`outer.new Inner() { ... }`）
 /// 里面，简单名 `name` 可能是它的父类型继承来的成员类型。
 ///
@@ -1613,6 +1861,9 @@ fn basic_groups(view: &View<'_>, groups: &mut Groups) {
     });
     timing::timed("unresolved_types", || {
         unresolved_types(view, &mut groups.unresolved)
+    });
+    timing::timed("unresolved_annotation_value_names", || {
+        unresolved_annotation_value_names(view, &mut groups.unresolved)
     });
     timing::timed("unused_locals", || unused_locals(view, &mut groups.unused));
     timing::timed("unused_parameters", || {
@@ -2513,6 +2764,349 @@ class Main {
             ["EnableFeignClients", "Missing", "Nope"],
             "{diags:?}"
         );
+    }
+
+    #[test]
+    fn unresolved_names_in_annotation_values() {
+        let diags = check(
+            r#"
+import java.lang.annotation.ElementType;
+import java.lang.annotation.Target;
+
+@Target(undefinedName.TYPE)
+@interface Bad {}
+
+@interface Marker {
+    String[] value() default {};
+    Class<?>[] types() default {};
+}
+
+@Marker({ Known.class, Missing.class })
+class Main {
+    static final String CONST = "c";
+
+    @Marker(CONST)
+    int a;
+    @Marker(value = { Nope, java.util.List.class, ElementType.FIELD })
+    int b;
+    @Marker(types = Gone.class)
+    int c;
+    @Marker("x" + Absent)
+    int d;
+}
+
+class Known {}
+
+@Marker(FromBase)
+class Child extends Unknown {
+    // 名字可能是没解析出来的父类型 `Unknown` 继承来的常量：不报
+    @Marker(Inherited)
+    int e;
+}
+"#,
+        );
+        let unresolved: Vec<&str> = diags
+            .iter()
+            .filter(|(code, _)| *code == DiagnosticCode::UnresolvedName)
+            .map(|(_, text)| text.as_str())
+            .collect();
+        assert_eq!(
+            unresolved,
+            [
+                "undefinedName",
+                "Missing",
+                "Nope",
+                "Gone",
+                "Absent",
+                "FromBase"
+            ],
+            "{diags:?}"
+        );
+    }
+
+    /// 模块里有 Kotlin、Groovy、Scala 源码时，Java 看不到它们的类：注解参数里的"解析不了"让出，
+    /// 方法体里的行为不变。
+    #[test]
+    fn annotation_value_names_stand_down_in_modules_with_non_java_sources() {
+        use base_db::{
+            salsa::Setter, workspace, FileEntry, FileKind, ModuleData, ModuleId, ProjectGraph,
+            SourceRoot, SourceRootKind,
+        };
+        use std::{path::PathBuf, sync::Arc};
+
+        struct TempDir(PathBuf);
+        impl Drop for TempDir {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let base =
+            std::env::temp_dir().join(format!("ja-annotation-kotlin-{}", std::process::id()));
+        let _guard = TempDir(base.clone());
+        let (plain, kotlin_dir, kt_file) = (
+            base.join("plain"),
+            base.join("kotlin-dir"),
+            base.join("kt-file"),
+        );
+        for dir in [&plain, &kotlin_dir, &kt_file] {
+            std::fs::create_dir_all(dir.join("src/main/java/app")).unwrap();
+        }
+        std::fs::create_dir_all(kotlin_dir.join("src/main/kotlin")).unwrap();
+        std::fs::write(kt_file.join("src/main/java/app/K.kt"), "class K").unwrap();
+
+        let path = "/m/src/main/java/app/Main.java";
+        let mut fx = fixture(
+            r#"
+//- /m/src/main/java/app/Main.java
+package app;
+@interface Marker { Class<?>[] value() default {}; }
+@Marker(Missing.class)
+class Main {
+    void f() { Missing.run(); }
+}
+"#,
+        );
+        let ws = workspace(&fx.db);
+        let mut files = (**ws.files(&fx.db)).clone();
+        let file = fx.file_by_path(path);
+        files.insert(
+            file.file_id,
+            FileEntry {
+                source: file.source,
+                kind: FileKind::Workspace {
+                    module: Some(ModuleId(0)),
+                    root: SourceRootKind::Main,
+                },
+            },
+        );
+        let source = file.source;
+        let text: String = source.text(&fx.db).to_string();
+        ws.set_files(&mut fx.db).to(Arc::new(files));
+        let body_start = text.find("void f()").unwrap();
+
+        // (模块根目录, 是否报注解参数里的 `Missing`)
+        for (root, reports_annotation) in [(&plain, true), (&kotlin_dir, false), (&kt_file, false)]
+        {
+            let project = ProjectGraph {
+                modules: vec![ModuleData {
+                    name: "m".to_owned(),
+                    root: root.clone(),
+                    source_roots: vec![SourceRoot {
+                        path: root.join("src/main/java"),
+                        kind: SourceRootKind::Main,
+                    }],
+                    language_level: Some(21),
+                    api_release: None,
+                    test_language_level: None,
+                    preview: false,
+                    dependencies: Vec::new(),
+                    output_dirs: Vec::new(),
+                    encoding: None,
+                    transitive_dependencies: false,
+                }],
+                ..ProjectGraph::default()
+            };
+            ws.set_project(&mut fx.db).to(Arc::new(project));
+            let diags = diagnostics(&fx.db, source, &DiagnosticsConfig::default());
+            let in_annotation = diags
+                .iter()
+                .filter(|d| d.code == DiagnosticCode::UnresolvedName)
+                .filter(|d| usize::from(d.range.start()) < body_start)
+                .count();
+            let in_body = diags
+                .iter()
+                .filter(|d| d.code == DiagnosticCode::UnresolvedName)
+                .filter(|d| usize::from(d.range.start()) >= body_start)
+                .count();
+            assert_eq!(
+                (in_annotation, in_body),
+                (usize::from(reports_annotation), 1),
+                "{root:?}: {diags:?}"
+            );
+        }
+    }
+
+    /// 只在确定的时候报：方法里的局部常量、缺 jar 的 import（普通的和完整限定名）都可能让注解里的名字
+    /// 解析不了，而 javac 能编译。两段的 `Typo.VALUE`（不可能是包名）仍然报。
+    #[test]
+    fn annotation_value_names_stay_silent_when_unsure() {
+        let errors = errors_in_all_files(
+            r#"
+//- /app/Marker.java
+package app;
+public @interface Marker { String value(); }
+//- /app/Local.java
+package app;
+import java.lang.annotation.ElementType;
+import static java.lang.annotation.ElementType.FIELD;
+@interface Inner { int value(); }
+@interface Outer { Inner value(); ElementType kind(); }
+class Local {
+    static final int CONST = 2;
+    @Outer(value = @Inner(CONST), kind = FIELD) int field;
+    void test() {
+        final int LOCAL = 7;
+        @Outer(value = @Inner(LOCAL), kind = FIELD) int x = 1;
+        class Nested {
+            @Outer(value = @Inner(LOCAL), kind = FIELD) int y;
+        }
+    }
+}
+//- /app/RegularImport.java
+package app;
+import external.Constants;
+@Marker(Constants.VALUE) class RegularImport {}
+//- /app/Qualified.java
+package app;
+@Marker(external.Constants.VALUE) class Qualified {}
+//- /app/Control.java
+package app;
+@Marker(Typo.VALUE) class Control {}
+"#,
+        );
+        let reported: Vec<(&str, &str)> = errors
+            .iter()
+            .filter(|(_, code, _)| *code == DiagnosticCode::UnresolvedName)
+            .map(|(path, _, text)| (path.as_str(), text.as_str()))
+            .collect();
+        assert_eq!(reported, [("/app/Control.java", "Typo")], "{errors:?}");
+    }
+
+    /// 模块（或它依赖的模块）有 Kotlin 等源码，或者有不在源码根里的产生码目录（注解处理器的输出）时，
+    /// 名字解析不了不能说明写错了：让出。产生码目录已经是源码根（导入过）时照常报。
+    #[test]
+    fn annotation_value_names_stand_down_for_unmodeled_sources() {
+        use base_db::{
+            salsa::Setter, workspace, Dependency, DependencyTarget, FileEntry, FileKind,
+            ModuleData, ModuleId, ProjectGraph, Scope, SourceRoot, SourceRootKind,
+        };
+        use std::{path::PathBuf, sync::Arc};
+
+        struct TempDir(PathBuf);
+        impl Drop for TempDir {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let base =
+            std::env::temp_dir().join(format!("ja-annotation-unmodeled-{}", std::process::id()));
+        let _guard = TempDir(base.clone());
+        let make = |name: &str| {
+            let dir = base.join(name);
+            std::fs::create_dir_all(dir.join("src/main/java/app")).unwrap();
+            dir
+        };
+        let plain = make("plain");
+        let unmodeled = make("unmodeled");
+        let generated = unmodeled.join("target/generated-sources/annotations/app");
+        std::fs::create_dir_all(&generated).unwrap();
+        std::fs::write(generated.join("Gen.java"), "package app; class Gen {}").unwrap();
+        let kotlin_dep = make("kotlin-dep");
+        std::fs::create_dir_all(kotlin_dep.join("src/main/kotlin")).unwrap();
+        let java_dep = make("java-dep");
+
+        let path = "/m/src/main/java/app/Main.java";
+        let mut fx = fixture(
+            r#"
+//- /m/src/main/java/app/Main.java
+package app;
+@interface Marker { Class<?> value(); }
+@Marker(Missing.class)
+class Main {}
+"#,
+        );
+        let ws = workspace(&fx.db);
+        let mut files = (**ws.files(&fx.db)).clone();
+        let file = fx.file_by_path(path);
+        files.insert(
+            file.file_id,
+            FileEntry {
+                source: file.source,
+                kind: FileKind::Workspace {
+                    module: Some(ModuleId(0)),
+                    root: SourceRootKind::Main,
+                },
+            },
+        );
+        let source = file.source;
+        ws.set_files(&mut fx.db).to(Arc::new(files));
+
+        let module = |root: &PathBuf, extra_roots: Vec<PathBuf>, dependencies: Vec<Dependency>| {
+            let mut source_roots = vec![SourceRoot {
+                path: root.join("src/main/java"),
+                kind: SourceRootKind::Main,
+            }];
+            source_roots.extend(extra_roots.into_iter().map(|path| SourceRoot {
+                path,
+                kind: SourceRootKind::Generated,
+            }));
+            ModuleData {
+                name: "m".to_owned(),
+                root: root.clone(),
+                source_roots,
+                language_level: Some(21),
+                api_release: None,
+                test_language_level: None,
+                preview: false,
+                dependencies,
+                output_dirs: Vec::new(),
+                encoding: None,
+                transitive_dependencies: false,
+            }
+        };
+        let depends_on = |id: u32| {
+            vec![Dependency {
+                target: DependencyTarget::Module(ModuleId(id)),
+                scope: Scope::Compile,
+            }]
+        };
+        // (模块列表, 是否报 `Missing`)
+        let cases: Vec<(&str, Vec<ModuleData>, bool)> = vec![
+            ("plain", vec![module(&plain, vec![], vec![])], true),
+            (
+                "generated sources that are not a source root",
+                vec![module(&unmodeled, vec![], vec![])],
+                false,
+            ),
+            (
+                "generated sources that are a source root",
+                vec![module(
+                    &unmodeled,
+                    vec![unmodeled.join("target/generated-sources/annotations")],
+                    vec![],
+                )],
+                true,
+            ),
+            (
+                "depends on a module with Kotlin sources",
+                vec![
+                    module(&plain, vec![], depends_on(1)),
+                    module(&kotlin_dep, vec![], vec![]),
+                ],
+                false,
+            ),
+            (
+                "depends on a plain Java module",
+                vec![
+                    module(&plain, vec![], depends_on(1)),
+                    module(&java_dep, vec![], vec![]),
+                ],
+                true,
+            ),
+        ];
+        for (name, modules, reports) in cases {
+            let project = ProjectGraph {
+                modules,
+                ..ProjectGraph::default()
+            };
+            ws.set_project(&mut fx.db).to(Arc::new(project));
+            let diags = diagnostics(&fx.db, source, &DiagnosticsConfig::default());
+            let count = diags
+                .iter()
+                .filter(|d| d.code == DiagnosticCode::UnresolvedName)
+                .count();
+            assert_eq!(count, usize::from(reports), "{name}: {diags:?}");
+        }
     }
 
     /// 每个文件里错误级的诊断（提示和警告不算）。

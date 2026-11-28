@@ -600,7 +600,7 @@ impl<'db> Semantics<'db> {
 
     /// 注解元素值里的名字（`@Produces(MediaType.TEXT_PLAIN)`、`@Foo(BAR)`）：
     /// 不在任何体的推断里，按常量表达式的名字静态解析。
-    fn annotation_value_name(
+    pub fn annotation_value_name(
         &self,
         file: SourceFile,
         name_ref: &ast::NameRef,
