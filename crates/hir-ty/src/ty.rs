@@ -384,6 +384,11 @@ impl Subst {
         }
     }
 
+    /// 去掉 `id` 的代换。
+    pub fn remove(&mut self, id: TypeParamId) {
+        self.entries.retain(|(p, _)| *p != id);
+    }
+
     pub fn extend(&mut self, other: &Subst) {
         for (id, ty) in &other.entries {
             self.insert(*id, ty.clone());

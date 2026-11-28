@@ -298,8 +298,47 @@ impl Call {
     }
 
     /// 第 `arg_idx` 个实参的类型在选定方法之后才变得更精确时，用它重新约束类型参数。
-    pub fn refine_arg(&mut self, db: &dyn Db, arg_idx: usize, actual: &Ty) {
+    /// `replace_raw` 为假时（实参的类型不可靠）不替换由原始类型得到的绑定。
+    pub fn refine_arg(&mut self, db: &dyn Db, arg_idx: usize, actual: &Ty, replace_raw: bool) {
         let formal = raw_param(self, arg_idx).subst(&self.receiver_subst);
+        // 第一遍里这个实参只推出了原始类型（`toMap(..., LinkedHashMap::new)` 的构造器引用要等
+        // 目标类型才有类型实参），由它得到的绑定让位给现在不含原始类型的结果
+        if replace_raw && !crate::subtype::involves_raw(db, actual) {
+            // 别的形参也提到的类型参数，原始类型的绑定可能来自那边的实参，仍然约束着它：
+            // 照原来的做法留着（可变参数的形参可能对应好几个实参，同样留着）
+            let n = self.sig.params.len();
+            let own = if self.varargs_expanded && arg_idx + 1 >= n {
+                n.saturating_sub(1)
+            } else {
+                arg_idx
+            };
+            let shared_varargs = self.sig.varargs && own + 1 == n;
+            let others: Vec<Ty> = self
+                .sig
+                .params
+                .iter()
+                .enumerate()
+                .filter(|(idx, _)| *idx != own)
+                .map(|(_, ty)| ty.subst(&self.receiver_subst))
+                .collect();
+            let inference = &mut self.inference;
+            let stale: Vec<TypeParamId> = inference
+                .from_raw
+                .iter()
+                .copied()
+                .filter(|param| formal.mentions_params_where(&|p| p == *param))
+                .filter(|param| {
+                    !shared_varargs
+                        && !others
+                            .iter()
+                            .any(|other| other.mentions_params_where(&|p| p == *param))
+                })
+                .collect();
+            for param in stale {
+                inference.bindings.remove(param);
+                inference.from_raw.retain(|p| *p != param);
+            }
+        }
         self.inference.unify(db, &formal, actual);
     }
 

@@ -1865,6 +1865,129 @@ class Main {
         assert!(unresolved.is_empty(), "{diags:?}");
     }
 
+    /// `collect(toMap(..., LinkedMap::new))`：第一遍推断时构造器引用还没有类型实参，外层的 `R`
+    /// 先绑定成原始的 `LinkedMap`；带着目标类型重新推断出 `LinkedMap<String, Item>` 之后要用它，
+    /// 否则 `get` 返回 `Object`。javac 编译无错误。
+    #[test]
+    fn refined_argument_replaces_a_raw_binding() {
+        let diags = check(
+            r#"
+interface Supplier<T> { T get(); }
+interface Fn<A, B> { B apply(A a); }
+interface Coll<T, R> {}
+interface Strm<T> { <R> R collect(Coll<? super T, R> c); }
+class LinkedMap<K, V> { V get(Object k) { return null; } }
+class Item {}
+public class Main {
+    static <T, K, U, M extends LinkedMap<K, U>> Coll<T, M> toMap(
+            Fn<? super T, ? extends K> key, Fn<? super T, ? extends U> value, Supplier<M> map) {
+        return null;
+    }
+    static void take(Item i) {}
+    void use(Strm<Item> items) {
+        var byName = items.collect(toMap(i -> "k", i -> i, LinkedMap::new));
+        Item first = byName.get("x");
+        take(byName.get("x"));
+    }
+}
+"#,
+        );
+        let wrong: Vec<_> = diags
+            .iter()
+            .filter(|(code, _)| {
+                matches!(
+                    code,
+                    DiagnosticCode::TypeMismatch | DiagnosticCode::ArgumentMismatch
+                )
+            })
+            .collect();
+        assert!(wrong.is_empty(), "{diags:?}");
+    }
+
+    /// 原始类型的绑定还来自别的实参时不能丢：`collect(raw, toMap(…, Sub::new))` 里 `R` 也由
+    /// 原始的 `Base raw` 约束，仍是原始的 `Base`，选 `pick(Base)`（javac 编译无错误，字节码调用
+    /// `pick(Base)`）。
+    #[test]
+    fn raw_binding_from_another_argument_is_kept() {
+        let diags = check(
+            r#"
+interface Supplier<T> { T get(); }
+interface Fn<A, B> { B apply(A a); }
+interface Coll<T, R> {}
+interface Strm<T> { <R> R collect(R a, Coll<? super T, ? extends R> c); }
+class Base<K, V> { V get(Object key) { return null; } }
+class Sub<K, V> extends Base<K, V> {}
+class Item {}
+public class Main {
+    static <T, K, U, M extends Base<K, U>> Coll<T, M> toMap(
+            Fn<? super T, ? extends K> key, Fn<? super T, ? extends U> val, Supplier<M> supplier) {
+        return null;
+    }
+    static Integer pick(Base b) { return 1; }
+    static String pick(Sub s) { return "wrong"; }
+    Integer test(Strm<Item> items, Base raw) {
+        var m = items.collect(raw, toMap(i -> "k", i -> i, Sub::new));
+        Integer first = pick(m);
+        return first;
+    }
+}
+"#,
+        );
+        let wrong: Vec<_> = diags
+            .iter()
+            .filter(|(code, _)| {
+                matches!(
+                    code,
+                    DiagnosticCode::TypeMismatch | DiagnosticCode::ArgumentMismatch
+                )
+            })
+            .collect();
+        assert!(wrong.is_empty(), "{diags:?}");
+    }
+
+    /// 重新推断的实参里有条件表达式、几个 `return` 的块体 lambda 时，它们目前按第一个分支定类型，
+    /// 原始类型的绑定照旧保留：`d`、`bl`、`ck` 仍是原始的 `LinkedMap`，下面的 `put` 和强制转换
+    /// 都不报错。javac 编译无错误。
+    #[test]
+    fn raw_binding_kept_when_refined_argument_merges_branches() {
+        let diags = check(
+            r#"
+interface Supplier<T> { T get(); }
+interface Fn<A, B> { B apply(A a); }
+interface Coll<T, R> {}
+interface Strm<T> { <R> R collect(Coll<? super T, R> c); }
+class LinkedMap<K, V> { V get(Object k) { return null; } void put(K k, V v) {} }
+class Item { String name() { return ""; } int id() { return 0; } }
+public class Main {
+    static <T, K, U, M extends LinkedMap<K, U>> Coll<T, M> toMap(
+            Fn<? super T, ? extends K> key, Fn<? super T, ? extends U> value, Supplier<M> map) {
+        return null;
+    }
+    Integer use(Strm<Item> items, boolean c, Item item) {
+        var d = items.collect(toMap(i -> i.name(), i -> c ? "s" : 1, LinkedMap::new));
+        d.put("k", 1);
+        Integer di = (Integer) d.get("k");
+        var bl = items.collect(toMap(i -> i.name(), i -> { if (c) return 1; return 2L; }, LinkedMap::new));
+        bl.put("k", 3L);
+        var ck = items.collect(toMap(i -> c ? i.name() : i.id(), i -> i, LinkedMap::new));
+        ck.put(1, item);
+        return di;
+    }
+}
+"#,
+        );
+        let wrong: Vec<_> = diags
+            .iter()
+            .filter(|(code, _)| {
+                matches!(
+                    code,
+                    DiagnosticCode::TypeMismatch | DiagnosticCode::ArgumentMismatch
+                )
+            })
+            .collect();
+        assert!(wrong.is_empty(), "{diags:?}");
+    }
+
     /// 两个同参数个数的泛型构造器竞争、实参里夹着多态表达式（菱形构造）时，
     /// lambda 形参的类型要来自幸存候选解出来的签名，而不是第一个实参的类型。
     /// javac 编译无警告（JLS 18.5.2 / 18.5.4）。

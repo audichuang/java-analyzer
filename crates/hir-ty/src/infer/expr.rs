@@ -127,6 +127,21 @@ fn contains_lambda(arg: &ast::Expr) -> bool {
         .any(|n| n.kind() == SyntaxKind::LAMBDA_EXPR)
 }
 
+/// 实参里有类型要由几个分支合并的部分：条件表达式、`switch` 表达式、有几个 `return` 的块体
+/// lambda。这些目前按第一个分支定类型，不一定对。
+fn merges_branches(arg: &ast::Expr) -> bool {
+    arg.syntax().descendants().any(|n| match n.kind() {
+        SyntaxKind::CONDITIONAL_EXPR | SyntaxKind::SWITCH_EXPR => true,
+        SyntaxKind::LAMBDA_EXPR => {
+            n.descendants()
+                .filter(|d| d.kind() == SyntaxKind::RETURN_STMT)
+                .count()
+                > 1
+        }
+        _ => false,
+    })
+}
+
 /// 把类型实参里只给出上界的通配符（`?`、`? extends X`）换成未知，`? super X` 和具体的类型保留。
 fn lower_bounds_only(ty: &Ty) -> Ty {
     match ty {
@@ -1975,7 +1990,7 @@ impl InferCtx<'_> {
             self.retarget_depth -= u32::from(with_lambda);
             self.result.diagnostics.truncate(n_diagnostics);
             if !refined.is_unknown() {
-                call.refine_arg(db, idx, &refined);
+                call.refine_arg(db, idx, &refined, !merges_branches(arg));
                 arg_tys[idx] = Some(refined);
             }
         }
