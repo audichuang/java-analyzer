@@ -1851,3 +1851,158 @@ public class Bar {{
         assert_eq!(refs.iter().filter(|r| r.is_declaration).count(), 1);
     }
 }
+
+/// 模块自己的 `--release` 低于工作区加载的 JDK 版本、又核对不到对应的 `ct.sym` 时，
+/// 保守处理，不让高版本 JDK 里的类盖过类路径 / 依赖模块上的替身。
+#[test]
+fn unverified_lower_module_release_keeps_dependency_copy() {
+    use base_db::{
+        salsa::Setter, workspace, Dependency, DependencyTarget, FileEntry, FileKind, JdkInfo,
+        ModuleData, ModuleId, ProjectGraph, Scope, SourceRootKind,
+    };
+    use classfile::{ClassContainer, ClassPath};
+    use std::{
+        path::{Path, PathBuf},
+        sync::Arc,
+    };
+
+    struct FakeJdk {
+        path: PathBuf,
+        class_bytes: Vec<u8>,
+    }
+
+    impl ClassContainer for FakeJdk {
+        fn display_name(&self) -> String {
+            "fake-jdk-11".to_owned()
+        }
+        fn path(&self) -> &Path {
+            &self.path
+        }
+        fn class_names(&self) -> Vec<String> {
+            vec!["java/lang/Module".to_owned()]
+        }
+        fn read_class(&self, binary_name: &str) -> Option<Vec<u8>> {
+            (binary_name == "java/lang/Module").then(|| self.class_bytes.clone())
+        }
+        fn is_jdk(&self) -> bool {
+            true
+        }
+        fn jdk_release(&self) -> Option<u32> {
+            Some(11)
+        }
+    }
+
+    // 只有类头、没有成员的 java/lang/Module class 文件
+    let mut class_bytes = vec![0xCA, 0xFE, 0xBA, 0xBE, 0, 0, 0, 52];
+    let utf8 = |bytes: &mut Vec<u8>, text: &str| {
+        bytes.push(1);
+        bytes.extend((text.len() as u16).to_be_bytes());
+        bytes.extend(text.as_bytes());
+    };
+    class_bytes.extend(5u16.to_be_bytes());
+    utf8(&mut class_bytes, "java/lang/Module"); // 1
+    class_bytes.push(7); // 2: Class
+    class_bytes.extend(1u16.to_be_bytes());
+    utf8(&mut class_bytes, "java/lang/Object"); // 3
+    class_bytes.push(7); // 4: Class
+    class_bytes.extend(3u16.to_be_bytes());
+    for value in [0x0021u16, 2, 4, 0, 0, 0, 0] {
+        class_bytes.extend(value.to_be_bytes());
+    }
+
+    let mut fx = fixture(
+        r#"
+//- /stub/src/main/java/java/lang/Module.java
+package java.lang;
+public final class Module {
+    public boolean isNativeAccessEnabled() { return true; }
+}
+//- /legacy/src/main/java/app/Legacy.java
+package app;
+class Legacy {
+    boolean ok(Module m) { return m.isNativeAccessEnabled(); }
+}
+//- /modern/src/main/java/app/Modern.java
+package app;
+class Modern {
+    boolean bad(Module m) { return m.isNativeAccessEnabled(); }
+}
+"#,
+    );
+    let ws = workspace(&fx.db);
+    let mut files = (**ws.files(&fx.db)).clone();
+    for (module, path) in [
+        (0, "/stub/src/main/java/java/lang/Module.java"),
+        (1, "/legacy/src/main/java/app/Legacy.java"),
+        (2, "/modern/src/main/java/app/Modern.java"),
+    ] {
+        let file = fx.file_by_path(path);
+        files.insert(
+            file.file_id,
+            FileEntry {
+                source: file.source,
+                kind: FileKind::Workspace {
+                    module: Some(ModuleId(module)),
+                    root: SourceRootKind::Main,
+                },
+            },
+        );
+    }
+    let module = |name: &str, api_release: Option<u32>, deps: &[u32]| ModuleData {
+        name: name.to_owned(),
+        root: PathBuf::from(format!("/{name}")),
+        source_roots: Vec::new(),
+        language_level: api_release,
+        api_release,
+        test_language_level: None,
+        preview: false,
+        dependencies: deps
+            .iter()
+            .map(|&m| Dependency {
+                target: DependencyTarget::Module(ModuleId(m)),
+                scope: Scope::Compile,
+            })
+            .collect(),
+        output_dirs: Vec::new(),
+        encoding: None,
+        transitive_dependencies: false,
+    };
+    let project = ProjectGraph {
+        modules: vec![
+            module("stub", Some(8), &[]),
+            module("legacy", Some(8), &[0]),
+            module("modern", Some(11), &[0]),
+        ],
+        libraries: Vec::new(),
+        // 不存在的 JDK 路径：没有 ct.sym 可以核对 release 8
+        jdk: Some(JdkInfo {
+            home: PathBuf::from("/nonexistent-jdk-for-test"),
+            version: 11,
+            src_zip: None,
+        }),
+    };
+    let class_path = ClassPath::build(vec![Arc::new(FakeJdk {
+        path: PathBuf::from("/nonexistent-jdk-for-test/lib/ct.sym"),
+        class_bytes,
+    })]);
+    ws.set_files(&mut fx.db).to(Arc::new(files));
+    ws.set_project(&mut fx.db).to(Arc::new(project));
+    ws.set_class_path(&mut fx.db).to(Arc::new(class_path));
+
+    let errors = |path: &str| -> Vec<String> {
+        let file = fx.file_by_path(path).source;
+        ide_diagnostics::diagnostics(&fx.db, file, &ide_diagnostics::DiagnosticsConfig::default())
+            .into_iter()
+            .filter(|d| d.severity == ide_diagnostics::Severity::Error)
+            .map(|d| d.message)
+            .collect()
+    };
+    assert!(
+        errors("/legacy/src/main/java/app/Legacy.java").is_empty(),
+        "无法核对 release 8 时应保留依赖模块里的 Module 替身"
+    );
+    assert!(
+        !errors("/modern/src/main/java/app/Modern.java").is_empty(),
+        "release 11 与加载的 JDK 版本一致，JDK 的 Module 应盖过替身"
+    );
+}

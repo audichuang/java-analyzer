@@ -62,7 +62,7 @@
 //! //? symbol "查询" "名字" m     工作区符号搜索的结果里有这个名字的符号，位置在 m
 //! //? xfail 原因                 已知做不到：场景失败记为"预期失败"，通过了反而要提醒
 //! //? level N [preview]          场景按语言级别为 N（可选开启预览特性）的模块来装
-//! //? module 名字 [依赖...]       声明一个模块和它的依赖（按声明顺序编号，传递依赖要自己写全）。
+//! //? module 名字 [level:N] [依赖...]  声明一个模块、可选的语言级别和它的依赖（按声明顺序编号，传递依赖要自己写全）。
 //!                                依赖写成 `模块`、`模块/tests`（那个模块的测试代码）或
 //!                                `lib:库名`，后面可以跟 `@compile|provided|runtime|test`
 //! ```
@@ -92,6 +92,7 @@ pub struct ScenarioFile {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ScenarioModule {
     pub name: String,
+    pub level: Option<u32>,
     pub deps: Vec<ModuleDep>,
 }
 
@@ -112,8 +113,17 @@ pub struct ModuleDep {
 fn parse_module_directive(rest: &str) -> Result<ScenarioModule, String> {
     let mut words = rest.split_whitespace();
     let name = words.next().ok_or("module 后面缺少模块名")?.to_owned();
+    let mut level = None;
     let mut deps = Vec::new();
     for word in words {
+        if let Some(value) = word.strip_prefix("level:") {
+            level = Some(
+                value
+                    .parse::<u32>()
+                    .map_err(|_| format!("模块 `{name}` 的语言级别 `{value}` 不是整数"))?,
+            );
+            continue;
+        }
         let (target, scope) = match word.split_once('@') {
             Some((target, scope)) => (target, scope),
             None => (word, "compile"),
@@ -134,7 +144,7 @@ fn parse_module_directive(rest: &str) -> Result<ScenarioModule, String> {
         };
         deps.push(ModuleDep { target, scope });
     }
-    Ok(ScenarioModule { name, deps })
+    Ok(ScenarioModule { name, level, deps })
 }
 
 /// 依赖的 scope（`scope:` 属性）。

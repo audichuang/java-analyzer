@@ -274,6 +274,11 @@ impl ClassPath {
             .is_some_and(|c| c.is_jdk())
     }
 
+    /// 第 `idx` 个容器对应的 `ct.sym` 目标发行版；运行时镜像、JDK 8 的 jar 或普通 jar 为 `None`。
+    pub fn container_jdk_release(&self, idx: usize) -> Option<u32> {
+        self.containers.get(idx).and_then(|c| c.jdk_release())
+    }
+
     /// 第 `idx` 个容器自己的模块声明（不和别的容器去重），每次调用都重新读取。
     pub fn container_modules(&self, idx: usize) -> Vec<ModuleDescriptor> {
         self.containers

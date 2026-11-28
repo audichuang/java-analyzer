@@ -15,6 +15,10 @@
 //! 谁都能看到的其余类路径容器。javac 先查平台再查类路径，所以 jar 里的 `java.lang.invoke.MethodHandle`
 //! 替身盖不过 JDK 的；平台模块不导出的包（`jdk.internal.misc`）则是类路径上的那份生效。
 //! `--release` 9、10 下 javac 默认不解析的模块（`java.se.ee` 里的 `java.xml.bind` 等、`java.smartcardio`）不算平台模块。
+//! 多模块工作区里各模块的 `--release` 不同时，整个工作区加载最高版本（或宿主 JDK）的容器，
+//! 但较低 `--release` 的模块只把它自己那个发行版里存在的类当作平台类（从 `ct.sym` 核对；
+//! 核对不到时保守处理，让类路径上的那份生效），避免高版本 JDK 里新增的类（如 release 8 模块里的
+//! `java.lang.Module` 替身）盖过依赖。
 
 use std::{path::Path, sync::Arc};
 
@@ -22,6 +26,7 @@ use base_db::{
     workspace, Db, DependencyTarget, FileKind, ModuleId, Scope, SourceFile, SourceRootKind,
     Workspace,
 };
+use classfile::{ClassContainer as _, CtSymContainer};
 use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::{
@@ -77,21 +82,72 @@ struct Sight {
     module_ranks: FxHashMap<(u32, bool), u32>,
     /// 依赖库的类路径容器 → 它在依赖列表里的位置
     container_ranks: FxHashMap<u32, u32>,
+    /// 本模块如何判定 JDK 容器里的类是不是平台类
+    jdk_platform: JdkPlatform,
 }
 
-/// 平台的类路径容器（JDK、启动类路径上的库）→ 它默认解析的模块无限定导出的包；`None` 表示导出全部包
-/// （没有模块声明的 JDK 8、普通 jar 当作的自动模块）。
+/// 某个 `--release` 发行版在 `ct.sym` 里的平台类集合：该版本里存在的类和默认解析的模块
+/// 无限定导出的包（`None` 表示导出全部包，例如没有模块声明的 release 8）。
+#[derive(Debug, PartialEq, Eq)]
+struct ReleasePlatform {
+    classes: FxHashSet<String>,
+    exports: Option<FxHashSet<String>>,
+}
+
+impl ReleasePlatform {
+    fn provides(&self, binary_name: &str, package: &str) -> bool {
+        self.classes.contains(binary_name)
+            && self
+                .exports
+                .as_ref()
+                .is_none_or(|set| set.contains(package))
+    }
+}
+
+/// 模块判定 JDK 容器里的类是不是自己平台类的方式。
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+enum JdkPlatform {
+    /// 与工作区加载的 JDK 容器版本一致（或未设 `--release`）：直接按容器导出的包判定
+    #[default]
+    Loaded,
+    /// 模块的 `--release` 低于工作区 JDK 版本：按该发行版在 `ct.sym` 里的类和导出包判定
+    Release(u32),
+    /// 无法核对该模块的发行版（`ct.sym` 里没有）：保守处理，JDK 不盖过类路径
+    Unknown,
+}
+
+/// 平台的类路径容器（启动类路径上的库、JDK）。
 #[derive(Debug, Default, PartialEq, Eq)]
 struct Platform {
-    exports: FxHashMap<u32, Option<FxHashSet<String>>>,
+    /// 启动类路径上的库（Android 的 `android.jar` 等）→ 无限定导出的包；`None` 表示导出全部包
+    boot: FxHashMap<u32, Option<FxHashSet<String>>>,
+    /// 工作区加载的 JDK 容器 → 默认解析的模块无限定导出的包；`None` 表示导出全部包
+    /// （没有模块声明的 JDK 8、普通 jar 当作的自动模块）
+    jdk: FxHashMap<u32, Option<FxHashSet<String>>>,
+    /// 目标 `--release` 低于工作区 JDK 版本的模块对应的 `ct.sym` 平台类集合
+    releases: FxHashMap<u32, ReleasePlatform>,
 }
 
 impl Platform {
-    /// 容器 `container` 里包 `package` 的类是不是平台类。
-    fn provides(&self, container: u32, package: &str) -> bool {
-        self.exports
-            .get(&container)
-            .is_some_and(|exports| exports.as_ref().is_none_or(|set| set.contains(package)))
+    /// 容器 `container` 里的类 `binary_name`（包 `package`）对模块（其 JDK 判定方式为 `jdk`）
+    /// 是不是平台类。
+    fn provides(&self, container: u32, jdk: JdkPlatform, binary_name: &str, package: &str) -> bool {
+        if let Some(exports) = self.boot.get(&container) {
+            return exports.as_ref().is_none_or(|set| set.contains(package));
+        }
+        let Some(loaded_exports) = self.jdk.get(&container) else {
+            return false;
+        };
+        match jdk {
+            JdkPlatform::Loaded => loaded_exports
+                .as_ref()
+                .is_none_or(|set| set.contains(package)),
+            JdkPlatform::Release(release) => self
+                .releases
+                .get(&release)
+                .is_some_and(|platform| platform.provides(binary_name, package)),
+            JdkPlatform::Unknown => false,
+        }
     }
 }
 
@@ -161,36 +217,63 @@ fn visibility_index(db: &dyn Db, ws: Workspace) -> Arc<VisibilityIndex> {
     }
 
     let mut index = VisibilityIndex::default();
-    // javac 的目标版本低于 11 时用 JEP 261 最初的默认根模块
-    let before_11 = project.api_release().is_some_and(|release| release < 11);
     let boot_jars: FxHashSet<&Path> = project
         .libraries
         .iter()
         .filter(|l| l.boot)
         .map(|l| l.jar.as_path())
         .collect();
+    // 工作区 JDK 容器实际对应的发行版：ct.sym 取它自己的版本，运行时镜像 / JDK 8 取宿主 JDK 版本
+    let mut loaded_release = None;
     for idx in 0..container_count {
         let boot = class_path
             .container_path_at(idx)
             .is_some_and(|path| boot_jars.contains(path));
-        if !boot && !class_path.is_jdk_container(idx as u32) {
+        if boot {
+            let modules = class_path.container_modules(idx);
+            let exports = platform_exports(&modules, false);
+            index.platform.boot.insert(idx as u32, exports);
             continue;
         }
+        if !class_path.is_jdk_container(idx as u32) {
+            continue;
+        }
+        let container_release = class_path
+            .container_jdk_release(idx)
+            .or_else(|| project.jdk.as_ref().map(|jdk| jdk.version));
+        loaded_release = loaded_release.or(container_release);
         let modules = class_path.container_modules(idx);
-        let modular = !modules.is_empty() && modules.iter().all(|m| !m.automatic);
-        let resolved = before_11.then(|| default_modules_before_11(&modules));
-        let exports = modular.then(|| {
-            modules
-                .into_iter()
-                .filter(|m| resolved.as_ref().is_none_or(|set| set.contains(&m.name)))
-                .flat_map(|m| m.exports)
-                .filter(|(_, targets)| targets.is_empty())
-                .map(|(package, _)| package)
-                .collect()
-        });
-        index.platform.exports.insert(idx as u32, exports);
+        let exports = platform_exports(&modules, container_release.is_some_and(|r| r < 11));
+        index.platform.jdk.insert(idx as u32, exports);
     }
+    let ct_sym = project
+        .jdk
+        .as_ref()
+        .map(|jdk| jdk.home.join("lib/ct.sym"))
+        .filter(|path| path.is_file());
+    let mut release_platforms: FxHashMap<u32, JdkPlatform> = FxHashMap::default();
     for (idx, module) in project.modules.iter().enumerate() {
+        let jdk_platform = match (module.api_release, loaded_release) {
+            (None, _) => JdkPlatform::Loaded,
+            (Some(release), Some(loaded)) if loaded <= release => JdkPlatform::Loaded,
+            (Some(release), Some(_)) => *release_platforms.entry(release).or_insert_with(|| {
+                let Some(path) = &ct_sym else {
+                    return JdkPlatform::Unknown;
+                };
+                let ct = CtSymContainer::new(path.clone(), release);
+                let classes: FxHashSet<String> = ct.class_names().into_iter().collect();
+                if classes.is_empty() {
+                    return JdkPlatform::Unknown;
+                }
+                let exports = platform_exports(&ct.modules(), release < 11);
+                index
+                    .platform
+                    .releases
+                    .insert(release, ReleasePlatform { classes, exports });
+                JdkPlatform::Release(release)
+            }),
+            (Some(_), None) => JdkPlatform::Unknown,
+        };
         let sight = |test: bool| {
             let mut sight = Sight {
                 all: false,
@@ -199,6 +282,7 @@ fn visibility_index(db: &dyn Db, ws: Workspace) -> Arc<VisibilityIndex> {
                 containers: shared.clone(),
                 module_ranks: FxHashMap::default(),
                 container_ranks: FxHashMap::default(),
+                jdk_platform,
             };
             sight.main.insert(idx);
             if test {
@@ -240,6 +324,28 @@ fn visibility_index(db: &dyn Db, ws: Workspace) -> Arc<VisibilityIndex> {
         index.modules.push([sight(false), sight(true)]);
     }
     Arc::new(index)
+}
+
+/// 平台容器里默认解析的模块无限定导出的包；没有模块声明（JDK 8、普通 jar 自动模块）时
+/// 返回 `None`，表示容器里的全部包都是平台包。
+fn platform_exports(
+    modules: &[classfile::ModuleDescriptor],
+    before_11: bool,
+) -> Option<FxHashSet<String>> {
+    let modular = !modules.is_empty() && modules.iter().all(|m| !m.automatic);
+    if !modular {
+        return None;
+    }
+    let resolved = before_11.then(|| default_modules_before_11(modules));
+    Some(
+        modules
+            .iter()
+            .filter(|m| resolved.as_ref().is_none_or(|set| set.contains(&m.name)))
+            .flat_map(|m| m.exports.iter())
+            .filter(|(_, targets)| targets.is_empty())
+            .map(|(package, _)| package.clone())
+            .collect(),
+    )
 }
 
 /// javac 目标版本 9、10 时默认解析的模块：根模块是 `java.se` 和有无限定导出的非 `java.*` 模块，
@@ -405,7 +511,15 @@ pub fn lookup_class_from(
     // 同一个先后取第一个：类路径容器按下标从小到大，启动类路径上的库排在 JDK 前面
     let (_, best) = origins
         .filter_map(|origin| {
-            let rank = sight.rank(db, &visibility.platform, module, test, package, origin)?;
+            let rank = sight.rank(
+                db,
+                &visibility.platform,
+                module,
+                test,
+                binary_name,
+                package,
+                origin,
+            )?;
             Some((rank, origin))
         })
         .min_by_key(|(rank, _)| *rank)?;
@@ -436,12 +550,14 @@ impl Sight {
     }
 
     /// 同名类的某一份对模块 `module`（`test`：测试代码）的先后，越小越靠前；看不到时为 `None`。
+    #[allow(clippy::too_many_arguments)]
     fn rank(
         &self,
         db: &dyn Db,
         platform: &Platform,
         module: ModuleId,
         test: bool,
+        binary_name: &str,
         package: &str,
         origin: ClassOrigin,
     ) -> Option<u32> {
@@ -467,7 +583,7 @@ impl Sight {
             },
             ClassOrigin::Binary { container }
                 if self.containers.contains(container as usize)
-                    && platform.provides(container, package) =>
+                    && platform.provides(container, self.jdk_platform, binary_name, package) =>
             {
                 Some(RANK_PLATFORM)
             }

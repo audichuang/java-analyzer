@@ -37,6 +37,10 @@ pub trait ClassContainer: Send + Sync {
     fn is_jdk(&self) -> bool {
         false
     }
+    /// `ct.sym` 容器的目标发行版；运行时镜像、JDK 8 的 jar 或普通 jar 为 `None`。
+    fn jdk_release(&self) -> Option<u32> {
+        None
+    }
 }
 
 fn parse_module(bytes: &[u8]) -> Option<ModuleDescriptor> {
@@ -325,6 +329,10 @@ impl CtSymContainer {
 impl ClassContainer for CtSymContainer {
     fn is_jdk(&self) -> bool {
         true
+    }
+
+    fn jdk_release(&self) -> Option<u32> {
+        Some(self.release)
     }
 
     fn display_name(&self) -> String {

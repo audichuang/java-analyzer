@@ -281,6 +281,11 @@ impl Env {
                     scope: scope_of(dep.scope),
                 });
             }
+            let level = scenario
+                .modules
+                .get(idx)
+                .and_then(|m| m.level)
+                .or_else(|| scenario.level.map(|(level, _)| level));
             graph.modules.push(ModuleData {
                 name: name.clone(),
                 root: PathBuf::from(format!("/{name}")),
@@ -294,8 +299,8 @@ impl Env {
                         kind: SourceRootKind::Test,
                     },
                 ],
-                language_level: scenario.level.map(|(level, _)| level),
-                api_release: scenario.level.map(|(level, _)| level),
+                language_level: level,
+                api_release: level,
                 test_language_level: None,
                 preview: scenario.level.is_some_and(|(_, preview)| preview),
                 dependencies: deps,
@@ -304,7 +309,7 @@ impl Env {
                 transitive_dependencies: false,
             });
         }
-        let class_path = if graph.libraries.is_empty() {
+        let class_path = if graph.libraries.is_empty() && graph.api_release().is_none() {
             self.class_path.clone()
         } else {
             Arc::new(project_model::build_class_path(&graph))
