@@ -14,6 +14,7 @@
 //! 无限定导出的包）→ 依赖（按依赖列表的顺序，模块和依赖库交错）→ 散落文件 →
 //! 谁都能看到的其余类路径容器。javac 先查平台再查类路径，所以 jar 里的 `java.lang.invoke.MethodHandle`
 //! 替身盖不过 JDK 的；平台模块不导出的包（`jdk.internal.misc`）则是类路径上的那份生效。
+//! `--release` 9、10 下 javac 默认不解析 `java.se.ee` 里的模块（`java.xml.bind` 等），它们也不算平台模块。
 
 use std::{path::Path, sync::Arc};
 
@@ -78,7 +79,7 @@ struct Sight {
     container_ranks: FxHashMap<u32, u32>,
 }
 
-/// 平台的类路径容器（JDK、启动类路径上的库）→ 它的模块无限定导出的包；`None` 表示导出全部包
+/// 平台的类路径容器（JDK、启动类路径上的库）→ 它默认解析的模块无限定导出的包；`None` 表示导出全部包
 /// （没有模块声明的 JDK 8、普通 jar 当作的自动模块）。
 #[derive(Debug, Default, PartialEq, Eq)]
 struct Platform {
@@ -160,6 +161,8 @@ fn visibility_index(db: &dyn Db, ws: Workspace) -> Arc<VisibilityIndex> {
     }
 
     let mut index = VisibilityIndex::default();
+    // javac 的目标版本低于 11 时用 JEP 261 最初的默认根模块
+    let before_11 = project.api_release().is_some_and(|release| release < 11);
     let boot_jars: FxHashSet<&Path> = project
         .libraries
         .iter()
@@ -175,9 +178,11 @@ fn visibility_index(db: &dyn Db, ws: Workspace) -> Arc<VisibilityIndex> {
         }
         let modules = class_path.container_modules(idx);
         let modular = !modules.is_empty() && modules.iter().all(|m| !m.automatic);
+        let resolved = before_11.then(|| default_modules_before_11(&modules));
         let exports = modular.then(|| {
             modules
                 .into_iter()
+                .filter(|m| resolved.as_ref().is_none_or(|set| set.contains(&m.name)))
                 .flat_map(|m| m.exports)
                 .filter(|(_, targets)| targets.is_empty())
                 .map(|(package, _)| package)
@@ -235,6 +240,31 @@ fn visibility_index(db: &dyn Db, ws: Workspace) -> Arc<VisibilityIndex> {
         index.modules.push([sight(false), sight(true)]);
     }
     Arc::new(index)
+}
+
+/// javac 目标版本 9、10 时默认解析的模块：根模块是 `java.se` 和有无限定导出的非 `java.*` 模块，
+/// 加上它们 requires 到的模块（JEP 261 最初的规则；从 11 起有无限定导出的模块都是根模块）。
+/// `java.se.ee` 里的 `java.xml.bind`、`java.activation` 等不在其中。
+fn default_modules_before_11(modules: &[classfile::ModuleDescriptor]) -> FxHashSet<String> {
+    let by_name: FxHashMap<&str, _> = modules.iter().map(|m| (m.name.as_str(), m)).collect();
+    let mut pending: Vec<&str> = modules
+        .iter()
+        .filter(|m| {
+            m.name == "java.se"
+                || (!m.name.starts_with("java.")
+                    && m.exports.iter().any(|(_, targets)| targets.is_empty()))
+        })
+        .map(|m| m.name.as_str())
+        .collect();
+    let mut resolved = FxHashSet::default();
+    while let Some(name) = pending.pop() {
+        if resolved.insert(name.to_owned()) {
+            if let Some(module) = by_name.get(name) {
+                pending.extend(module.requires.iter().map(|(dep, _)| dep.as_str()));
+            }
+        }
+    }
+    resolved
 }
 
 /// 文件在工程里的角色。单独做成查询：文件集合变化时只要这个文件的角色没变，依赖它的结果就不失效。
