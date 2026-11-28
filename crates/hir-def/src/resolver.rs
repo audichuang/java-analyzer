@@ -176,9 +176,12 @@ fn file_local_classes(db: &dyn Db, file: SourceFile) -> Arc<Vec<LocalClassInfo>>
     )
 }
 
-/// `outer` 的成员 `owner`（方法下标；`None` 是字段初始化式和初始化块）里有没有具名局部类。
+/// `outer` 的成员 `method`（`None` 是字段初始化式和初始化块）里有没有具名局部类。
 /// 没有时不用在语法树里找词法块作用域。
-pub fn owner_has_local_classes(db: &dyn Db, outer: ClassId, owner: Option<u32>) -> bool {
+///
+/// 库源码的类签名来自 class 文件，方法下标和源码 `ItemTree` 的顺序可能不同：
+/// 按源码声明下标对齐，对不上时保守回退到检查整个 `outer` 类有没有具名局部类。
+pub fn owner_has_local_classes(db: &dyn Db, outer: ClassId, method: Option<MethodId>) -> bool {
     let Some(file) = class_decl_file(db, outer) else {
         return false;
     };
@@ -187,9 +190,39 @@ pub fn owner_has_local_classes(db: &dyn Db, outer: ClassId, owner: Option<u32>) 
         return false;
     }
     let outer_name = outer.binary_name(db);
-    locals
+    let owner = match method.filter(|m| m.class == outer) {
+        None => Some(None),
+        Some(m) => source_method_idx(db, file, outer, m.idx).map(Some),
+    };
+    locals.iter().any(|l| {
+        !l.name.is_empty() && l.outer == outer_name && owner.is_none_or(|owner| l.owner == owner)
+    })
+}
+
+fn source_method_idx(
+    db: &dyn Db,
+    file: SourceFile,
+    class: ClassId,
+    method_idx: u32,
+) -> Option<u32> {
+    if matches!(
+        class_origin(db, class),
+        Some(crate::ClassOrigin::Source { .. })
+    ) {
+        return Some(method_idx);
+    }
+    let decl = crate::index::class_data(db, class)?
+        .methods
+        .get(method_idx as usize)?
+        .decl?;
+    let binary = class.binary_name(db);
+    let tree = item_tree(db, file);
+    let source_class = tree.classes.iter().find(|c| c.binary_name == binary)?;
+    source_class
+        .methods
         .iter()
-        .any(|l| !l.name.is_empty() && l.outer == outer_name && l.owner == owner)
+        .position(|m| m.decl == Some(decl))
+        .map(|i| i as u32)
 }
 
 /// 具名局部类在文件 `local_classes` 表里的下标（用作 [`TypeScope::local_scope`]）。

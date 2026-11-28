@@ -848,8 +848,9 @@ impl<'a> InferCtx<'a> {
                             }
                             _ => None,
                         });
-                    if let (Some(class), true) = (inherited, segment.args.is_empty()) {
-                        return Ty::class(class);
+                    if let Some(class) = inherited {
+                        let args = segment.args.iter().map(|a| self.lower_ref(a)).collect();
+                        return Ty::Class(class, args);
                     }
                 }
             }

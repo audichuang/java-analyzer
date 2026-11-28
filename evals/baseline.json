@@ -16,8 +16,8 @@
       "expected_failures": 0
     },
     "diagnostics": {
-      "passed": 86,
-      "total": 86,
+      "passed": 87,
+      "total": 87,
       "expected_failures": 0
     },
     "flow": {
@@ -56,8 +56,8 @@
       "expected_failures": 0
     },
     "library": {
-      "passed": 4,
-      "total": 4,
+      "passed": 5,
+      "total": 5,
       "expected_failures": 0
     },
     "lombok": {

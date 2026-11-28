@@ -37,6 +37,13 @@ struct Detached {
     result: Arc<InferenceResult>,
 }
 
+#[derive(Clone, Copy)]
+struct BlockLocal {
+    start: TextSize,
+    scope_id: u32,
+    class: ClassId,
+}
+
 #[derive(Default)]
 struct SemaCache {
     classes: FxHashMap<(SourceFile, SyntaxNodePtr), Option<ClassId>>,
@@ -44,9 +51,29 @@ struct SemaCache {
     decl_nodes: FxHashMap<(SourceFile, SyntaxNodePtr), Option<ClassId>>,
     bodies: FxHashMap<(SourceFile, SyntaxNodePtr), Option<BodyId>>,
     scopes: FxHashMap<(SourceFile, SyntaxNodePtr), TypeScope>,
-    /// 块 / switch case 里直接声明的具名局部类：`(起点偏移, local_classes 下标)`，按起点有序
-    block_locals: FxHashMap<(SourceFile, SyntaxNodePtr), Vec<(TextSize, u32)>>,
+    /// 块 / switch case 里直接声明的具名局部类，按起点有序
+    block_locals: FxHashMap<(SourceFile, SyntaxNodePtr), Vec<BlockLocal>>,
     types: FxHashMap<(TypeScope, hir_def::TypeRef), Ty>,
+}
+
+enum UnregisteredLookup {
+    /// 未登记类体自身声明了同名成员类型、类型参数，或父类型链不完整：不能穿透拿外层的同名类
+    Shadowed,
+    /// 未登记类体内部的局部类，或从其父类型明确继承到的成员类型
+    Found(ClassId),
+    /// 沿途未登记类体确定不含该名字的成员类型，可以继续按外层作用域解析
+    NotFound,
+}
+
+fn hierarchy_is_resolved(db: &dyn Db, class: ClassId) -> bool {
+    std::iter::once(class)
+        .chain(hir_def::all_supers(db, class).iter().copied())
+        .all(|c| {
+            hir_def::class_header(db, c).is_some_and(|data| {
+                let declared = data.superclass.iter().count() + data.interfaces.len();
+                hir_ty::class_supertypes(db, c).len() == declared
+            })
+        })
 }
 
 impl<'db> Semantics<'db> {
@@ -437,13 +464,40 @@ impl<'db> Semantics<'db> {
         };
         if !scope.in_class_header {
             if let Some(class) = scope.class {
-                let owner = scope.method.filter(|m| m.class == class).map(|m| m.idx);
-                if hir_def::owner_has_local_classes(self.db, class, owner) {
+                if hir_def::owner_has_local_classes(self.db, class, scope.method) {
                     scope.local_scope = self.local_scope_at(file, node);
                 }
             }
         }
         scope
+    }
+
+    /// 确保 `block`（`BLOCK` / `SWITCH_CASE`）里直接声明的具名局部类已经建好索引。
+    fn ensure_block_locals(
+        &self,
+        file: SourceFile,
+        block: &SyntaxNode,
+    ) -> (SourceFile, SyntaxNodePtr) {
+        let key = (file, SyntaxNodePtr::new(block));
+        let cached = self.cache.borrow().block_locals.contains_key(&key);
+        if !cached {
+            let mut entries = Vec::new();
+            for sib in block.children() {
+                if let Some(decl) = ast::TypeDecl::cast(sib) {
+                    if let Some(class) = self.local_class_of_decl(file, &decl) {
+                        if let Some(scope_id) = hir_def::local_class_scope_id(self.db, class) {
+                            entries.push(BlockLocal {
+                                start: decl.syntax().text_range().start(),
+                                scope_id,
+                                class,
+                            });
+                        }
+                    }
+                }
+            }
+            self.cache.borrow_mut().block_locals.insert(key, entries);
+        }
+        key
     }
 
     /// 块或 switch case 里起点严格早于 `before` 的最近一个具名局部类下标。
@@ -453,26 +507,35 @@ impl<'db> Semantics<'db> {
         block: &SyntaxNode,
         before: TextSize,
     ) -> Option<u32> {
-        let key = (file, SyntaxNodePtr::new(block));
-        let cached = self.cache.borrow().block_locals.contains_key(&key);
-        if !cached {
-            let mut entries = Vec::new();
-            for sib in block.children() {
-                if let Some(decl) = ast::TypeDecl::cast(sib) {
-                    if let Some(idx) = self
-                        .local_class_of_decl(file, &decl)
-                        .and_then(|class| hir_def::local_class_scope_id(self.db, class))
-                    {
-                        entries.push((decl.syntax().text_range().start(), idx));
-                    }
-                }
-            }
-            self.cache.borrow_mut().block_locals.insert(key, entries);
-        }
+        let key = self.ensure_block_locals(file, block);
         let cache = self.cache.borrow();
         let entries = cache.block_locals.get(&key)?;
-        let pos = entries.partition_point(|&(start, _)| start < before);
-        pos.checked_sub(1).map(|i| entries[i].1)
+        let pos = entries.partition_point(|entry| entry.start < before);
+        pos.checked_sub(1).map(|i| entries[i].scope_id)
+    }
+
+    /// 块或 switch case 里起点严格早于 `before`、名为 `name` 的具名局部类。
+    fn local_named_in_block(
+        &self,
+        file: SourceFile,
+        block: &SyntaxNode,
+        before: TextSize,
+        name: &str,
+    ) -> Option<ClassId> {
+        let key = self.ensure_block_locals(file, block);
+        let candidates: Vec<ClassId> = {
+            let cache = self.cache.borrow();
+            let entries = cache.block_locals.get(&key)?;
+            let pos = entries.partition_point(|entry| entry.start < before);
+            entries[..pos]
+                .iter()
+                .rev()
+                .map(|entry| entry.class)
+                .collect()
+        };
+        candidates
+            .into_iter()
+            .find(|&class| hir_def::class_header(self.db, class).is_some_and(|d| d.name == name))
     }
 
     /// `body` 是不是登记成类的类体（具名类、局部类或非菱形的匿名类）。
@@ -594,8 +657,12 @@ impl<'db> Semantics<'db> {
     }
 
     pub fn resolve_type(&self, file: SourceFile, ty: &ast::Type) -> Ty {
-        let scope = self.type_scope(file, ty.syntax());
+        let node = ty.syntax();
+        let scope = self.type_scope(file, node);
         let type_ref = lower_type(ty);
+        if self.in_unregistered_class_body(file, node) {
+            return self.lower_type_ref_in_unregistered(file, node, &scope, &type_ref);
+        }
         // 同一个作用域里同样写法的类型（`String`、`List<String>`）只解析一次
         let key = (scope, type_ref);
         if let Some(ty) = self.cache.borrow().types.get(&key) {
@@ -604,6 +671,254 @@ impl<'db> Semantics<'db> {
         let resolved = lower_type_ref(self.db, &key.0, &key.1);
         self.cache.borrow_mut().types.insert(key, resolved.clone());
         resolved
+    }
+
+    /// `node` 是否处于未登记成类的类体里（菱形 / 限定匿名类，或其内部声明的嵌套类型）。
+    fn in_unregistered_class_body(&self, file: SourceFile, node: &SyntaxNode) -> bool {
+        for ancestor in node.ancestors() {
+            match ancestor.kind() {
+                SyntaxKind::CLASS_BODY => {
+                    return !self.is_registered_class_body(file, &ancestor);
+                }
+                SyntaxKind::METHOD_DECL
+                | SyntaxKind::CONSTRUCTOR_DECL
+                | SyntaxKind::FIELD_DECL
+                | SyntaxKind::INITIALIZER_BLOCK => {
+                    let in_unregistered = ancestor.parent().is_some_and(|p| {
+                        p.kind() == SyntaxKind::CLASS_BODY
+                            && !self.is_registered_class_body(file, &p)
+                    });
+                    if !in_unregistered {
+                        return false;
+                    }
+                }
+                SyntaxKind::ENUM_CONSTANT => return false,
+                kind if ast::TypeDecl::can_cast(kind) => {
+                    let registered = ast::TypeDecl::cast(ancestor).is_some_and(|decl| {
+                        self.class_of_decl(file, &decl).is_some()
+                            || self.local_class_of_decl(file, &decl).is_some()
+                    });
+                    if registered {
+                        return false;
+                    }
+                }
+                _ => {}
+            }
+        }
+        false
+    }
+
+    /// 在未登记类体（菱形匿名类或其嵌套类型）里解析类型名：
+    /// 必须先于外层局部类检查内层类体自身声明的成员类型、类型参数和从父类型继承的成员类型。
+    fn lookup_in_unregistered_bodies(
+        &self,
+        file: SourceFile,
+        node: &SyntaxNode,
+        name: &str,
+    ) -> UnregisteredLookup {
+        let mut child = node.clone();
+        while let Some(parent) = child.parent() {
+            match parent.kind() {
+                SyntaxKind::BLOCK | SyntaxKind::SWITCH_CASE => {
+                    // 未登记类体内部的方法 / 初始化块里声明的局部类遮蔽该匿名类自身的成员
+                    if let Some(class) =
+                        self.local_named_in_block(file, &parent, child.text_range().start(), name)
+                    {
+                        return UnregisteredLookup::Found(class);
+                    }
+                }
+                SyntaxKind::CLASS_BODY => {
+                    if self.is_registered_class_body(file, &parent) {
+                        break;
+                    }
+                    // 类体自身声明了同名成员类型（未登记，没有 ClassId），不能穿透拿外层同名类
+                    if let Some(body) = ast::ClassBody::cast(parent.clone()) {
+                        let has_own = body.members().any(|m| {
+                            ast::TypeDecl::cast(m.syntax().clone())
+                                .and_then(|d| d.name())
+                                .is_some_and(|n| n.text() == name)
+                        });
+                        if has_own {
+                            return UnregisteredLookup::Shadowed;
+                        }
+                    }
+                    let Some(owner) = parent.parent() else {
+                        return UnregisteredLookup::Shadowed;
+                    };
+                    if let Some(new_expr) = ast::NewExpr::cast(owner.clone()) {
+                        if new_expr.qualifier().is_some() {
+                            return UnregisteredLookup::Shadowed;
+                        }
+                        let Some(ty) = new_expr.ty() else {
+                            return UnregisteredLookup::Shadowed;
+                        };
+                        match self.resolve_type(file, &ty) {
+                            Ty::Class(sup, _) => {
+                                if let Some(member) = member_type(self.db, sup, name) {
+                                    return UnregisteredLookup::Found(member);
+                                }
+                                if !hierarchy_is_resolved(self.db, sup) {
+                                    return UnregisteredLookup::Shadowed;
+                                }
+                            }
+                            _ => return UnregisteredLookup::Shadowed,
+                        }
+                    } else if let Some(decl) = ast::TypeDecl::cast(owner) {
+                        if decl.type_param_list().is_some_and(|list| {
+                            list.type_params()
+                                .filter_map(|p| p.name())
+                                .any(|n| n.text() == name)
+                        }) {
+                            return UnregisteredLookup::Shadowed;
+                        }
+                        for sup_ty in decl
+                            .extends_clause()
+                            .into_iter()
+                            .flat_map(|c| c.types())
+                            .chain(decl.implements_clause().into_iter().flat_map(|c| c.types()))
+                        {
+                            match self.resolve_type(file, &sup_ty) {
+                                Ty::Class(sup, _) => {
+                                    if let Some(member) = member_type(self.db, sup, name) {
+                                        return UnregisteredLookup::Found(member);
+                                    }
+                                    if !hierarchy_is_resolved(self.db, sup) {
+                                        return UnregisteredLookup::Shadowed;
+                                    }
+                                }
+                                _ => return UnregisteredLookup::Shadowed,
+                            }
+                        }
+                    } else {
+                        return UnregisteredLookup::Shadowed;
+                    }
+                }
+                SyntaxKind::METHOD_DECL | SyntaxKind::CONSTRUCTOR_DECL => {
+                    let has_tp = parent
+                        .children()
+                        .find_map(ast::TypeParamList::cast)
+                        .is_some_and(|list| {
+                            list.type_params()
+                                .filter_map(|p| p.name())
+                                .any(|n| n.text() == name)
+                        });
+                    if has_tp {
+                        return UnregisteredLookup::Shadowed;
+                    }
+                    let in_unregistered = parent.parent().is_some_and(|p| {
+                        p.kind() == SyntaxKind::CLASS_BODY
+                            && !self.is_registered_class_body(file, &p)
+                    });
+                    if !in_unregistered {
+                        break;
+                    }
+                }
+                SyntaxKind::FIELD_DECL | SyntaxKind::INITIALIZER_BLOCK => {
+                    let in_unregistered = parent.parent().is_some_and(|p| {
+                        p.kind() == SyntaxKind::CLASS_BODY
+                            && !self.is_registered_class_body(file, &p)
+                    });
+                    if !in_unregistered {
+                        break;
+                    }
+                }
+                SyntaxKind::ENUM_CONSTANT => break,
+                kind if ast::TypeDecl::can_cast(kind) => {
+                    let registered = ast::TypeDecl::cast(parent.clone()).is_some_and(|decl| {
+                        self.class_of_decl(file, &decl).is_some()
+                            || self.local_class_of_decl(file, &decl).is_some()
+                    });
+                    if registered {
+                        break;
+                    }
+                }
+                _ => {}
+            }
+            child = parent;
+        }
+        UnregisteredLookup::NotFound
+    }
+
+    /// 在未登记类体里把 `TypeRef` 降为 `Ty`，对路径的每一处类型实参都先查未登记类体的成员类型。
+    fn lower_type_ref_in_unregistered(
+        &self,
+        file: SourceFile,
+        node: &SyntaxNode,
+        scope: &TypeScope,
+        ty: &hir_def::TypeRef,
+    ) -> Ty {
+        use hir_def::{TypeRef, WildcardBound};
+        use hir_ty::Wildcard;
+        match ty {
+            TypeRef::Path(segments) => {
+                if let Some((first, rest)) = segments.split_first() {
+                    match self.lookup_in_unregistered_bodies(file, node, &first.name) {
+                        UnregisteredLookup::Shadowed => return Ty::Unknown,
+                        UnregisteredLookup::Found(mut class) => {
+                            for nested in rest {
+                                let Some(next) = member_type(self.db, class, &nested.name) else {
+                                    return Ty::Unknown;
+                                };
+                                class = next;
+                            }
+                            let args = segments
+                                .last()
+                                .map(|s| {
+                                    s.args
+                                        .iter()
+                                        .map(|a| {
+                                            self.lower_type_ref_in_unregistered(
+                                                file, node, scope, a,
+                                            )
+                                        })
+                                        .collect()
+                                })
+                                .unwrap_or_default();
+                            return Ty::Class(class, args);
+                        }
+                        UnregisteredLookup::NotFound => {}
+                    }
+                }
+                let names: Vec<&str> = segments.iter().map(|s| s.name.as_str()).collect();
+                match resolve_type_path(self.db, scope, &names) {
+                    Some(TypeNs::Class(class)) => {
+                        let args = segments
+                            .last()
+                            .map(|s| {
+                                s.args
+                                    .iter()
+                                    .map(|a| {
+                                        self.lower_type_ref_in_unregistered(file, node, scope, a)
+                                    })
+                                    .collect()
+                            })
+                            .unwrap_or_default();
+                        Ty::Class(class, args)
+                    }
+                    Some(TypeNs::TypeParam(param)) => Ty::TypeParam(param),
+                    None => Ty::Unknown,
+                }
+            }
+            TypeRef::Array(elem) => Ty::Array(Arc::new(
+                self.lower_type_ref_in_unregistered(file, node, scope, elem),
+            )),
+            TypeRef::Wildcard(bound) => Ty::Wildcard(match bound {
+                WildcardBound::Unbounded => Wildcard::Unbounded,
+                WildcardBound::Extends(b) => Wildcard::Extends(Arc::new(
+                    self.lower_type_ref_in_unregistered(file, node, scope, b),
+                )),
+                WildcardBound::Super(b) => Wildcard::Super(Arc::new(
+                    self.lower_type_ref_in_unregistered(file, node, scope, b),
+                )),
+            }),
+            TypeRef::Intersection(parts) => Ty::Intersection(
+                parts
+                    .iter()
+                    .map(|p| self.lower_type_ref_in_unregistered(file, node, scope, p))
+                    .collect(),
+            ),
+            _ => lower_type_ref(self.db, scope, ty),
+        }
     }
 
     pub fn type_of_expr(&self, file: SourceFile, expr: &ast::Expr) -> Option<Ty> {
@@ -650,6 +965,20 @@ impl<'db> Semantics<'db> {
                 }
                 let class_ty = ast::ClassType::cast(parent)?;
                 let segments = class_ty.segments();
+                if self.in_unregistered_class_body(file, node) {
+                    if let Some((first, rest)) = segments.split_first() {
+                        match self.lookup_in_unregistered_bodies(file, node, first) {
+                            UnregisteredLookup::Shadowed => return None,
+                            UnregisteredLookup::Found(mut class) => {
+                                for nested in rest {
+                                    class = member_type(db, class, nested)?;
+                                }
+                                return Some(Definition::Class(class));
+                            }
+                            UnregisteredLookup::NotFound => {}
+                        }
+                    }
+                }
                 let scope = self.type_scope(file, node);
                 match resolve_type_path(db, &scope, &segments) {
                     Some(TypeNs::Class(class)) => Some(Definition::Class(class)),
