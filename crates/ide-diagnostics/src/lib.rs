@@ -2314,6 +2314,64 @@ class Main {
         );
     }
 
+    /// 文件用了 Lombok 也照样报 JDK 类型上确定找不到的成员和确定不匹配的实参；
+    /// Lombok 可能生成的（不带限定符的名字、Lombok 类自己的成员、`@ExtensionMethod`）不报。
+    #[test]
+    fn lombok_files_report_missing_members_of_other_types() {
+        let diags = check(
+            r#"
+import lombok.Data;
+import lombok.experimental.ExtensionMethod;
+
+@Data
+class Main {
+    private String name;
+    void f(String s) {
+        s.noSuch();
+        Integer.parseInt(5);
+        Math.max(1);
+        int n = s.noField;
+        missing();
+        int a = undefinedVar;
+        this.generated();
+        getName().length();
+    }
+}
+
+@ExtensionMethod(Main.class)
+class Ext {
+    void g(String s) {
+        s.extra();
+        Integer.parseInt(5);
+    }
+    class Inner {
+        void h(String s) {
+            s.extra();
+        }
+    }
+}
+"#,
+        );
+        let reported: Vec<&str> = diags
+            .iter()
+            .filter(|(code, _)| {
+                matches!(
+                    code,
+                    DiagnosticCode::UnresolvedName
+                        | DiagnosticCode::UnresolvedField
+                        | DiagnosticCode::UnresolvedMethod
+                        | DiagnosticCode::ArgumentMismatch
+                )
+            })
+            .map(|(_, text)| text.as_str())
+            .collect();
+        assert_eq!(
+            reported,
+            ["noSuch", "parseInt", "max", "noField"],
+            "{diags:?}"
+        );
+    }
+
     #[test]
     fn inspections_report_suspicious_expressions() {
         let diags = check(

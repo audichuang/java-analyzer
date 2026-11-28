@@ -407,11 +407,12 @@ impl InferCtx<'_> {
                 let Some(receiver) = it.receiver() else {
                     return Value::Ty(Ty::Unknown);
                 };
-                let receiver = self.infer_value(&receiver, None);
+                let receiver_expr = receiver;
+                let receiver = self.infer_value(&receiver_expr, None);
                 let Some(name_ref) = it.name_ref() else {
                     return Value::Ty(Ty::Unknown);
                 };
-                return self.resolve_member(receiver, &name_ref);
+                return self.resolve_member(receiver, &name_ref, &receiver_expr);
             }
             ast::Expr::MethodCall(it) => self.infer_method_call(it, expected, declared_target),
             ast::Expr::ExplicitConstructorCall(it) => {
@@ -898,7 +899,12 @@ impl InferCtx<'_> {
         Value::Ty(Ty::Unknown)
     }
 
-    fn resolve_member(&mut self, receiver: Value, name_ref: &ast::NameRef) -> Value {
+    fn resolve_member(
+        &mut self,
+        receiver: Value,
+        name_ref: &ast::NameRef,
+        receiver_expr: &ast::Expr,
+    ) -> Value {
         let db = self.db;
         let name = name_ref.text();
         let range = name_ref.syntax().text_range();
@@ -941,7 +947,7 @@ impl InferCtx<'_> {
                     }
                     return Value::Ty(Ty::Unknown);
                 }
-                if self.can_report_missing_member(&ty) {
+                if self.can_report_missing_member(&ty, Some(receiver_expr)) {
                     let receiver = ty.display(db);
                     self.diagnostic(
                         range,
@@ -977,7 +983,7 @@ impl InferCtx<'_> {
                         .insert(range, Resolution::Class(nested));
                     return Value::Type(nested);
                 }
-                if self.can_report_missing_member(&ty) {
+                if self.can_report_missing_member(&ty, None) {
                     let receiver = ty.display(db);
                     self.diagnostic(
                         range,
@@ -1029,8 +1035,14 @@ impl InferCtx<'_> {
                 .is_some_and(|frame| frame.anonymous && frame.this_ty == *ty)
     }
 
-    fn can_report_missing_member(&self, receiver: &Ty) -> bool {
-        if self.suppress_unresolved || receiver.contains_unknown() {
+    /// `receiver` 上找不到成员时能否报错。`receiver_expr` 是作为接收者的值，
+    /// 按类型名访问静态成员时为 `None`。
+    fn can_report_missing_member(&self, receiver: &Ty, receiver_expr: Option<&ast::Expr>) -> bool {
+        if self.suppress_members || receiver.contains_unknown() {
+            return false;
+        }
+        // 用了 Lombok 的文件：值的类型可能经过 Lombok 生成、这里没有如实建模的成员，只信确定的类型
+        if self.suppress_unresolved && receiver_expr.is_some_and(|e| !self.type_is_certain(e)) {
             return false;
         }
         match receiver {
@@ -1200,6 +1212,10 @@ impl InferCtx<'_> {
             .map(|list| list.args().map(|t| self.lower_ty(&t)).collect())
             .unwrap_or_default();
 
+        // 接收者是值（不是类型名）时的表达式
+        let value_receiver = receiver_expr
+            .as_ref()
+            .filter(|_| matches!(receiver, Some(Value::Ty(_))));
         // (候选, 用于诊断的接收者类型)
         let (candidates, receiver_ty) = match receiver {
             Some(Value::Ty(ty)) => (lookup_methods(db, &ty, &name), Some(ty)),
@@ -1260,7 +1276,7 @@ impl InferCtx<'_> {
             self.infer_args_untargeted(&args);
             let can_report = match &receiver_ty {
                 Some(ty) if self.in_local_class_with_this(ty) => false,
-                Some(ty) => self.can_report_missing_member(ty),
+                Some(ty) => self.can_report_missing_member(ty, value_receiver),
                 None => self.can_report_unqualified(),
             };
             if can_report {
@@ -1275,7 +1291,7 @@ impl InferCtx<'_> {
 
         let candidates_complete = match &receiver_ty {
             Some(ty) if self.in_local_class_with_this(ty) => false,
-            Some(ty) => self.can_report_missing_member(ty),
+            Some(ty) => self.can_report_missing_member(ty, value_receiver),
             None => self.can_report_unqualified(),
         };
         self.report_inapplicable = candidates_complete.then(|| name.clone());
