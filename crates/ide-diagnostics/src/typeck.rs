@@ -780,6 +780,12 @@ fn diamond_anonymous_checks(
         return;
     };
     let sup = *sup;
+    // 作实参时推断结果会被换成形参类型（`sink(new Child<>() {})` 得到 `Base<String>`），
+    // 不是 `new` 后面写的类就不报
+    let named = new_expr.ty().map(|ty| sema.resolve_type(file, &ty));
+    if !matches!(named, Some(Ty::Class(named, _)) if named == sup) {
+        return;
+    }
     // 通配符目标（`Num<?>`）推出的是 `Object` 而不是上界：推断结果不在上界之内时不报
     let subst = Subst::for_class(db, sup, args);
     let out_of_bounds = args.iter().enumerate().any(|(idx, arg)| {
