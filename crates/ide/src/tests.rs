@@ -1792,6 +1792,158 @@ class Main {
     );
 }
 
+/// `@Singular` 字段 `tags` 在构建器上生成 `tag(..)`（单数名由字段名推出来）、`tags(..)` 和
+/// `clearTags()`：查引用和重命名都要把它们和字段算成一组，重命名字段时调用点跟着新字段名生成的名字走。
+const SINGULAR_FILES: &str = r#"
+//- /demo/B.java
+package demo;
+import java.util.List;
+import lombok.Builder;
+import lombok.Getter;
+import lombok.Singular;
+@Builder(toBuilder = true)
+@Getter
+public class B {
+    private String title;
+    @Singular private List<String> tags;
+}
+//- /demo/U.java
+package demo;
+import java.util.List;
+public class U {
+    void run() {
+        B b = B.builder().title("t").tag("x").tags(List.of("y")).build();
+        List<String> tg = b.getTags();
+        B b2 = b.toBuilder().clearTags().build();
+    }
+}
+"#;
+
+#[test]
+fn references_of_singular_lombok_field_include_builder_methods() {
+    let fx = fixture(&SINGULAR_FILES.replace("List<String> tags;", "List<String> ta$0gs;"));
+    let refs = references::find_all_refs(&fx.db, position(&fx), true).unwrap();
+    let uses = fx.file_by_path("/demo/U.java").file_id;
+    let source = base_db::source_file(&fx.db, uses).unwrap();
+    let text = source.text(&fx.db);
+    let found: Vec<&str> = refs
+        .iter()
+        .filter(|r| !r.is_declaration && r.file_id == uses)
+        .map(|r| &text[usize::from(r.range.start())..usize::from(r.range.end())])
+        .collect();
+    assert_eq!(found, ["tag", "tags", "getTags", "clearTags"], "{refs:?}");
+}
+
+#[test]
+fn rename_singular_lombok_field_renames_builder_methods() {
+    let fx = fixture(&SINGULAR_FILES.replace("List<String> tags;", "List<String> ta$0gs;"));
+    let change = crate::rename::rename(&fx.db, position(&fx), "labels").unwrap();
+    let files = apply_change(&fx, &change);
+    let text_of = |class: &str| {
+        files
+            .iter()
+            .find(|(_, text)| text.contains(&format!("public class {class}")))
+            .map(|(_, text)| text.clone())
+            .unwrap()
+    };
+    let (b, u) = (text_of("B"), text_of("U"));
+    assert!(b.contains("private List<String> labels;"), "{b}");
+    assert!(u.contains(".label(\"x\")"), "{u}");
+    assert!(u.contains(".labels(List.of(\"y\"))"), "{u}");
+    assert!(u.contains("b.getLabels()"), "{u}");
+    assert!(u.contains(".clearLabels()"), "{u}");
+    // 单数名推不出来（`data`）：Lombok 要求显式写名字，调用点会失效，不如不改
+    assert!(crate::rename::rename(&fx.db, position(&fx), "data").is_err());
+}
+
+#[test]
+fn rename_clear_method_of_singular_lombok_field_renames_the_field() {
+    let fx = fixture(&SINGULAR_FILES.replace(".clearTags()", ".clearTa$0gs()"));
+    let change = crate::rename::rename(&fx.db, position(&fx), "clearLabels").unwrap();
+    let files = apply_change(&fx, &change);
+    let joined: String = files.iter().map(|(_, text)| text.as_str()).collect();
+    assert!(joined.contains("private List<String> labels;"), "{joined}");
+    assert!(joined.contains(".label(\"x\")"), "{joined}");
+    assert!(joined.contains(".clearLabels()"), "{joined}");
+}
+
+/// `@Singular("tag")` 写了名字：逐个添加的方法永远叫 `tag`，不随字段名变（哪怕它碰巧和字段名推出来的
+/// 单数名一样），所以重命名字段不改 `.tag(..)`，也不要求新字段名能推出单数名。
+#[test]
+fn rename_singular_lombok_field_with_explicit_name_keeps_the_adder() {
+    let files = SINGULAR_FILES.replace("@Singular private", "@Singular(\"tag\") private");
+    let fx = fixture(&files.replace("List<String> tags;", "List<String> ta$0gs;"));
+    for new_name in ["labels", "data"] {
+        let change = crate::rename::rename(&fx.db, position(&fx), new_name).unwrap();
+        let renamed = apply_change(&fx, &change);
+        let text_of = |class: &str| {
+            renamed
+                .iter()
+                .find(|(_, text)| text.contains(&format!("public class {class}")))
+                .map(|(_, text)| text.clone())
+                .unwrap()
+        };
+        let (b, u) = (text_of("B"), text_of("U"));
+        let cap = format!("{}{}", new_name[..1].to_uppercase(), &new_name[1..]);
+        assert!(
+            b.contains(&format!("private List<String> {new_name};")),
+            "{b}"
+        );
+        assert!(u.contains(".tag(\"x\")"), "{new_name}: {u}");
+        assert!(
+            u.contains(&format!(".{new_name}(List.of(\"y\"))")),
+            "{new_name}: {u}"
+        );
+        assert!(u.contains(&format!("b.get{cap}()")), "{new_name}: {u}");
+        assert!(u.contains(&format!(".clear{cap}()")), "{new_name}: {u}");
+    }
+}
+
+/// 改动的文件里声明了这个类的那个（没被改动的文件不在 `apply_change` 的结果里）。
+fn text_of_class(files: &[(String, String)], class: &str) -> Option<String> {
+    files
+        .iter()
+        .find(|(_, text)| text.contains(&format!("public class {class}")))
+        .map(|(_, text)| text.clone())
+}
+
+/// `@Delegate` 把 `Tools` 的公开方法转发到 `B` 上：转发方法的名字来自 `Tools`，不随字段名变，
+/// 哪怕碰巧是字段名推出来的单数名（`tool`）或者 `clear` 加字段名（`clearTools`）。
+#[test]
+fn rename_delegate_field_keeps_forwarded_methods_that_look_like_builder_methods() {
+    let fx = fixture(
+        r#"
+//- /demo/Tools.java
+package demo;
+public class Tools {
+    public String tool(String s) { return s; }
+    public void clearTools() {}
+}
+//- /demo/B.java
+package demo;
+import lombok.experimental.Delegate;
+public class B {
+    @Delegate private Tools to$0ols = new Tools();
+}
+//- /demo/U.java
+package demo;
+public class U {
+    void run() {
+        B b = new B();
+        b.tool("ok");
+        b.clearTools();
+    }
+}
+"#,
+    );
+    let change = crate::rename::rename(&fx.db, position(&fx), "gadgets").unwrap();
+    let files = apply_change(&fx, &change);
+    let b = text_of_class(&files, "B").unwrap();
+    assert!(b.contains("private Tools gadgets"), "{b}");
+    // 转发方法的调用点不动（`U.java` 不在改动的文件里）
+    assert_eq!(text_of_class(&files, "U"), None, "{files:?}");
+}
+
 /// Lombok 字段和它生成的访问器算一组：从字段或者任一访问器的调用处查引用，
 /// 都列出字段的直接访问和全部访问器的调用点，setter 的调用算写入。
 #[test]

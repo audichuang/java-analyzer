@@ -312,6 +312,10 @@ pub enum AccessorKind {
     Wither,
     /// 与字段同名：构建器上的 `name(..)`、记录的访问器 `name()`
     SameName,
+    /// 构建器上 `@Singular` 字段逐个添加的方法：单数名由字段名推出来（`tags` → `tag(..)`）
+    SingularAdder,
+    /// 构建器上 `@Singular` 字段的清空方法 `clearTags()`
+    Clear,
 }
 
 impl AccessorKind {
@@ -326,6 +330,11 @@ impl AccessorKind {
             Some(AccessorKind::Wither)
         } else if arity <= 1 && method.name == field.name {
             Some(AccessorKind::SameName)
+        } else if arity == 0 && method.name == Self::Clear.name_for(field) {
+            Some(AccessorKind::Clear)
+        } else if (arity == 1 || arity == 2) && method.name == Self::SingularAdder.name_for(field) {
+            // 逐个添加的方法：集合一个参数，Map 是键和值两个
+            Some(AccessorKind::SingularAdder)
         } else {
             None
         }
@@ -338,7 +347,17 @@ impl AccessorKind {
             AccessorKind::Setter => setter_name(field),
             AccessorKind::Wither => with_name(field),
             AccessorKind::SameName => field.name.clone(),
+            AccessorKind::Clear => Name::new(format!("clear{}", capitalize(&field.name))),
+            // 推不出单数名时用字段名：它不会和任何方法对上，调用方要先用 `singular_name` 排除
+            AccessorKind::SingularAdder => {
+                singularize(&field.name).map_or_else(|| field.name.clone(), Name::new)
+            }
         }
+    }
+
+    /// `@Singular` 没写名字时，由字段名推出来的单数名；推不出来（`data`）时 Lombok 报错。
+    pub fn singular_name(field_name: &str) -> Option<String> {
+        singularize(field_name)
     }
 
     /// 反推：要让这种访问器叫 `accessor`，字段应当叫什么。推不出来（前缀不对、
@@ -356,6 +375,9 @@ impl AccessorKind {
                 }),
             AccessorKind::Setter => accessor.strip_prefix("set"),
             AccessorKind::Wither => accessor.strip_prefix("with"),
+            AccessorKind::Clear => accessor.strip_prefix("clear"),
+            // 单数名反推不出复数的字段名
+            AccessorKind::SingularAdder => return None,
         }?;
         if rest.is_empty() {
             return None;

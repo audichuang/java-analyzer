@@ -225,6 +225,7 @@ pub(crate) fn accessor_origin(db: &dyn Db, method: MethodId) -> Option<(FieldId,
             owners.push(outer);
         }
     }
+    let in_builder = data.flags.contains(Modifiers::SYNTHETIC);
     owners.into_iter().find_map(|owner| {
         let owner_data = class_data(db, owner)?;
         owner_data
@@ -233,17 +234,51 @@ pub(crate) fn accessor_origin(db: &dyn Db, method: MethodId) -> Option<(FieldId,
             .enumerate()
             .filter(|(_, f)| f.decl == Some(decl))
             .find_map(|(idx, f)| {
-                AccessorKind::of(f, m).map(|kind| {
-                    (
-                        FieldId {
-                            class: owner,
-                            idx: idx as u32,
-                        },
-                        kind,
-                    )
-                })
+                let field = FieldId {
+                    class: owner,
+                    idx: idx as u32,
+                };
+                AccessorKind::of(f, m)
+                    .filter(|kind| is_builder_method_of(db, field, *kind, in_builder))
+                    .map(|kind| (field, kind))
             })
     })
+}
+
+/// 逐个添加的方法和 `clearX()` 只有构建器类上合成的才算字段的访问器：`@Delegate` 转发来的方法
+/// 名字来自被代理的类，碰巧叫 `tool` / `clearTools` 也不随字段名变。`@Singular` 写了名字时
+/// 逐个添加的方法也不算。
+fn is_builder_method_of(db: &dyn Db, field: FieldId, kind: AccessorKind, in_builder: bool) -> bool {
+    match kind {
+        AccessorKind::SingularAdder => in_builder && !singular_name_is_explicit(db, field),
+        AccessorKind::Clear => in_builder,
+        _ => true,
+    }
+}
+
+/// `@Singular("name")` 写了名字：逐个添加的方法就叫这个名字，不随字段名变（哪怕它碰巧和字段名推出来的
+/// 单数名一样），所以它不算字段的访问器。
+fn singular_name_is_explicit(db: &dyn Db, field: FieldId) -> bool {
+    use syntax::ast::AstNode;
+    let Some(source) = Definition::Field(field).source(db) else {
+        return false;
+    };
+    let root = base_db::parse(db, source.file).syntax_node();
+    let Some(decl) = root
+        .covering_element(source.focus_range)
+        .parent()
+        .and_then(|parent| parent.ancestors().find_map(ast::FieldDecl::cast))
+    else {
+        return false;
+    };
+    crate::endpoints::annotations(decl.syntax())
+        .iter()
+        .any(|(name, annotation)| {
+            name == "Singular"
+                && annotation
+                    .arg_list()
+                    .is_some_and(|args| args.args().next().is_some())
+        })
 }
 
 /// 字段的全部合成访问器（包括 Lombok 构建器类上的同名方法）。
@@ -273,7 +308,9 @@ pub(crate) fn field_accessors(db: &dyn Db, field: FieldId) -> Vec<(MethodId, Acc
             {
                 continue;
             }
-            if let Some(kind) = AccessorKind::of(field_data, m) {
+            if let Some(kind) = AccessorKind::of(field_data, m)
+                .filter(|kind| is_builder_method_of(db, field, *kind, class != field.class))
+            {
                 res.push((
                     MethodId {
                         class,
@@ -536,6 +573,16 @@ pub(crate) fn rename(
                     ..field_data
                 };
                 for (accessor, kind) in field_accessors(db, *field) {
+                    // 单数名推不出来时 Lombok 要求显式写名字：这样改了调用点会全部失效
+                    if kind == AccessorKind::SingularAdder
+                        && AccessorKind::singular_name(new_name).is_none()
+                    {
+                        return Err(base_db::tr!(
+                            "Lombok 推不出 `{new_name}` 的单数名，`@Singular` 字段 `{}` 的构建器方法会失效",
+                            "Lombok cannot derive a singular name from `{new_name}`: the builder methods of the `@Singular` field `{}` would break",
+                            old_name
+                        ));
+                    }
                     let accessor_name = kind.name_for(&renamed);
                     add_references_as(&Definition::Method(accessor), &accessor_name, &mut items);
                 }
