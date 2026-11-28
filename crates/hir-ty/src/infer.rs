@@ -1392,11 +1392,13 @@ impl<'a> InferCtx<'a> {
     // ---- 语句 ----
 
     fn infer_block(&mut self, block: &ast::Block) {
+        let saved_local_scope = self.scope.local_scope;
         self.push_scope();
         for stmt in block.statements() {
             self.infer_stmt(&stmt);
         }
         self.pop_scope();
+        self.scope.local_scope = saved_local_scope;
     }
 
     fn infer_local_var_decl(&mut self, decl: &ast::LocalVarDecl, kind: LocalKind) {
@@ -1720,6 +1722,12 @@ impl<'a> InferCtx<'a> {
             | ast::Stmt::InterfaceDecl(_)
             | ast::Stmt::EnumDecl(_)
             | ast::Stmt::RecordDecl(_) => {
+                if let Some(idx) = self
+                    .declared_class(stmt.syntax())
+                    .and_then(|class| hir_def::local_class_scope_id(self.db, class))
+                {
+                    self.scope.local_scope = Some(idx);
+                }
                 if let Some(body) =
                     ast::TypeDecl::cast(stmt.syntax().clone()).and_then(|decl| decl.body())
                 {
@@ -1779,6 +1787,7 @@ impl<'a> InferCtx<'a> {
                     self.infer_expr(&guard, Some(&Ty::BOOLEAN));
                 }
             }
+            let saved_local_scope = self.scope.local_scope;
             let is_arrow = case.is_arrow();
             for stmt in case.statements() {
                 match &stmt {
@@ -1794,6 +1803,7 @@ impl<'a> InferCtx<'a> {
                     _ => self.infer_stmt(&stmt),
                 }
             }
+            self.scope.local_scope = saved_local_scope;
             if !shared_scope {
                 self.pop_scope();
             }
@@ -1936,6 +1946,7 @@ impl<'a> InferCtx<'a> {
                 class: Some(class),
                 method: None,
                 in_class_header: false,
+                local_scope: None,
             };
         }
         self.frames.push(Frame {
@@ -2048,6 +2059,7 @@ impl<'a> InferCtx<'a> {
         let saved_scope = self.scope;
         let sig = method.map(|method| {
             self.scope.method = Some(method);
+            self.scope.local_scope = None;
             method_sig(self.db, method)
         });
         self.push_scope();

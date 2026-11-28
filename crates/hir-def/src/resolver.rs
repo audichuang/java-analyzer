@@ -33,6 +33,9 @@ pub struct TypeScope {
     /// 正在解析 `class` 自己的头部（extends / implements / 类型参数约束）。
     /// 此时 `class` 自身的成员类型不在作用域内，否则会循环依赖。
     pub in_class_header: bool,
+    /// 当前体里在这个位置之前已经可见的最近一个具名局部类（`ItemTree::local_classes` 下标）。
+    /// `None` 表示当前体里此处没有可见的局部类（签名位置或块里尚未声明局部类）。
+    pub local_scope: Option<u32>,
 }
 
 impl TypeScope {
@@ -42,6 +45,7 @@ impl TypeScope {
             class: None,
             method: None,
             in_class_header: false,
+            local_scope: None,
         }
     }
 
@@ -51,6 +55,7 @@ impl TypeScope {
             class: Some(class),
             method: None,
             in_class_header: false,
+            local_scope: None,
         }
     }
 
@@ -144,13 +149,14 @@ pub fn resolve_type_param(db: &dyn Db, scope: &TypeScope, name: &str) -> Option<
     None
 }
 
-/// 文件里的局部类和匿名类，不带声明下标：只有局部类的增删、改名会改变它。
+/// 文件里的局部类和匿名类，不带声明下标：只有局部类的增删、改名或作用域关系变化会改变它。
 #[derive(Clone, PartialEq, Eq, Debug)]
 struct LocalClassInfo {
     name: Name,
     binary_name: SmolStr,
     outer: SmolStr,
     owner: Option<u32>,
+    prev_local: Option<u32>,
 }
 
 #[salsa::tracked]
@@ -164,33 +170,70 @@ fn file_local_classes(db: &dyn Db, file: SourceFile) -> Arc<Vec<LocalClassInfo>>
                 binary_name: l.binary_name.clone(),
                 outer: l.outer.clone(),
                 owner: l.owner,
+                prev_local: l.prev_local,
             })
             .collect(),
     )
 }
 
-/// `outer` 的成员 `owner`（方法下标；`None` 是字段初始化式和初始化块）里声明的局部类 `name`。
-fn local_class_in(db: &dyn Db, outer: ClassId, owner: Option<u32>, name: &str) -> Option<ClassId> {
-    let file = class_decl_file(db, outer)?;
-    let locals = file_local_classes(db, file);
-    if locals.is_empty() {
-        return None;
-    }
-    let outer_name = outer.binary_name(db);
-    locals
+/// 文件里有没有具名局部类。没有时不用在语法树里找词法块作用域。
+pub fn file_has_local_classes(db: &dyn Db, file: SourceFile) -> bool {
+    file_local_classes(db, file)
         .iter()
-        .find(|l| l.outer == outer_name && l.owner == owner && l.name == name)
-        .map(|l| class_in_file(db, file, &l.binary_name))
+        .any(|l| !l.name.is_empty())
+}
+
+/// 具名局部类在文件 `local_classes` 表里的下标（用作 [`TypeScope::local_scope`]）。
+pub fn local_class_scope_id(db: &dyn Db, class: ClassId) -> Option<u32> {
+    let file = class_decl_file(db, class)?;
+    let binary = class.binary_name(db);
+    file_local_classes(db, file)
+        .iter()
+        .position(|l| l.binary_name == binary && !l.name.is_empty())
+        .map(|i| i as u32)
+}
+
+/// 沿块作用域链从 `start` 向前回溯名为 `name` 的具名局部类（JLS §6.3）。
+fn lookup_local_class_chain(
+    db: &dyn Db,
+    file: SourceFile,
+    start: Option<u32>,
+    name: &str,
+) -> Option<ClassId> {
+    let mut cur = start?;
+    let locals = file_local_classes(db, file);
+    loop {
+        let info = locals.get(cur as usize)?;
+        if info.name == name {
+            return Some(class_in_file(db, file, &info.binary_name));
+        }
+        cur = info.prev_local?;
+    }
 }
 
 /// 局部类（含匿名类）声明在哪里：`(直接外层的类, 所在方法的下标)`；在字段初始化式、
 /// 初始化块里时方法下标为 `None`。
 pub fn local_class_owner(db: &dyn Db, class: ClassId) -> Option<(ClassId, Option<u32>)> {
+    let (outer, owner, _) = local_class_context(db, class)?;
+    Some((outer, owner))
+}
+
+/// 局部类 / 匿名类 `class` 所在的位置和它在同一个体里可见的局部类链起点。
+/// 具名局部类自身在自己的作用域内（JLS §6.3），链从它自己开始；匿名类从它之前的最近一个开始。
+fn local_class_context(db: &dyn Db, class: ClassId) -> Option<(ClassId, Option<u32>, Option<u32>)> {
     let file = class_decl_file(db, class)?;
     let binary = class.binary_name(db);
     let locals = file_local_classes(db, file);
-    let info = locals.iter().find(|l| l.binary_name == binary)?;
-    Some((class_in_file(db, file, &info.outer), info.owner))
+    let (idx, info) = locals
+        .iter()
+        .enumerate()
+        .find(|(_, l)| l.binary_name == binary)?;
+    let start = if info.name.is_empty() {
+        info.prev_local
+    } else {
+        Some(idx as u32)
+    };
+    Some((class_in_file(db, file, &info.outer), info.owner, start))
 }
 
 /// 局部类 `class` 所在的方法的类型参数 `name`（`<T> void m() { class L { T t; } }`）。
@@ -222,10 +265,9 @@ pub fn resolve_simple_type(db: &dyn Db, scope: &TypeScope, name: &str) -> Option
         }
     }
 
-    // 当前体里声明的局部类遮蔽外层的同名类型
-    if let Some(class) = scope.class {
-        let owner = scope.method.filter(|m| m.class == class).map(|m| m.idx);
-        if let Some(found) = local_class_in(db, class, owner, name) {
+    // 当前体里在这个位置之前声明的局部类遮蔽外层的同名类型（JLS §6.3）
+    if let (Some(file), Some(start)) = (scope.file, scope.local_scope) {
+        if let Some(found) = lookup_local_class_chain(db, file, Some(start), name) {
             return Some(TypeNs::Class(found));
         }
     }
@@ -247,11 +289,14 @@ pub fn resolve_simple_type(db: &dyn Db, scope: &TypeScope, name: &str) -> Option
                 return Some(TypeNs::Class(found));
             }
         }
-        // 局部类：和它声明在同一个体里的局部类（包括它自己），然后是所在方法的类型参数
+        // 局部类 / 匿名类：在声明它之前已经可见的同体局部类（具名局部类含它自己），
+        // 然后是所在方法的类型参数
         if data.flags.contains(crate::Modifiers::LOCAL_CLASS) {
-            if let Some((outer, owner)) = local_class_owner(db, class) {
-                if let Some(found) = local_class_in(db, outer, owner, name) {
-                    return Some(TypeNs::Class(found));
+            if let Some((outer, owner, start)) = local_class_context(db, class) {
+                if let Some(file) = class_decl_file(db, class) {
+                    if let Some(found) = lookup_local_class_chain(db, file, start, name) {
+                        return Some(TypeNs::Class(found));
+                    }
                 }
                 if let Some(param) = owner_method_type_param(db, outer, owner, name) {
                     return Some(TypeNs::TypeParam(param));

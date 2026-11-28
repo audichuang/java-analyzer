@@ -408,8 +408,28 @@ fn static_context(
         // 常量……），这里只认没有歧义的情形，拿不准就不报。`Some(true)`：这层类提供的就是
         // 解析到的实例成员；`Some(false)`：这层类没有这个名字的成员，继续往外找
         let decide = |class: ClassId| -> Option<bool> {
-            // 声明在这层类里的成员一定是它的成员（字段还会隐藏父类型里的同名字段）
+            // 声明在这层类里的成员一定是它的成员（字段还会隐藏父类型里的同名字段）。
+            // 方法在自身或祖先里可能另有同名的静态重载（如 lambda / 方法引用实参会选中静态重载），
+            // 有静态重载时拿不准，不报
             if picked.0 == class {
+                if is_field {
+                    return Some(true);
+                }
+                if !hierarchy_is_resolved(db, class) {
+                    return None;
+                }
+                let text = name.text().to_string();
+                let supers = hir::all_supers(db, class);
+                for c in std::iter::once(class).chain(supers.iter().copied()) {
+                    let data = class_data(db, c)?;
+                    let has_static = data.methods_named(&text).any(|(_, m)| {
+                        (c == class || m.flags.visibility() != Visibility::Private)
+                            && m.flags.is_static()
+                    });
+                    if has_static {
+                        return None;
+                    }
+                }
                 return Some(true);
             }
             if !hierarchy_is_resolved(db, class) {
@@ -421,7 +441,8 @@ fn static_context(
             let text = name.text().to_string();
             let mut members = Vec::new();
             let mut private_super_field = false;
-            for c in std::iter::once(class).chain(hir::all_supers(db, class)) {
+            let supers = hir::all_supers(db, class);
+            for c in std::iter::once(class).chain(supers.iter().copied()) {
                 let data = class_data(db, c)?;
                 let iface = data.is_interface();
                 let found: Vec<_> = if is_field {

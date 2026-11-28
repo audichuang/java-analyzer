@@ -710,6 +710,9 @@ pub struct LocalClass {
     pub owner: Option<u32>,
     /// 类型声明节点；匿名类是它的 `CLASS_BODY`
     pub decl: DeclIdx,
+    /// 同一个体里在它之前已经可见的最近一个具名局部类（`ItemTree::local_classes` 的下标），
+    /// 沿它向前回溯就是这个位置处可见的全部同体局部类（JLS §6.3）
+    pub prev_local: Option<u32>,
 }
 
 impl ItemTree {

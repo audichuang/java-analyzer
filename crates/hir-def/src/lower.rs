@@ -168,8 +168,9 @@ pub fn lower_file_with(
 struct Outer<'a> {
     binary_name: &'a str,
     is_interface: bool,
-    /// 局部类：`(外层类里同名局部类的序号, 所在的方法)`，二进制名是 `Outer$1Name`
-    local: Option<(u32, Option<u32>)>,
+    /// 局部类：`(外层类里同名局部类的序号, 所在的方法, 声明前可见的最近局部类下标)`，
+    /// 二进制名是 `Outer$1Name`
+    local: Option<(u32, Option<u32>, Option<u32>)>,
 }
 
 struct Ctx<'c> {
@@ -196,7 +197,7 @@ impl Ctx<'_> {
         let binary_name: SmolStr = match outer {
             Some(Outer {
                 binary_name,
-                local: Some((n, _)),
+                local: Some((n, _, _)),
                 ..
             }) => format!("{binary_name}${n}{name}").into(),
             Some(outer) => format!("{}${}", outer.binary_name, name).into(),
@@ -216,7 +217,7 @@ impl Ctx<'_> {
 
         let (mut flags, annotations) = lower_modifiers(decl.modifier_list());
         if let Some(Outer {
-            local: Some((_, owner)),
+            local: Some((_, owner, prev_local)),
             binary_name: outer_binary,
             ..
         }) = outer
@@ -228,6 +229,7 @@ impl Ctx<'_> {
                 outer: SmolStr::new(*outer_binary),
                 owner: *owner,
                 decl: decl_idx,
+                prev_local: *prev_local,
             });
         }
         if let Some(outer) = outer {
@@ -492,18 +494,35 @@ impl Ctx<'_> {
     /// 成员的体里声明的局部类型和匿名类（不进入嵌套的类型声明，它们自己的体由它们自己处理）。
     /// 局部类不登记为外层类的成员类型。
     fn lower_local_types(&mut self, member: &SyntaxNode, outer: &str, owner: Option<u32>) {
+        // 块作用域栈：每一层保存当前块里最近声明的具名局部类下标，进出 `BLOCK` / `SWITCH_CASE`
+        // 时压栈、弹栈，以此记录每个局部类与匿名类的词法可见链（JLS §6.3）
+        let mut scope_stack: Vec<Option<u32>> = vec![None];
         let mut walk = member.preorder();
         while let Some(event) = walk.next() {
-            let syntax::WalkEvent::Enter(node) = event else {
-                continue;
+            let node = match event {
+                syntax::WalkEvent::Leave(node) => {
+                    if node != *member
+                        && matches!(node.kind(), SyntaxKind::BLOCK | SyntaxKind::SWITCH_CASE)
+                    {
+                        scope_stack.pop();
+                    }
+                    continue;
+                }
+                syntax::WalkEvent::Enter(node) => node,
             };
             if node == *member {
                 continue;
             }
+            if matches!(node.kind(), SyntaxKind::BLOCK | SyntaxKind::SWITCH_CASE) {
+                let current = scope_stack.last().copied().flatten();
+                scope_stack.push(current);
+                continue;
+            }
             if node.kind() == SyntaxKind::CLASS_BODY {
                 if let Some(superclass) = anonymous_superclass(&node, outer) {
+                    let prev_local = scope_stack.last().copied().flatten();
                     walk.skip_subtree();
-                    self.lower_anonymous(&node, superclass, outer, owner);
+                    self.lower_anonymous(&node, superclass, outer, owner, prev_local);
                 }
                 continue;
             }
@@ -521,6 +540,8 @@ impl Ctx<'_> {
             let Some(name) = decl.name().map(|n| n.text()) else {
                 continue;
             };
+            let prev_local = scope_stack.last().copied().flatten();
+            let local_idx = self.local_classes.len() as u32;
             let count = self
                 .local_counts
                 .entry((SmolStr::new(outer), name))
@@ -530,9 +551,13 @@ impl Ctx<'_> {
             let local_outer = Outer {
                 binary_name: outer,
                 is_interface: false,
-                local: Some((n, owner)),
+                local: Some((n, owner, prev_local)),
             };
-            self.lower_type_decl(&decl, Some(&local_outer));
+            if self.lower_type_decl(&decl, Some(&local_outer)).is_some() {
+                if let Some(top) = scope_stack.last_mut() {
+                    *top = Some(local_idx);
+                }
+            }
         }
     }
 
@@ -544,6 +569,7 @@ impl Ctx<'_> {
         superclass: TypeRef,
         outer: &str,
         owner: Option<u32>,
+        prev_local: Option<u32>,
     ) {
         let Some(class_body) = ast::ClassBody::cast(body.clone()) else {
             return;
@@ -563,6 +589,7 @@ impl Ctx<'_> {
             outer: SmolStr::new(outer),
             owner,
             decl: decl_idx,
+            prev_local,
         });
         let mut data = ClassData {
             name: Name::default(),
@@ -1266,6 +1293,47 @@ mod tests {
             .find(|l| l.binary_name == "A$1")
             .unwrap();
         assert_eq!((field_anon.name.as_str(), field_anon.owner), ("", None));
+    }
+
+    #[test]
+    fn local_class_prev_links_follow_block_scope() {
+        let tree = lower(
+            "class A {
+                static class Base {}
+                void m(int k) {
+                    new Base() {};
+                    { class Base {} new Base() {}; }
+                    new Base() {};
+                    class Base {}
+                    new Base() {};
+                    switch (k) {
+                        case 1: class S {} new S() {}; break;
+                        case 2: new S() {}; break;
+                    }
+                }
+            }",
+        );
+        let prev_name = |binary: &str| -> Option<String> {
+            let entry = tree
+                .local_classes
+                .iter()
+                .find(|l| l.binary_name == binary)
+                .unwrap();
+            entry
+                .prev_local
+                .map(|i| tree.local_classes[i as usize].binary_name.to_string())
+        };
+        // 第一个匿名类在任何局部类之前
+        assert_eq!(prev_name("A$1"), None);
+        // 兄弟块里的匿名类看得到块里声明的 A$1Base
+        assert_eq!(prev_name("A$2").as_deref(), Some("A$1Base"));
+        // 离开兄弟块后，A$1Base 不可见
+        assert_eq!(prev_name("A$3"), None);
+        // 块级局部类 A$2Base 之后的匿名类看得到它
+        assert_eq!(prev_name("A$4").as_deref(), Some("A$2Base"));
+        // switch 的 case 1 里看得到 A$1S，case 2 里回退到外层块的 A$2Base
+        assert_eq!(prev_name("A$5").as_deref(), Some("A$1S"));
+        assert_eq!(prev_name("A$6").as_deref(), Some("A$2Base"));
     }
 
     #[test]

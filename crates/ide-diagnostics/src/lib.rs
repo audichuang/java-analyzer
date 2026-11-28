@@ -2922,6 +2922,50 @@ class Main {
     }
 
     #[test]
+    fn local_class_scoping_follows_declaration_order_and_blocks() {
+        let errors = errors_in_all_files(
+            r#"
+//- /Main.java
+class Main {
+    static class Base {
+        int outerOnly;
+    }
+
+    // 方法签名不能被方法体里的局部类遮蔽
+    Base sig(Base param) {
+        class Base {}
+        int x = param.outerOnly;
+        return param;
+    }
+
+    int blocks(boolean cond) {
+        // 声明前和兄弟块之后的 Base 仍是成员类
+        Base a = new Base();
+        int s = a.outerOnly;
+        if (cond) {
+            class K { int left; }
+            s += new K().left;
+        } else {
+            class K { int right; }
+            s += new K().right;
+        }
+        {
+            class Base { int innerOnly; }
+            s += new Base().innerOnly;
+        }
+        Base b = new Base();
+        s += b.outerOnly;
+        class Base { int afterOnly; }
+        s += new Base().afterOnly;
+        return s;
+    }
+}
+"#,
+        );
+        assert!(errors.is_empty(), "{errors:#?}");
+    }
+
+    #[test]
     fn no_false_errors_from_type_name_lookup() {
         let errors = errors_in_all_files(
             r#"

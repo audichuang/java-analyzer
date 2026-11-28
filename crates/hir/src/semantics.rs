@@ -411,23 +411,85 @@ impl<'db> Semantics<'db> {
 
     /// 在 `node` 处解析类型名时使用的作用域。
     pub fn type_scope(&self, file: SourceFile, node: &SyntaxNode) -> TypeScope {
-        // 作用域只取决于最内层的方法 / 类体 / 类型声明：以它为键缓存
+        // 作用域的基准部分只取决于最内层的方法 / 类体 / 类型声明：以它为键缓存
         let anchor = node.ancestors().find(|a| {
             matches!(
                 a.kind(),
                 SyntaxKind::METHOD_DECL | SyntaxKind::CONSTRUCTOR_DECL | SyntaxKind::CLASS_BODY
             ) || ast::TypeDecl::can_cast(a.kind())
         });
-        let Some(anchor) = anchor else {
-            return self.compute_type_scope(file, node);
+        let mut scope = match anchor {
+            Some(anchor) => {
+                let key = (file, SyntaxNodePtr::new(&anchor));
+                let cached = self.cache.borrow().scopes.get(&key).copied();
+                match cached {
+                    Some(scope) => scope,
+                    None => {
+                        let scope = self.compute_type_scope(file, &anchor);
+                        self.cache.borrow_mut().scopes.insert(key, scope);
+                        scope
+                    }
+                }
+            }
+            None => self.compute_type_scope(file, node),
         };
-        let key = (file, SyntaxNodePtr::new(&anchor));
-        if let Some(scope) = self.cache.borrow().scopes.get(&key) {
-            return *scope;
+        if !scope.in_class_header && hir_def::file_has_local_classes(self.db, file) {
+            scope.local_scope = self.local_scope_at(file, node);
         }
-        let scope = self.compute_type_scope(file, &anchor);
-        self.cache.borrow_mut().scopes.insert(key, scope);
         scope
+    }
+
+    /// `node` 所在的当前体里，在它之前已经声明且作用域覆盖它的最近一个具名局部类
+    /// （`ItemTree::local_classes` 下标，JLS §6.3）。
+    fn local_scope_at(&self, file: SourceFile, node: &SyntaxNode) -> Option<u32> {
+        let mut child = node.clone();
+        while let Some(parent) = child.parent() {
+            match parent.kind() {
+                SyntaxKind::BLOCK | SyntaxKind::SWITCH_CASE => {
+                    let mut prev = child.prev_sibling();
+                    while let Some(sib) = prev {
+                        if let Some(decl) = ast::TypeDecl::cast(sib.clone()) {
+                            if let Some(idx) = self
+                                .local_class_of_decl(file, &decl)
+                                .and_then(|class| hir_def::local_class_scope_id(self.db, class))
+                            {
+                                return Some(idx);
+                            }
+                        }
+                        prev = sib.prev_sibling();
+                    }
+                }
+                SyntaxKind::CLASS_BODY => {
+                    let registered = parent
+                        .parent()
+                        .is_some_and(|p| ast::TypeDecl::can_cast(p.kind()))
+                        || self.anonymous_class_of_body(file, &parent).is_some();
+                    if registered {
+                        break;
+                    }
+                }
+                SyntaxKind::METHOD_DECL | SyntaxKind::CONSTRUCTOR_DECL => {
+                    // 未登记的匿名类（菱形等）的方法仍然共享外层体的作用域，继续往外找
+                    let in_unregistered_anon = parent.parent().is_some_and(|p| {
+                        p.kind() == SyntaxKind::CLASS_BODY
+                            && !p
+                                .parent()
+                                .is_some_and(|gp| ast::TypeDecl::can_cast(gp.kind()))
+                            && self.anonymous_class_of_body(file, &p).is_none()
+                    });
+                    if !in_unregistered_anon {
+                        break;
+                    }
+                }
+                SyntaxKind::FIELD_DECL
+                | SyntaxKind::INITIALIZER_BLOCK
+                | SyntaxKind::ENUM_CONSTANT => break,
+                kind if ast::TypeDecl::can_cast(kind) => break,
+                _ => {}
+            }
+            child = parent;
+        }
+        None
     }
 
     fn compute_type_scope(&self, file: SourceFile, node: &SyntaxNode) -> TypeScope {
