@@ -16,8 +16,8 @@
       "expected_failures": 0
     },
     "diagnostics": {
-      "passed": 77,
-      "total": 77,
+      "passed": 85,
+      "total": 85,
       "expected_failures": 0
     },
     "flow": {
@@ -101,7 +101,7 @@
       "expected_failures": 0
     }
   },
-  "javac_detected": 1056,
+  "javac_detected": 1060,
   "javac_errors": 1086,
   "javac_unchecked_detected": 760,
   "javac_unchecked_warnings": 809

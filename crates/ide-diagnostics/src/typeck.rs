@@ -321,6 +321,46 @@ fn static_context(
         };
         (inner && crate::hierarchy_is_resolved(db, class)).then_some(false)
     };
+    // shortcut: 解析器 local_class_in 不区分块作用域与声明顺序，同体同名局部类可能使父类型指错，保守跳过
+    let local_type_names = std::cell::OnceCell::new();
+    let has_shadowed_super = |class_body: &SyntaxNode| -> bool {
+        let names = local_type_names.get_or_init(|| {
+            node.descendants()
+                .filter(|n| n != node)
+                .filter_map(ast::TypeDecl::cast)
+                .filter(|decl| {
+                    !decl
+                        .syntax()
+                        .parent()
+                        .is_some_and(|p| p.kind() == SyntaxKind::CLASS_BODY)
+                })
+                .filter_map(|decl| decl.name())
+                .map(|n| n.text())
+                .collect::<rustc_hash::FxHashSet<_>>()
+        });
+        if names.is_empty() {
+            return false;
+        }
+        let Some(decl) = class_body.parent() else {
+            return false;
+        };
+        let is_simple_local = |ty: ast::Type| match ty {
+            ast::Type::ClassType(ct) if ct.qualifier().is_none() => {
+                ct.name_ref().is_some_and(|n| names.contains(&n.text()))
+            }
+            _ => false,
+        };
+        if let Some(new_expr) = ast::NewExpr::cast(decl.clone()) {
+            return new_expr.qualifier().is_none() && new_expr.ty().is_some_and(is_simple_local);
+        }
+        ast::TypeDecl::cast(decl).is_some_and(|td| {
+            td.extends_clause()
+                .into_iter()
+                .flat_map(|c| c.types())
+                .chain(td.implements_clause().into_iter().flat_map(|c| c.types()))
+                .any(is_simple_local)
+        })
+    };
     for this in node.descendants().filter(|n| {
         matches!(n.kind(), SyntaxKind::THIS_EXPR | SyntaxKind::SUPER_EXPR)
             // `Iface.super` 带限定符的形式不在这里判断
@@ -408,8 +448,28 @@ fn static_context(
         // 常量……），这里只认没有歧义的情形，拿不准就不报。`Some(true)`：这层类提供的就是
         // 解析到的实例成员；`Some(false)`：这层类没有这个名字的成员，继续往外找
         let decide = |class: ClassId| -> Option<bool> {
-            // 声明在这层类里的成员一定是它的成员（字段还会隐藏父类型里的同名字段）
+            // 声明在这层类里的成员一定是它的成员（字段还会隐藏父类型里的同名字段）。
+            // 方法在自身或祖先里可能另有同名的静态重载（如 lambda / 方法引用实参会选中静态重载），
+            // 有静态重载时拿不准，不报
             if picked.0 == class {
+                if is_field {
+                    return Some(true);
+                }
+                if !hierarchy_is_resolved(db, class) {
+                    return None;
+                }
+                let text = name.text().to_string();
+                let supers = hir::all_supers(db, class);
+                for c in std::iter::once(class).chain(supers.iter().copied()) {
+                    let data = class_data(db, c)?;
+                    let has_static = data.methods_named(&text).any(|(_, m)| {
+                        (c == class || m.flags.visibility() != Visibility::Private)
+                            && m.flags.is_static()
+                    });
+                    if has_static {
+                        return None;
+                    }
+                }
                 return Some(true);
             }
             if !hierarchy_is_resolved(db, class) {
@@ -421,7 +481,8 @@ fn static_context(
             let text = name.text().to_string();
             let mut members = Vec::new();
             let mut private_super_field = false;
-            for c in std::iter::once(class).chain(hir::all_supers(db, class)) {
+            let supers = hir::all_supers(db, class);
+            for c in std::iter::once(class).chain(supers.iter().copied()) {
                 let data = class_data(db, c)?;
                 let iface = data.is_interface();
                 let found: Vec<_> = if is_field {
@@ -462,6 +523,9 @@ fn static_context(
             unambiguous.then_some(true)
         };
         let supplies = |class_body: &SyntaxNode| {
+            if has_shadowed_super(class_body) {
+                return None;
+            }
             let class = sema.local_class_of_body(file, class_body)?;
             match decide(class)? {
                 true => Some(true),
