@@ -728,7 +728,12 @@ fn missing_implementation(
     if data.flags.is_abstract() {
         return;
     }
-    let missing = unimplemented_abstract_methods(db, class, &methods);
+    let missing =
+        unimplemented_abstract_methods(db, class, &hir::direct_supers(db, class), &methods);
+    report_missing(name, range, &missing, out);
+}
+
+fn report_missing(name: &str, range: TextRange, missing: &[String], out: &mut Vec<Diagnostic>) {
     let Some(first) = missing.first() else {
         return;
     };
@@ -745,6 +750,149 @@ fn missing_implementation(
             }
         ),
     ));
+}
+
+/// 菱形匿名类 `new S<>() { ... }`：没有登记成类，父类型取推断出来的 `new` 表达式的类型，
+/// 做 [`missing_implementation`] 和 [`override_checks`] 的检查。带构造器实参、类型实参推断
+/// 不完整或不在上界之内、类体里有泛型方法或形参类型说不准的方法时不报。
+fn diamond_anonymous_checks(
+    db: &dyn Db,
+    sema: &Semantics,
+    file: SourceFile,
+    new_expr: &ast::NewExpr,
+    body: &ast::ClassBody,
+    range: TextRange,
+    out: &mut Vec<Diagnostic>,
+) {
+    // 带构造器实参时推断只按实参定类型参数，不和目标类型合并（`Box<Number> b =
+    // new Box<>(5) {...}` 在 javac 里是 `Box<Number>`），不报
+    if new_expr.qualifier().is_some()
+        || new_expr
+            .arg_list()
+            .is_some_and(|list| list.args().next().is_some())
+    {
+        return;
+    }
+    let Some(sup_ty) = sema.type_of_expr(file, &ast::Expr::NewExpr(new_expr.clone())) else {
+        return;
+    };
+    let Ty::Class(sup, args) = &sup_ty else {
+        return;
+    };
+    let sup = *sup;
+    // 作实参时推断结果会被换成形参类型（`sink(new Child<>() {})` 得到 `Base<String>`），
+    // 不是 `new` 后面写的类就不报
+    let named = new_expr.ty().map(|ty| sema.resolve_type(file, &ty));
+    if !matches!(named, Some(Ty::Class(named, _)) if named == sup) {
+        return;
+    }
+    // 通配符目标（`Num<?>`）推出的是 `Object` 而不是上界：推断结果不在上界之内时不报
+    let subst = Subst::for_class(db, sup, args);
+    let out_of_bounds = args.iter().enumerate().any(|(idx, arg)| {
+        let param = hir::TypeParamId {
+            owner: GenericOwner::Class(sup),
+            idx: idx as u32,
+        };
+        hir::type_param_bounds(db, param).iter().any(|bound| {
+            let bound = bound.subst(&subst);
+            !bound.contains_unknown() && !is_subtype(db, arg, &bound)
+        })
+    });
+    if args.is_empty()
+        || args.iter().any(|arg| {
+            arg.contains_unknown() || matches!(arg, Ty::Wildcard(_) | Ty::Intersection(_))
+        })
+        || out_of_bounds
+        || uses_lombok(db, sup)
+        || !hierarchy_is_resolved(db, sup)
+    {
+        return;
+    }
+    let Some(from) = sema.type_scope(file, new_expr.syntax()).class else {
+        return;
+    };
+    let Some(from_data) = class_header(db, from) else {
+        return;
+    };
+    let mut own = Vec::new();
+    let mut name_ranges = Vec::new();
+    for member in body.members() {
+        let ast::Member::MethodDecl(method) = member else {
+            continue;
+        };
+        let modifiers = method.modifier_list();
+        let has = |kind| modifiers.as_ref().is_some_and(|list| list.has(kind));
+        let mut flags = Modifiers::default();
+        for (kind, flag) in [
+            (SyntaxKind::PUBLIC_KW, Modifiers::PUBLIC),
+            (SyntaxKind::PROTECTED_KW, Modifiers::PROTECTED),
+            (SyntaxKind::PRIVATE_KW, Modifiers::PRIVATE),
+            (SyntaxKind::STATIC_KW, Modifiers::STATIC),
+            (SyntaxKind::FINAL_KW, Modifiers::FINAL),
+            (SyntaxKind::ABSTRACT_KW, Modifiers::ABSTRACT),
+        ] {
+            if has(kind) {
+                flags.insert(flag);
+            }
+        }
+        let (Some(name), Some(params), Some(ret)) =
+            (method.name(), method.param_list(), method.return_type())
+        else {
+            return;
+        };
+        if method.type_param_list().is_some() || flags.is_abstract() || method.extra_dims() > 0 {
+            return;
+        }
+        let mut param_tys = Vec::new();
+        for param in params.params() {
+            let Some(ty) = param.ty() else {
+                return;
+            };
+            let mut ty = sema.resolve_type(file, &ty);
+            for _ in 0..param.extra_dims() + usize::from(param.is_varargs()) {
+                ty = Ty::array(ty);
+            }
+            if ty.contains_unknown() {
+                return;
+            }
+            param_tys.push(ty);
+        }
+        name_ranges.push(name.syntax().text_range());
+        own.push(InheritedMethod {
+            owner: from,
+            owner_is_interface: false,
+            name: name.text(),
+            flags,
+            keys: param_tys
+                .iter()
+                .map(|ty| erased_param_key(db, ty))
+                .collect(),
+            params: param_tys,
+            ret: sema.resolve_type(file, &ret),
+        });
+    }
+    let raw = raw_inherited_classes(db, sup);
+    let Some(inherited) = methods_of_super_tys(db, &sup_ty, &raw) else {
+        return;
+    };
+    for (method, &name_range) in own.iter().zip(&name_ranges) {
+        let overriding = OverridingMethod {
+            name: &method.name,
+            flags: method.flags,
+            rank: method.rank(),
+            generic: None,
+            params: &method.params,
+            ret: &method.ret,
+            binary_name: &from_data.binary_name,
+        };
+        let supers = all_super_tys(db, &sup_ty).into_iter();
+        check_overrides(db, &overriding, supers, &raw, name_range, out);
+    }
+    // 类体自己的方法都不是抽象的，`owner` 只在抽象方法上用到
+    own.extend(inherited);
+    let name = format!("<anonymous {}>", sup_ty.display(db));
+    let missing = unimplemented_abstract_methods(db, from, &[sup], &own);
+    report_missing(&name, range, &missing, out);
 }
 
 /// 类自己和父类型里声明的一个方法，父类型的类型实参已经代换进去。
@@ -804,9 +952,18 @@ fn raw_inherited_classes(db: &dyn Db, class: ClassId) -> rustc_hash::FxHashSet<C
 /// 类和它所有父类型（广度优先，自己在最前）里声明的方法（不含构造器）。父类型解析不全、
 /// 用了 Lombok 时返回 `None`。
 fn inherited_methods(db: &dyn Db, class: ClassId) -> Option<Vec<InheritedMethod>> {
-    let mut res = Vec::new();
     let raw = raw_inherited_classes(db, class);
-    for ty in all_super_tys(db, &hir::this_ty(db, class)) {
+    methods_of_super_tys(db, &hir::this_ty(db, class), &raw)
+}
+
+/// `start` 和它所有父类型里声明的方法；`raw` 见 [`raw_inherited_classes`]。
+fn methods_of_super_tys(
+    db: &dyn Db,
+    start: &Ty,
+    raw: &rustc_hash::FxHashSet<ClassId>,
+) -> Option<Vec<InheritedMethod>> {
+    let mut res = Vec::new();
+    for ty in all_super_tys(db, start) {
         let Ty::Class(owner, args) = &ty else {
             continue;
         };
@@ -851,17 +1008,18 @@ fn erased_param_keys(db: &dyn Db, method: MethodId, subst: &Subst) -> Vec<Option
     method_sig(db, method)
         .params
         .iter()
-        .map(|param| {
-            let ty = param.subst(subst);
-            let mentions_class_param =
-                ty.mentions_params_where(&|p| matches!(p.owner, GenericOwner::Class(_)));
-            let erased = ty.erasure(db);
-            if mentions_class_param || ty.contains_unknown() || erased.contains_unknown() {
-                return None;
-            }
-            Some(erased.display_qualified(db))
-        })
+        .map(|param| erased_param_key(db, &param.subst(subst)))
         .collect()
+}
+
+fn erased_param_key(db: &dyn Db, ty: &Ty) -> Option<String> {
+    let mentions_class_param =
+        ty.mentions_params_where(&|p| matches!(p.owner, GenericOwner::Class(_)));
+    let erased = ty.erasure(db);
+    if mentions_class_param || ty.contains_unknown() || erased.contains_unknown() {
+        return None;
+    }
+    Some(erased.display_qualified(db))
 }
 
 fn erase_if(db: &dyn Db, ty: Ty, erase: bool) -> Ty {
@@ -880,14 +1038,16 @@ fn param_keys_match(a: &[Option<String>], b: &[Option<String>]) -> bool {
         })
 }
 
+/// `class` 是检查可访问性时所在的类，`direct_supers` 是被检查的类的直接父类型。
 fn unimplemented_abstract_methods(
     db: &dyn Db,
     class: ClassId,
+    direct_supers: &[ClassId],
     methods: &[InheritedMethod],
 ) -> Vec<String> {
     // 直接父类不是抽象类时，父类那条继承链上的抽象方法由父类负责（javac 也只在父类上报）。
     // 枚举常量的类体例外：枚举可以把抽象方法留给每个常量的类体实现
-    let settled_by_superclass: Vec<ClassId> = hir::direct_supers(db, class)
+    let settled_by_superclass: Vec<ClassId> = direct_supers
         .iter()
         .copied()
         .filter(|sup| {
@@ -1086,17 +1246,57 @@ fn override_checks(
     } else {
         visibility_rank(decl.flags.visibility())
     };
-    let own_generic = !decl.type_params.is_empty();
-    let raw = raw_inherited_classes(db, method.class);
+    let own = OverridingMethod {
+        name: &decl.name,
+        flags: decl.flags,
+        rank: own_rank,
+        generic: (!decl.type_params.is_empty()).then_some((method, decl.type_params.len())),
+        params: &sig.params,
+        ret: &sig.ret,
+        binary_name: &data.binary_name,
+    };
+    let supers = all_super_tys(db, &hir::this_ty(db, method.class))
+        .into_iter()
+        .filter(|ty| !matches!(ty, Ty::Class(owner, _) if *owner == method.class));
+    check_overrides(
+        db,
+        &own,
+        supers,
+        &raw_inherited_classes(db, method.class),
+        name_range,
+        out,
+    );
+}
 
-    for super_ty in all_super_tys(db, &hir::this_ty(db, method.class)) {
+/// 要检查覆写的方法。
+struct OverridingMethod<'a> {
+    name: &'a str,
+    flags: Modifiers,
+    /// 访问级别，见 [`visibility_rank`]
+    rank: u8,
+    /// 泛型方法：方法自己和它的类型参数个数
+    generic: Option<(MethodId, usize)>,
+    params: &'a [Ty],
+    ret: &'a Ty,
+    /// 所在类的二进制名，用来判断包私有方法是否被继承
+    binary_name: &'a str,
+}
+
+/// `own` 和父类型 `supers`（父类型的类型实参已经代换好）里被它覆写的方法之间的检查。
+fn check_overrides(
+    db: &dyn Db,
+    own: &OverridingMethod,
+    supers: impl Iterator<Item = Ty>,
+    raw: &rustc_hash::FxHashSet<ClassId>,
+    name_range: TextRange,
+    out: &mut Vec<Diagnostic>,
+) {
+    let own_generic = own.generic.is_some();
+    for super_ty in supers {
         let Ty::Class(owner, args) = &super_ty else {
             continue;
         };
         let owner = *owner;
-        if owner == method.class {
-            continue;
-        }
         let erase = raw.contains(&owner);
         let Some(owner_data) = class_data(db, owner) else {
             continue;
@@ -1104,14 +1304,17 @@ fn override_checks(
         let class_subst = Subst::for_class(db, owner, args);
         for (idx, candidate) in owner_data.methods.iter().enumerate() {
             if candidate.is_constructor
-                || candidate.name != decl.name
-                || candidate.params.len() != decl.params.len()
+                || candidate.name != own.name
+                || candidate.params.len() != own.params.len()
             {
                 continue;
             }
             // 泛型方法只和类型参数个数相同的泛型方法比较（类型参数按位置对应）；非泛型方法
             // 可以靠擦除覆写泛型方法
-            if own_generic && candidate.type_params.len() != decl.type_params.len() {
+            if own
+                .generic
+                .is_some_and(|(_, n)| candidate.type_params.len() != n)
+            {
                 continue;
             }
             let super_rank = if owner_data.is_interface() {
@@ -1129,7 +1332,7 @@ fn override_checks(
             // 私有方法不被继承；包私有的只在同一个包里才被继承
             let same_package = {
                 let package = |name: &str| name.rsplit_once('/').map(|(p, _)| p.to_owned());
-                package(&owner_data.binary_name) == package(&data.binary_name)
+                package(&owner_data.binary_name) == package(own.binary_name)
             };
             if super_rank == 0 || (super_rank == 1 && !same_package) {
                 continue;
@@ -1139,8 +1342,8 @@ fn override_checks(
                 idx: idx as u32,
             };
             let mut subst = class_subst.clone();
-            if own_generic {
-                for i in 0..decl.type_params.len() as u32 {
+            if let Some((method, n)) = own.generic {
+                for i in 0..n as u32 {
                     subst.set(
                         hir::TypeParamId {
                             owner: GenericOwner::Method(candidate_id),
@@ -1163,14 +1366,14 @@ fn override_checks(
                 continue;
             }
             // 签名相同，或者（非泛型的）覆写方法的签名等于被覆写方法签名的擦除
-            let exact = sig
+            let exact = own
                 .params
                 .iter()
                 .zip(&super_params)
                 .all(|(own, sup)| same_ty(db, own, sup));
             let by_erasure = !exact
                 && !own_generic
-                && sig.params.iter().zip(&super_params).all(|(own, sup)| {
+                && own.params.iter().zip(&super_params).all(|(own, sup)| {
                     let erased = sup.erasure(db);
                     !erased.contains_unknown() && same_ty(db, own, &erased)
                 });
@@ -1178,18 +1381,18 @@ fn override_checks(
                 continue;
             }
             let owner_name = &owner_data.name;
-            if candidate.flags.is_static() != decl.flags.is_static() {
-                let message = if decl.flags.is_static() {
+            if candidate.flags.is_static() != own.flags.is_static() {
+                let message = if own.flags.is_static() {
                     base_db::tr!(
                         "静态方法 `{}` 不能隐藏 `{owner_name}` 里的实例方法",
                         "Static method `{}` cannot hide the instance method in `{owner_name}`",
-                        decl.name
+                        own.name
                     )
                 } else {
                     base_db::tr!(
                         "实例方法 `{}` 不能覆写 `{owner_name}` 里的静态方法",
                         "Instance method `{}` cannot override the static method in `{owner_name}`",
-                        decl.name
+                        own.name
                     )
                 };
                 out.push(error(name_range, DiagnosticCode::InvalidOverride, message));
@@ -1202,32 +1405,32 @@ fn override_checks(
                     base_db::tr!(
                         "不能覆写 `{owner_name}` 里的 final 方法 `{}`",
                         "Cannot override final method `{}` in `{owner_name}`",
-                        decl.name
+                        own.name
                     ),
                 ));
                 return;
             }
-            if own_rank < super_rank {
+            if own.rank < super_rank {
                 out.push(error(
                     name_range,
                     DiagnosticCode::InvalidOverride,
                     base_db::tr!(
                         "覆写 `{owner_name}.{}` 时不能收窄访问级别",
                         "Cannot reduce the visibility when overriding `{owner_name}.{}`",
-                        decl.name
+                        own.name
                     ),
                 ));
                 return;
             }
             let super_ret = erase_if(db, super_sig.ret.subst(&subst), erase);
-            if !return_type_compatible(db, &sig.ret, &super_ret, exact) {
+            if !return_type_compatible(db, own.ret, &super_ret, exact) {
                 out.push(error(
                     name_range,
                     DiagnosticCode::InvalidOverride,
                     base_db::tr!(
                         "返回类型 `{}` 和被覆写的 `{owner_name}.{}` 的返回类型 `{}` 不兼容", "Return type `{}` is incompatible with overridden `{owner_name}.{}`, which returns `{}`",
-                        sig.ret.display(db),
-                        decl.name,
+                        own.ret.display(db),
+                        own.name,
                         super_ret.display(db)
                     ),
                 ));
@@ -2141,6 +2344,9 @@ fn declaration_checks(view: &View<'_>, out: &mut Vec<Diagnostic>) {
                     if let Some(class) = anonymous {
                         let name = Ty::class(class).display(db);
                         missing_implementation(db, class, &name, ty.syntax().text_range(), out);
+                    } else if let Some(body) = new_expr.body() {
+                        let range = ty.syntax().text_range();
+                        diamond_anonymous_checks(db, sema, file, &new_expr, &body, range, out);
                     }
                 }
             }
