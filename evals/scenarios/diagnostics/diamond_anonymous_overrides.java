@@ -3,6 +3,7 @@ import java.util.ArrayList;
 import java.util.Collections;
 import java.util.Comparator;
 import java.util.List;
+import java.util.function.Function;
 import java.util.function.Supplier;
 
 class Main {
@@ -101,6 +102,37 @@ class Main {
         Token get(String t) { return null; }
         void put(List<Token> tokens) {}
     };
+
+    abstract static class Feed<T> {
+        static class Token {}
+        Function<Token, Token> handler;
+        void take(Function<Token, Token> f) {}
+        abstract T get();
+    }
+
+    // 外层匿名类继承来的 `Feed.Token` 也会遮住 `Main.Token`
+    Feed<String> ok17 = new Feed<>() {
+        String get() {
+            handler = new Function<>() { public Token apply(Token t) { return t; } };
+            take(new Function<>() { public Token apply(Token t) { return t; } });
+            return "";
+        }
+    };
+    Feed<String> ok18 = new Feed<String>() {
+        String get() {
+            handler = new Function<>() { public Token apply(Token t) { return t; } };
+            return "";
+        }
+    };
+
+    void local() {
+        class Local extends Feed<String> {
+            String get() {
+                handler = new Function<>() { public Token apply(Token t) { return t; } };
+                return "";
+            }
+        }
+    }
 
     <T extends Comparable<T>> Comparator<T> ok6() {
         return new Comparator<>() {

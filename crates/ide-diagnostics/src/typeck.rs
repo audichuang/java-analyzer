@@ -773,6 +773,27 @@ fn diamond_anonymous_checks(
     {
         return;
     }
+    // 下面按外层具名类的作用域解析类型名，外层匿名类、局部类继承来的成员类型看不到：
+    // 只在 `new` 直接位于顶层或成员类的成员里时检查
+    let in_member_class = new_expr
+        .syntax()
+        .ancestors()
+        .skip_while(|n| n.kind() != SyntaxKind::CLASS_BODY)
+        .all(|n| {
+            matches!(
+                n.kind(),
+                SyntaxKind::CLASS_BODY
+                    | SyntaxKind::CLASS_DECL
+                    | SyntaxKind::INTERFACE_DECL
+                    | SyntaxKind::ENUM_DECL
+                    | SyntaxKind::RECORD_DECL
+                    | SyntaxKind::ANNOTATION_TYPE_DECL
+                    | SyntaxKind::COMPILATION_UNIT
+            )
+        });
+    if !in_member_class {
+        return;
+    }
     let Some(sup_ty) = sema.type_of_expr(file, &ast::Expr::NewExpr(new_expr.clone())) else {
         return;
     };
