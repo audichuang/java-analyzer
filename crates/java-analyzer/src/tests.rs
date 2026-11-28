@@ -513,6 +513,59 @@ fn incremental_edits_and_pushed_diagnostics() {
     client.shutdown();
 }
 
+/// 工程导入、索引都结束之后才打开一个和磁盘内容一致的文件：push 模型的客户端也要收到它的诊断，
+/// 并且只收到一次（不能等到第一次编辑）。
+#[test]
+fn unmodified_file_opened_after_import_gets_pushed_diagnostics() {
+    const BROKEN: &str = "package app;\n\npublic class Broken {\n    void f() { int x = ; }\n}\n";
+    let project = TempProject::new(&[
+        ("java-analyzer.toml", MANUAL_CONFIG),
+        ("src/app/Greeter.java", GREETER),
+        ("src/app/Main.java", MAIN),
+        ("src/app/Broken.java", BROKEN),
+    ]);
+    let mut client = Client::start(
+        &project.root,
+        json!({ "window": { "workDoneProgress": true } }),
+    );
+    client.wait_notification("$/progress", |params| {
+        params["token"] == "java-analyzer/index" && params["value"]["kind"] == "end"
+    });
+
+    let url = project.url("src/app/Broken.java");
+    client.open(&url, BROKEN);
+    let published = client.wait_notification("textDocument/publishDiagnostics", |params| {
+        params["uri"] == json!(url)
+    });
+    assert_eq!(published["version"], 1, "{published}");
+    assert!(
+        published["diagnostics"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|d| d["code"] == "syntax-error"),
+        "{published}"
+    );
+
+    // 来回一次请求之后，没有第二次推送排在后面
+    client.request_raw(
+        "textDocument/definition",
+        json!({
+            "textDocument": { "uri": project.url("src/app/Main.java") },
+            "position": position_of(MAIN, "Greeter greeter", 0, 1),
+        }),
+    );
+    assert!(
+        !client
+            .notifications
+            .iter()
+            .any(|n| n.method == "textDocument/publishDiagnostics" && n.params["uri"] == json!(url)),
+        "{:?}",
+        client.notifications
+    );
+    client.shutdown();
+}
+
 #[test]
 fn pull_diagnostics_and_semantic_token_delta() {
     let project = manual_project();

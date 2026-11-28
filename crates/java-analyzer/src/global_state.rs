@@ -36,6 +36,9 @@ pub enum Task {
     Diagnostics {
         url: Url,
         version: Option<i32>,
+        /// 排任务时这个文件的打开世代：关闭又重新打开后，客户端可能从同一个版本号重新计数，
+        /// 只比版本分不出是不是上一次打开时排的任务
+        epoch: u64,
         diagnostics: Vec<lsp_types::Diagnostic>,
     },
     ProjectLoaded(Box<ProjectLoad>),
@@ -159,6 +162,11 @@ pub struct GlobalState {
     build_files: Vec<PathBuf>,
     /// 编辑器里打开着的文件及其版本号
     open_files: FxHashMap<FileId, i32>,
+    /// 打开着的文件是第几次打开的（每次 `didOpen` 递增）
+    open_epochs: FxHashMap<FileId, u64>,
+    last_epoch: u64,
+    /// 这一轮事件里刚打开的文件：内容和已加载的一致时没有文件变更，要单独为它们推送诊断
+    just_opened: Vec<FileId>,
     loading: bool,
     reload_requested: bool,
     priming: bool,
@@ -196,6 +204,9 @@ impl GlobalState {
             source_encodings: vfs::SourceEncodings::default(),
             build_files: Vec::new(),
             open_files: FxHashMap::default(),
+            open_epochs: FxHashMap::default(),
+            last_epoch: 0,
+            just_opened: Vec::new(),
             loading: false,
             reload_requested: false,
             priming: false,
@@ -571,6 +582,9 @@ impl GlobalState {
                     .vfs_mut()
                     .set_overlay(&path, Some(p.text_document.text));
                 self.open_files.insert(file_id, p.text_document.version);
+                self.last_epoch += 1;
+                self.open_epochs.insert(file_id, self.last_epoch);
+                self.just_opened.push(file_id);
                 self.signatures
                     .write()
                     .unwrap_or_else(|e| e.into_inner())
@@ -646,6 +660,7 @@ impl GlobalState {
                 };
                 let file_id = self.vfs_mut().set_overlay(&path, None);
                 self.open_files.remove(&file_id);
+                self.open_epochs.remove(&file_id);
                 self.signatures
                     .write()
                     .unwrap_or_else(|e| e.into_inner())
@@ -883,8 +898,18 @@ impl GlobalState {
     }
 
     fn process_changes(&mut self) {
+        let opened = std::mem::take(&mut self.just_opened);
         let (files, resources) = self.take_file_changes();
         if files.is_empty() && resources.is_none() {
+            // 打开的文件和已加载的内容一致：数据库已是最新，不会有人为它推送。
+            // 导入期间不推：导入结束的 `refresh_client` 会推
+            if !self.loading {
+                let opened: Vec<(FileId, i32)> = opened
+                    .into_iter()
+                    .filter_map(|id| Some((id, *self.open_files.get(&id)?)))
+                    .collect();
+                self.push_diagnostics_of(opened);
+            }
             return;
         }
         self.host.apply_change(Change {
@@ -897,13 +922,18 @@ impl GlobalState {
 
     /// push 模型：为所有打开的文件重新计算诊断。
     fn push_diagnostics(&mut self) {
+        let open: Vec<(FileId, i32)> = self.open_files.iter().map(|(id, v)| (*id, *v)).collect();
+        self.push_diagnostics_of(open);
+    }
+
+    fn push_diagnostics_of(&mut self, files: Vec<(FileId, i32)>) {
         if self.config.pull_diagnostics {
             return;
         }
-        let open: Vec<(FileId, i32)> = self.open_files.iter().map(|(id, v)| (*id, *v)).collect();
-        for (file_id, version) in open {
+        for (file_id, version) in files {
             let snap = self.snapshot();
             let tx = self.task_tx.clone();
+            let epoch = self.open_epochs.get(&file_id).copied().unwrap_or(0);
             self.pool.spawn(Tier::Normal, move || {
                 // 被取消时什么都不发：打断它的那次编辑会触发下一轮
                 if let Ok(Some((url, diagnostics))) = handlers::compute_diagnostics(&snap, file_id)
@@ -911,6 +941,7 @@ impl GlobalState {
                     let _ = tx.send(Task::Diagnostics {
                         url,
                         version: Some(version),
+                        epoch,
                         diagnostics,
                     });
                 }
@@ -1194,14 +1225,16 @@ impl GlobalState {
             Task::Diagnostics {
                 url,
                 version,
+                epoch,
                 diagnostics,
             } => {
-                // 过期的结果（文件在计算期间又被改了）直接丢弃
-                let current = proto::url_to_path(&url)
+                // 过期的结果（文件在计算期间又被改了，或者关闭后重新打开了）直接丢弃
+                let id = proto::url_to_path(&url)
                     .ok()
-                    .and_then(|path| self.vfs.read().ok()?.file_id(&path))
-                    .and_then(|id| self.open_files.get(&id).copied());
-                if version.is_some() && current != version {
+                    .and_then(|path| self.vfs.read().ok()?.file_id(&path));
+                let current = id.and_then(|id| self.open_files.get(&id).copied());
+                let current_epoch = id.and_then(|id| self.open_epochs.get(&id).copied());
+                if version.is_some() && (current != version || current_epoch != Some(epoch)) {
                     return;
                 }
                 self.notify::<lsp_types::notification::PublishDiagnostics>(
@@ -1330,5 +1363,78 @@ impl Dispatcher<'_> {
                 ),
             ));
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn notification<N: lsp_types::notification::Notification>(params: N::Params) -> Notification {
+        Notification::new(N::METHOD.to_owned(), params)
+    }
+
+    fn published(receiver: &crossbeam_channel::Receiver<Message>) -> Vec<(Option<i32>, usize)> {
+        receiver
+            .try_iter()
+            .filter_map(|message| match message {
+                Message::Notification(n) if n.method == "textDocument/publishDiagnostics" => {
+                    let params: lsp_types::PublishDiagnosticsParams =
+                        serde_json::from_value(n.params).unwrap();
+                    Some((params.version, params.diagnostics.len()))
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// 关闭又重新打开同一个文件（客户端从 version 1 重新计数）：上一次打开时排的诊断结果
+    /// 晚到，不能当成新 buffer 的结果发出去。
+    #[test]
+    fn diagnostics_of_a_closed_buffer_are_dropped_after_reopening() {
+        let (sender, receiver) = crossbeam_channel::unbounded();
+        let config = Config::new(&Default::default(), &serde_json::json!({}), None);
+        let mut state = GlobalState::new(sender, config, Vec::new());
+        let url =
+            Url::from_file_path(std::env::temp_dir().join("ja-stale-diagnostics/A.java")).unwrap();
+        let open = |state: &mut GlobalState, text: &str| {
+            state.on_notification(
+                notification::<lsp_types::notification::DidOpenTextDocument>(
+                    lsp_types::DidOpenTextDocumentParams {
+                        text_document: lsp_types::TextDocumentItem::new(
+                            url.clone(),
+                            "java".to_owned(),
+                            1,
+                            text.to_owned(),
+                        ),
+                    },
+                ),
+            );
+        };
+        let task = |epoch: u64| Task::Diagnostics {
+            url: url.clone(),
+            version: Some(1),
+            epoch,
+            diagnostics: vec![lsp_types::Diagnostic::default()],
+        };
+
+        open(&mut state, "class A { int f() { return unknownA; } }");
+        let first_epoch = state.last_epoch;
+        state.on_notification(
+            notification::<lsp_types::notification::DidCloseTextDocument>(
+                lsp_types::DidCloseTextDocumentParams {
+                    text_document: lsp_types::TextDocumentIdentifier::new(url.clone()),
+                },
+            ),
+        );
+        open(&mut state, "class A { int f() { return 42; } }");
+        receiver.try_iter().for_each(drop);
+
+        // 第一次打开时排的任务这时才送到
+        state.on_task(task(first_epoch));
+        assert_eq!(published(&receiver), []);
+        // 对照：第二次打开时排的任务照常发出
+        state.on_task(task(state.last_epoch));
+        assert_eq!(published(&receiver), [(Some(1), 1)]);
     }
 }
