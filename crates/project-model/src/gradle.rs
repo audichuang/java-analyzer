@@ -547,47 +547,70 @@ enum TestOutput {
 }
 
 /// 工程里按测试代码处理的源码集（下标）：名字里带 test 的（如 `test`、`testFixtures`），
-/// 以及 `main` 之外、编译 classpath 里包含它们输出目录的源码集（如 `jmh`）。
+/// 以及 `main` 之外、编译 classpath 里直接或间接包含它们独有输出目录的源码集（如 `jmh`、
+/// 依赖 `bench` 的 `perf`）。仍归主代码的源码集共用的输出目录不算测试证据。
 fn test_source_sets(project: &GradleProject) -> FxHashSet<usize> {
     let sets = &project.source_sets;
-    let by_name: FxHashSet<usize> = (0..sets.len())
+    let mut found: FxHashSet<usize> = (0..sets.len())
         .filter(|&i| sets[i].name.to_lowercase().contains("test"))
         .collect();
-    let test_outputs: Vec<&PathBuf> = by_name.iter().flat_map(|&i| &sets[i].output_dirs).collect();
-    let mut found = by_name;
-    for (i, set) in sets.iter().enumerate() {
-        if set.name != "main"
-            && !found.contains(&i)
-            && set
-                .classpath
-                .iter()
-                .any(|entry| test_outputs.contains(&entry))
-        {
-            found.insert(i);
+    loop {
+        let non_test_outputs: FxHashSet<&Path> = (0..sets.len())
+            .filter(|i| !found.contains(i))
+            .flat_map(|i| sets[i].output_dirs.iter().map(PathBuf::as_path))
+            .collect();
+        let test_outputs: FxHashSet<&Path> = found
+            .iter()
+            .flat_map(|&i| sets[i].output_dirs.iter().map(PathBuf::as_path))
+            .filter(|dir| !non_test_outputs.contains(dir))
+            .collect();
+        let newly_found: Vec<usize> = (0..sets.len())
+            .filter(|&i| sets[i].name != "main" && !found.contains(&i))
+            .filter(|&i| {
+                sets[i]
+                    .classpath
+                    .iter()
+                    .any(|entry| test_outputs.contains(entry.as_path()))
+            })
+            .collect();
+        if newly_found.is_empty() {
+            return found;
         }
+        found.extend(newly_found);
     }
-    found
 }
 
 /// classpath 里指向工程 `project` 产物的条目是不是它的测试代码：测试类源码集
-/// （见 [`test_source_sets`]）的输出目录是；名字里带 test 的 jar 可能是。
+/// （见 [`test_source_sets`]）的输出目录是；名字里带 test 的 jar，或者工程里有名字不带
+/// test 但被归为测试代码的源码集时打包出的 jar，可能是。
 fn test_output(project: &GradleProject, test_sets: &FxHashSet<usize>, entry: &Path) -> TestOutput {
-    if let Some(i) = project
-        .source_sets
-        .iter()
-        .position(|set| set.output_dirs.iter().any(|d| d == entry))
-    {
-        return if test_sets.contains(&i) {
-            TestOutput::Yes
-        } else {
-            TestOutput::No
-        };
+    let mut in_main = false;
+    let mut in_test = false;
+    for (i, set) in project.source_sets.iter().enumerate() {
+        if set.output_dirs.iter().any(|d| d == entry) {
+            if test_sets.contains(&i) {
+                in_test = true;
+            } else {
+                in_main = true;
+            }
+        }
     }
-    let test_jar = entry.extension().is_some_and(|ext| ext == "jar")
+    match (in_main, in_test) {
+        (true, true) => return TestOutput::Maybe,
+        (false, true) => return TestOutput::Yes,
+        (true, false) => return TestOutput::No,
+        (false, false) => {}
+    }
+    let is_jar = entry.extension().is_some_and(|ext| ext == "jar");
+    let test_jar = is_jar
         && entry
             .file_stem()
             .is_some_and(|stem| stem.to_string_lossy().to_lowercase().contains("test"));
-    if test_jar {
+    let has_reclassified_test_set = is_jar
+        && test_sets
+            .iter()
+            .any(|&i| !project.source_sets[i].name.to_lowercase().contains("test"));
+    if test_jar || has_reclassified_test_set {
         TestOutput::Maybe
     } else {
         TestOutput::No
@@ -622,24 +645,36 @@ fn convert(projects: Vec<GradleProject>) -> GradleImport {
                 SourceRootKind::Main
             };
             for dir in &set.output_dirs {
-                if !output_dirs.iter().any(|d| &d.path == dir) {
-                    output_dirs.push(SourceRoot {
+                // 共用输出目录时只要有主代码源码集产出到那里就保持 Main
+                match output_dirs.iter_mut().find(|d| &d.path == dir) {
+                    Some(existing) if kind == SourceRootKind::Main => existing.kind = kind,
+                    Some(_) => {}
+                    None => output_dirs.push(SourceRoot {
                         path: dir.clone(),
                         kind,
-                    });
+                    }),
                 }
             }
             for dir in &set.src_dirs {
                 if dir.is_dir() {
-                    let generated = dir.starts_with(&project.build_dir);
-                    source_roots.push(SourceRoot {
-                        path: dir.clone(),
-                        kind: if generated {
-                            SourceRootKind::Generated
-                        } else {
-                            kind
-                        },
-                    });
+                    let kind = if dir.starts_with(&project.build_dir) {
+                        SourceRootKind::Generated
+                    } else {
+                        kind
+                    };
+                    // 几个源码集共用同一个目录时（如排在 main 前面的 bench 与 main 共用目录），
+                    // 只要有主代码源码集在编译它就保持 Main
+                    match source_roots
+                        .iter_mut()
+                        .find(|r: &&mut SourceRoot| &r.path == dir)
+                    {
+                        Some(existing) if kind == SourceRootKind::Main => existing.kind = kind,
+                        Some(_) => {}
+                        None => source_roots.push(SourceRoot {
+                            path: dir.clone(),
+                            kind,
+                        }),
+                    }
                 }
             }
             let scope = if is_test { Scope::Test } else { Scope::Compile };
@@ -1040,6 +1075,170 @@ mod tests {
             [test, fixtures, jmh, bench, main, java9, javapoet]
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 链式依赖：`perf` 依赖 `bench`，`bench` 依赖 `test`（即使 `perf` 排在前面），
+    /// 两者都要算测试代码，否则 `perf` 看不到 `bench` 里的类。
+    #[test]
+    fn transitive_test_output_dependency_counts_as_test() {
+        let dir = std::env::temp_dir().join(format!("ja-gradle-trans-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let touch = |relative: &str| crate::runtime::tests::touch(&dir, relative);
+        let [main, test, bench, perf] =
+            ["main", "test", "bench", "perf"].map(|s| touch(&format!("build/classes/java/{s}/")));
+        let [main_src, test_src, bench_src, perf_src] =
+            ["main", "test", "bench", "perf"].map(|s| touch(&format!("src/{s}/java/")));
+        let json = serde_json::json!([
+            {"name": "app", "dir": dir, "buildDir": dir.join("build"), "sourceSets": [
+                {"name": "perf", "srcDirs": [perf_src], "outputDirs": [perf],
+                 "classpath": [main, bench]},
+                {"name": "bench", "srcDirs": [bench_src], "outputDirs": [bench],
+                 "classpath": [main, test]},
+                {"name": "main", "srcDirs": [main_src], "outputDirs": [main], "classpath": []},
+                {"name": "test", "srcDirs": [test_src], "outputDirs": [test],
+                 "classpath": [main]}]}
+        ]);
+        let import = convert(serde_json::from_value(json).unwrap());
+        let graph = base_db::ProjectGraph {
+            modules: import.modules,
+            libraries: import.libraries,
+            jdk: None,
+        };
+        assert_eq!(
+            graph
+                .source_root_of(&bench_src.join("app/Bench.java"))
+                .unwrap()
+                .1
+                .kind,
+            SourceRootKind::Test
+        );
+        assert_eq!(
+            graph
+                .source_root_of(&perf_src.join("app/Perf.java"))
+                .unwrap()
+                .1
+                .kind,
+            SourceRootKind::Test
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// `bench`（排在 `main` 前面，因依赖 `test` 被归为测试代码）和 `main` 共用 `src/shared/java`：
+    /// 共用目录必须保持 `Main`，否则 `main` 看不到自己编译的类。
+    #[test]
+    fn shared_source_dir_with_reclassified_test_set_stays_main() {
+        let dir = std::env::temp_dir().join(format!("ja-gradle-shsrc-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let touch = |relative: &str| crate::runtime::tests::touch(&dir, relative);
+        let [main, test, bench] =
+            ["main", "test", "bench"].map(|s| touch(&format!("build/classes/java/{s}/")));
+        let [main_src, test_src, bench_src, shared_src] =
+            ["main", "test", "bench", "shared"].map(|s| touch(&format!("src/{s}/java/")));
+        let json = serde_json::json!([
+            {"name": "app", "dir": dir, "buildDir": dir.join("build"), "sourceSets": [
+                {"name": "bench", "srcDirs": [bench_src, shared_src], "outputDirs": [bench],
+                 "classpath": [main, test]},
+                {"name": "main", "srcDirs": [main_src, shared_src], "outputDirs": [main],
+                 "classpath": []},
+                {"name": "test", "srcDirs": [test_src], "outputDirs": [test],
+                 "classpath": [main]}]}
+        ]);
+        let import = convert(serde_json::from_value(json).unwrap());
+        let graph = base_db::ProjectGraph {
+            modules: import.modules,
+            libraries: import.libraries,
+            jdk: None,
+        };
+        assert_eq!(
+            graph
+                .source_root_of(&shared_src.join("app/Shared.java"))
+                .unwrap()
+                .1
+                .kind,
+            SourceRootKind::Main
+        );
+        assert_eq!(
+            graph
+                .source_root_of(&bench_src.join("app/Bench.java"))
+                .unwrap()
+                .1
+                .kind,
+            SourceRootKind::Test
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// `test.output.classesDirs.from(main.output.classesDirs)` 让 `test` 和 `main` 共用输出目录：
+    /// 这个共用目录不算测试证据，只依赖 `main` 输出的 `extra` 仍保持主代码并留在主运行类路径里。
+    #[test]
+    fn shared_output_dir_with_main_does_not_mark_consumers_as_test() {
+        let dir = std::env::temp_dir().join(format!("ja-gradle-shout-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let touch = |relative: &str| crate::runtime::tests::touch(&dir, relative);
+        let [main, test, extra] =
+            ["main", "test", "extra"].map(|s| touch(&format!("build/classes/java/{s}/")));
+        let [main_src, test_src, extra_src] =
+            ["main", "test", "extra"].map(|s| touch(&format!("src/{s}/java/")));
+        let json = serde_json::json!([
+            {"name": "app", "dir": dir, "buildDir": dir.join("build"), "sourceSets": [
+                {"name": "extra", "srcDirs": [extra_src], "outputDirs": [extra],
+                 "classpath": [main]},
+                {"name": "test", "srcDirs": [test_src], "outputDirs": [test, main],
+                 "classpath": [main]},
+                {"name": "main", "srcDirs": [main_src], "outputDirs": [main], "classpath": []}]}
+        ]);
+        let import = convert(serde_json::from_value(json).unwrap());
+        let graph = base_db::ProjectGraph {
+            modules: import.modules,
+            libraries: import.libraries,
+            jdk: None,
+        };
+        assert_eq!(
+            graph
+                .source_root_of(&extra_src.join("app/Extra.java"))
+                .unwrap()
+                .1
+                .kind,
+            SourceRootKind::Main
+        );
+        let runtime = crate::runtime_class_path(&graph, ModuleId(0), false);
+        assert_eq!(runtime.output_dirs, [extra, main]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 跨工程依赖打包了新归为测试代码的自定义源码集的 jar（文件名不带 test，如 `lib-bench.jar`）：
+    /// 同时保留 `Module` 和 `ModuleTests`，让消费方仍能解析 `Bench`；没有此类源码集的工程照旧只给 `Module`。
+    #[test]
+    fn cross_project_jar_from_project_with_reclassified_test_set_keeps_both_targets() {
+        let json = r#"[
+            {"name":"consumer","dir":"/w/consumer","buildDir":"/w/consumer/build","sourceSets":[
+                {"name":"main","srcDirs":[],"classpath":[
+                    "/w/lib/build/libs/lib-bench.jar",
+                    "/w/plain/build/libs/plain.jar"],
+                 "outputDirs":["/w/consumer/build/classes/java/main"]}]},
+            {"name":"lib","dir":"/w/lib","buildDir":"/w/lib/build","sourceSets":[
+                {"name":"main","srcDirs":[],"classpath":[],"outputDirs":["/w/lib/build/classes/java/main"]},
+                {"name":"test","srcDirs":[],"classpath":["/w/lib/build/classes/java/main"],
+                 "outputDirs":["/w/lib/build/classes/java/test"]},
+                {"name":"bench","srcDirs":[],"classpath":[
+                    "/w/lib/build/classes/java/main",
+                    "/w/lib/build/classes/java/test"],
+                 "outputDirs":["/w/lib/build/classes/java/bench"]}]},
+            {"name":"plain","dir":"/w/plain","buildDir":"/w/plain/build","sourceSets":[
+                {"name":"main","srcDirs":[],"classpath":[],"outputDirs":["/w/plain/build/classes/java/main"]},
+                {"name":"test","srcDirs":[],"classpath":["/w/plain/build/classes/java/main"],
+                 "outputDirs":["/w/plain/build/classes/java/test"]}]}
+        ]"#;
+        let import = convert(serde_json::from_str(json).unwrap());
+        let dep = |target, scope| Dependency { target, scope };
+        assert_eq!(
+            import.modules[0].dependencies,
+            vec![
+                dep(DependencyTarget::Module(ModuleId(1)), Scope::Compile),
+                dep(DependencyTarget::ModuleTests(ModuleId(1)), Scope::Compile),
+                dep(DependencyTarget::Module(ModuleId(2)), Scope::Compile),
+            ]
+        );
     }
 
     /// 组合构建里的模块：运行 / 测试类路径跨构建取依赖模块的输出目录和 jar。
