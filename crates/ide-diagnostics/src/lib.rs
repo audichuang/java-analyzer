@@ -2864,13 +2864,26 @@ class H<K, V> {
     static <K1 extends String> void str(Consumer<? super K1> c) {}
     static void w(Consumer<? extends String> c) { str(c); }
 }
+
+class Constrained {
+    static <K1> void second(Consumer<? super K1> c, K1 k) {}
+    static void sc(Consumer<?> c) { second(c, null); }
+    static <K1> void spread(Consumer<? super K1> c, K1... ks) {}
+    static void sp(Consumer<?> c) { spread(c); }
+    static <K1 extends V1, V1> void dep(Consumer<? super K1> c) {}
+    static void dp(Consumer<?> c) { dep(c); }
+    static <T> void copy(java.util.List<? super T> dest, java.util.List<? extends T> src) {}
+    static <T> java.util.List<T> empty() { return null; }
+    static void cp(java.util.List<?> d) { copy(d, empty()); }
+}
 "#,
         );
         assert!(diags.is_empty(), "{diags:?}");
     }
 
-    /// 上一条的反面，javac 都拒绝：显式写出了类型实参；捕获变量确定不满足 `K1` 代换后的声明上界；
-    /// `K1` 还出现在别的形参或同一个形参的别处，或者上界提到别的类型变量，由别的约束固定。
+    /// 上一条的反面，javac 都拒绝：显式写出了类型实参；捕获变量确定不满足 `K1` 代换后的声明上界。
+    /// `K1` 还出现在别处或上界提到别的类型变量时（`copy(d, s)`、`second(c, "s")`、`twice`、`sib`）
+    /// javac 也拒绝，但同样的形状换个实参就通过（见上一条的 `Constrained`），不报。
     #[test]
     fn capture_does_not_satisfy_a_super_bound_on_a_constrained_type_variable() {
         let diags = check(
@@ -2914,10 +2927,6 @@ class G<K> {
                 (DiagnosticCode::ArgumentMismatch, "f".to_owned()),
                 (DiagnosticCode::ArgumentMismatch, "str".to_owned()),
                 (DiagnosticCode::ArgumentMismatch, "box".to_owned()),
-                (DiagnosticCode::ArgumentMismatch, "copy".to_owned()),
-                (DiagnosticCode::ArgumentMismatch, "second".to_owned()),
-                (DiagnosticCode::ArgumentMismatch, "twice".to_owned()),
-                (DiagnosticCode::ArgumentMismatch, "sib".to_owned()),
             ],
         );
     }

@@ -328,7 +328,7 @@ impl<'a> Incompatibility<'a> {
     }
 
     /// 被调用方法的类型变量由这一个实参推断：`inferred` 对这样的变量给出代换后的声明上界，
-    /// 别的变量给 `None`。只影响捕获变量对 `? super K1` 的判断。
+    /// 拿不准的给空表（不下结论），已经固定的变量给 `None`。只影响捕获变量对 `? super K1` 的判断。
     pub fn with_inferred(
         mut self,
         inferred: &'a dyn Fn(hir_def::TypeParamId) -> Option<Vec<Ty>>,

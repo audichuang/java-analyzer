@@ -2309,7 +2309,8 @@ impl InferCtx<'_> {
             .is_some_and(|call| call.type_arg_list().is_some());
         // 方法的类型变量没有显式写出、在所有形参里只出现一次时只由那个实参推断，给出它代换后
         // 不提到方法自己类型变量的声明上界（见 `Incompatibility::with_inferred`）。出现在别处时
-        // 别的约束可能把它固定成具体类型（`copy(List<? super T>, List<? extends T>)`），不放宽
+        // 由所有约束一起决定（`copy(List<? super T>, List<? extends T>)` 收 `List<String>` 时
+        // javac 拒绝，收 `emptyList()` 时接受），给空表不下结论
         let inferred = |param: hir_def::TypeParamId| -> Option<Vec<Ty>> {
             if explicit || param.owner != owner {
                 return None;
@@ -2325,14 +2326,14 @@ impl InferCtx<'_> {
                 .iter()
                 .map(|b| b.subst(&candidate.subst))
                 .collect();
-            // 上界提到别的方法类型变量（`<K1 extends V1, V1 extends String>`）时 `K1` 受 `V1` 的
-            // 约束，不放宽；只提到自己（`K1 extends Comparable<K1>`）的上界不拿来判断
+            // 上界提到别的方法类型变量（`<K1 extends V1, V1>`）时 `K1` 也受 `V1` 的约束，同上；
+            // 只提到自己（`K1 extends Comparable<K1>`）的上界不拿来判断
             if count.get() != 1
                 || bounds
                     .iter()
                     .any(|b| b.mentions_params_where(&|p| p.owner == owner && p != param))
             {
-                return None;
+                return Some(Vec::new());
             }
             Some(
                 bounds
