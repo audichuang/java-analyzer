@@ -267,21 +267,19 @@ fn static_context(
     result: &InferenceResult,
     out: &mut Vec<Diagnostic>,
 ) {
-    let is_static = match body {
-        BodyId::Method(method) => {
-            method_flags(db, method).is_some_and(|(flags, ctor)| flags.is_static() && !ctor)
-        }
-        BodyId::Field(field) => field_flags(db, field).is_some_and(|f| f.is_static()),
-        BodyId::Initializer { .. } => node
-            .children_with_tokens()
-            .any(|e| e.kind() == SyntaxKind::STATIC_KW),
-    };
     let has_static = |n: &SyntaxNode| {
         n.children_with_tokens()
             .any(|e| e.kind() == SyntaxKind::STATIC_KW)
             || n.children()
                 .find_map(ast::ModifierList::cast)
                 .is_some_and(|list| list.has(SyntaxKind::STATIC_KW))
+    };
+    let is_static = match body {
+        BodyId::Method(method) => {
+            method_flags(db, method).is_some_and(|(flags, ctor)| flags.is_static() && !ctor)
+        }
+        BodyId::Field(field) => field_flags(db, field).is_some_and(|f| f.is_static()),
+        BodyId::Initializer { .. } => has_static(node),
     };
     // `supplies` 判断一层局部类 / 匿名类的类体是不是提供实例的类；`None` 表示拿不准，不报
     let static_before = |from: &SyntaxNode, supplies: &dyn Fn(&SyntaxNode) -> Option<bool>| {

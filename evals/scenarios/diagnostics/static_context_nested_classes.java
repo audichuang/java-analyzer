@@ -6,6 +6,23 @@ public class Outer {
     int get() { return count; }
     static int sget() { return total; }
 
+    static {
+        System.out.println(/*@b*/count);
+        Object self = /*@h*/this;
+        Runnable r = new Runnable() {
+            public void run() { /*@a*/count++; }
+        };
+    }
+
+    {
+        count++;
+    }
+
+    static {
+        int local = 1;
+        total += local;
+    }
+
     static Runnable anon() {
         return new Runnable() {
             public void run() { System.out.println(/*@f*/count + /*@m*/get()); }
@@ -114,4 +131,7 @@ public class Outer {
 //? diag static-context l
 //? diag static-context s
 //? diag static-context t
+//? diag static-context b
+//? diag static-context h
+//? diag static-context a
 //? diag exact
