@@ -2321,13 +2321,25 @@ impl InferCtx<'_> {
                     false
                 });
             }
-            (count.get() == 1).then(|| {
-                crate::lower::type_param_bounds(db, param)
+            let bounds: Vec<Ty> = crate::lower::type_param_bounds(db, param)
+                .iter()
+                .map(|b| b.subst(&candidate.subst))
+                .collect();
+            // 上界提到别的方法类型变量（`<K1 extends V1, V1 extends String>`）时 `K1` 受 `V1` 的
+            // 约束，不放宽；只提到自己（`K1 extends Comparable<K1>`）的上界不拿来判断
+            if count.get() != 1
+                || bounds
                     .iter()
-                    .map(|b| b.subst(&candidate.subst))
-                    .filter(|b| !b.mentions_params_where(&|p| p.owner == owner))
-                    .collect()
-            })
+                    .any(|b| b.mentions_params_where(&|p| p.owner == owner && p != param))
+            {
+                return None;
+            }
+            Some(
+                bounds
+                    .into_iter()
+                    .filter(|b| !b.mentions_params_where(&|p| p == param))
+                    .collect(),
+            )
         };
         (0..fixed).any(|idx| {
             let Arg::Ty(arg) = &args[idx] else {

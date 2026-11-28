@@ -2870,7 +2870,7 @@ class H<K, V> {
     }
 
     /// 上一条的反面，javac 都拒绝：显式写出了类型实参；捕获变量确定不满足 `K1` 代换后的声明上界；
-    /// `K1` 还出现在别的形参或同一个形参的别处，由别的约束固定。
+    /// `K1` 还出现在别的形参或同一个形参的别处，或者上界提到别的类型变量，由别的约束固定。
     #[test]
     fn capture_does_not_satisfy_a_super_bound_on_a_constrained_type_variable() {
         let diags = check(
@@ -2899,6 +2899,8 @@ class G<K> {
     static void sc(Consumer<?> c) { second(c, "s"); }
     static <K1> void twice(BiConsumer<? super K1, ? super K1> c) {}
     static void tw(BiConsumer<?, ?> c) { twice(c); }
+    static <K1 extends V1, V1 extends String> void sib(Consumer<? super K1> c) {}
+    static void sb(Consumer<?> c) { sib(c); }
 }
 "#,
         );
@@ -2915,6 +2917,7 @@ class G<K> {
                 (DiagnosticCode::ArgumentMismatch, "copy".to_owned()),
                 (DiagnosticCode::ArgumentMismatch, "second".to_owned()),
                 (DiagnosticCode::ArgumentMismatch, "twice".to_owned()),
+                (DiagnosticCode::ArgumentMismatch, "sib".to_owned()),
             ],
         );
     }
