@@ -29,11 +29,7 @@ reported. The gaps below are known and deliberate trade-offs or not yet implemen
   ignored. YAML without anchors or flow syntax; keys below `List<Pojo>` / `Map<String, Pojo>` are
   not completed or checked. HTTP client interfaces are linked to shared contracts by simple name.
 - **Projects**: Gradle build scripts are not analyzed; Eclipse projects in different workspace
-  roots are not linked to each other; generated sources are not split into main and test. Gradle
-  source sets on `main`'s class path stay main code, those on `test`'s class path (such as
-  `testFixtures`) are merged into the module's test sources, and sets on neither class path (such
-  as `jmh`, `integrationTest`, or multi-release `java9`) become separate analysis modules that
-  share the project's language level and encoding. Duplicate classes on the class
+  roots are not linked to each other; generated sources are not split into main and test. Duplicate classes on the class
   path use the first jar's copy for stubs and subtype tables, and Spring configuration files
   resolve types globally. Source files that are not open in the editor are decoded with their
   module's source encoding, except that a file which is valid UTF-8 is always read as UTF-8 (many
