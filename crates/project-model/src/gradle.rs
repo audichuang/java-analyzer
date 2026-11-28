@@ -15,7 +15,7 @@ use base_db::{
     Dependency, DependencyTarget, LibraryData, LibraryId, ModuleData, ModuleId, Scope, SourceRoot,
     SourceRootKind,
 };
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
 use serde::Deserialize;
 
 const INIT_SCRIPT: &str = r#"
@@ -546,21 +546,52 @@ enum TestOutput {
     Maybe,
 }
 
-/// classpath 里指向工程 `project` 产物的条目是不是它的测试代码：测试类源码集（名字里带 test，
-/// 包括 testFixtures）的输出目录是；名字里带 test 的 jar 可能是。
-fn test_output(project: &GradleProject, entry: &Path) -> TestOutput {
-    let test_set = |set: &GradleSourceSet| set.name.to_lowercase().contains("test");
-    if let Some(set) = project
+/// 工程里算主代码的源码集（下标）：`main` 和它的 classpath 直接或间接用到的源码集。
+/// 没有 `main` 的工程（部分 Kotlin / Android 布局）看名字，名字里不带 test 的算主代码。
+// shortcut: 其余源码集（jmh、bench……）都并进测试根，所以 jmh 也看得到 integrationTest 等别的
+// 测试根，main 和测试代码里有同名类时解析到测试那份，只有 main 套用 module-info；
+// 等每个源码集能成为单独的分析模块时再改。
+fn main_source_sets(project: &GradleProject) -> FxHashSet<usize> {
+    let sets = &project.source_sets;
+    let Some(main) = sets.iter().position(|set| set.name == "main") else {
+        return (0..sets.len())
+            .filter(|&i| !sets[i].name.to_lowercase().contains("test"))
+            .collect();
+    };
+    let mut found = FxHashSet::default();
+    found.insert(main);
+    loop {
+        let used: Vec<usize> = (0..sets.len())
+            .filter(|i| !found.contains(i))
+            .filter(|&i| {
+                sets[i]
+                    .output_dirs
+                    .iter()
+                    .any(|dir| found.iter().any(|&m| sets[m].classpath.contains(dir)))
+            })
+            .collect();
+        if used.is_empty() {
+            return found;
+        }
+        found.extend(used);
+    }
+}
+
+/// classpath 里指向工程 `project` 产物的条目是不是它的测试代码：不算主代码的源码集
+/// （见 [`main_source_sets`]）的输出目录是；名字里带 test 的 jar 可能是。
+fn test_output(project: &GradleProject, main_sets: &FxHashSet<usize>, entry: &Path) -> TestOutput {
+    if let Some(i) = project
         .source_sets
         .iter()
-        .find(|set| set.output_dirs.iter().any(|d| d == entry))
+        .position(|set| set.output_dirs.iter().any(|d| d == entry))
     {
-        return if test_set(set) {
-            TestOutput::Yes
-        } else {
+        return if main_sets.contains(&i) {
             TestOutput::No
+        } else {
+            TestOutput::Yes
         };
     }
+    // 已知限制：jar 只能看文件名，名字里不带 test 的非主代码 jar（例如 feature 变体）算主代码
     let test_jar = entry.extension().is_some_and(|ext| ext == "jar")
         && entry
             .file_stem()
@@ -585,14 +616,15 @@ fn convert(projects: Vec<GradleProject>) -> GradleImport {
             .find(|(p, _)| path.starts_with(&p.build_dir))
             .map(|(_, id)| *id)
     };
+    let main_sets: Vec<FxHashSet<usize>> = projects.iter().map(main_source_sets).collect();
 
     for (idx, project) in projects.iter().enumerate() {
         let mut source_roots = Vec::new();
         let mut output_dirs: Vec<SourceRoot> = Vec::new();
         let mut dependencies: Vec<Dependency> = Vec::new();
 
-        for set in &project.source_sets {
-            let is_test = set.name.to_lowercase().contains("test");
+        for (set_idx, set) in project.source_sets.iter().enumerate() {
+            let is_test = !main_sets[idx].contains(&set_idx);
             let kind = if is_test {
                 SourceRootKind::Test
             } else {
@@ -627,7 +659,11 @@ fn convert(projects: Vec<GradleProject>) -> GradleImport {
                 }
                 let targets: Vec<DependencyTarget> = match owner_of(entry) {
                     Some(module) if module == project_ids[idx] => continue,
-                    Some(module) => match test_output(&projects[module.0 as usize], entry) {
+                    Some(module) => match test_output(
+                        &projects[module.0 as usize],
+                        &main_sets[module.0 as usize],
+                        entry,
+                    ) {
                         TestOutput::No => vec![DependencyTarget::Module(module)],
                         TestOutput::Yes => vec![DependencyTarget::ModuleTests(module)],
                         // 名字里带 test 的 jar 分不清是测试代码还是主代码，两样都算
@@ -885,6 +921,133 @@ mod tests {
                 dep(DependencyTarget::ModuleTests(ModuleId(2)), Scope::Test),
             ]
         );
+    }
+
+    /// 名字里不带 test 的自定义源码集：被 main 用到的（连同它们再用到的）算主代码，
+    /// 其余（例如 classpath 里有 test 输出的 jmh）算测试代码。
+    #[test]
+    fn custom_source_sets_follow_main_classpath() {
+        let dir = std::env::temp_dir().join(format!("ja-gradle-sets-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let touch = |relative: &str| crate::runtime::tests::touch(&dir, relative);
+        let [main, api, util, test, jmh] = ["main", "api", "util", "test", "jmh"]
+            .map(|s| touch(&format!("build/classes/java/{s}/")));
+        let [main_src, api_src, util_src, test_src, jmh_src] =
+            ["main", "api", "util", "test", "jmh"].map(|s| touch(&format!("src/{s}/java/")));
+        let guava = touch("cache/guava-33.0.jar");
+        let junit = touch("cache/junit-5.10.jar");
+        let jmh_core = touch("cache/jmh-core-1.37.jar");
+        let json = serde_json::json!([
+            {"name": "app", "dir": dir, "buildDir": dir.join("build"), "sourceSets": [
+                {"name": "main", "srcDirs": [main_src], "outputDirs": [main], "classpath": [api, guava]},
+                {"name": "api", "srcDirs": [api_src], "outputDirs": [api], "classpath": [util]},
+                {"name": "util", "srcDirs": [util_src], "outputDirs": [util], "classpath": []},
+                {"name": "test", "srcDirs": [test_src], "outputDirs": [test],
+                 "classpath": [main, api, util, guava, junit]},
+                {"name": "jmh", "srcDirs": [jmh_src], "outputDirs": [jmh],
+                 "classpath": [main, test, guava, junit, jmh_core]}]}
+        ]);
+        let import = convert(serde_json::from_value(json).unwrap());
+        let module = &import.modules[0];
+        let kinds = |roots: &[SourceRoot]| -> Vec<(PathBuf, SourceRootKind)> {
+            roots.iter().map(|r| (r.path.clone(), r.kind)).collect()
+        };
+        use SourceRootKind::{Main, Test};
+        assert_eq!(
+            kinds(&module.source_roots),
+            [
+                (main_src, Main),
+                (api_src, Main),
+                (util_src, Main),
+                (test_src, Test),
+                (jmh_src, Test)
+            ]
+        );
+        assert_eq!(
+            kinds(&module.output_dirs),
+            [
+                (main.clone(), Main),
+                (api.clone(), Main),
+                (util.clone(), Main),
+                (test.clone(), Test),
+                (jmh.clone(), Test)
+            ]
+        );
+        let scope_of = |jar: &Path| {
+            let id = import.libraries.iter().position(|l| l.jar == jar).unwrap();
+            module
+                .dependencies
+                .iter()
+                .find(|d| d.target == DependencyTarget::Library(LibraryId(id as u32)))
+                .unwrap()
+                .scope
+        };
+        assert_eq!(scope_of(&guava), Scope::Compile);
+        assert_eq!(scope_of(&junit), Scope::Test);
+        assert_eq!(scope_of(&jmh_core), Scope::Test);
+
+        let graph = base_db::ProjectGraph {
+            modules: import.modules,
+            libraries: import.libraries,
+            jdk: None,
+        };
+        let runtime = crate::runtime_class_path(&graph, ModuleId(0), false);
+        assert_eq!(
+            runtime.output_dirs,
+            [main.clone(), api.clone(), util.clone()]
+        );
+        let test_runtime = crate::runtime_class_path(&graph, ModuleId(0), true);
+        assert_eq!(test_runtime.output_dirs, [test, jmh, main, api, util]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 别的工程的自定义源码集：被它的 main 用到的是主代码，其余是测试代码；
+    /// 没有 main 源码集的工程照旧看名字。
+    #[test]
+    fn custom_source_sets_of_other_projects() {
+        let json = r#"[
+            {"name":"app","dir":"/w/app","buildDir":"/w/app/build","sourceSets":[
+                {"name":"main","srcDirs":[],"classpath":[
+                    "/w/core/build/classes/java/main",
+                    "/w/core/build/classes/java/feature",
+                    "/w/kmp/build/classes/java/common"],
+                 "outputDirs":["/w/app/build/classes/java/main"]},
+                {"name":"test","srcDirs":[],"classpath":[
+                    "/w/app/build/classes/java/main",
+                    "/w/core/build/classes/java/bench",
+                    "/w/kmp/build/classes/java/commonTest"],
+                 "outputDirs":["/w/app/build/classes/java/test"]}]},
+            {"name":"core","dir":"/w/core","buildDir":"/w/core/build","sourceSets":[
+                {"name":"main","srcDirs":[],"classpath":["/w/core/build/classes/java/feature"],
+                 "outputDirs":["/w/core/build/classes/java/main"]},
+                {"name":"feature","srcDirs":[],"classpath":[],
+                 "outputDirs":["/w/core/build/classes/java/feature"]},
+                {"name":"bench","srcDirs":[],"classpath":["/w/core/build/classes/java/main"],
+                 "outputDirs":["/w/core/build/classes/java/bench"]}]},
+            {"name":"kmp","dir":"/w/kmp","buildDir":"/w/kmp/build","sourceSets":[
+                {"name":"common","srcDirs":[],"classpath":[],
+                 "outputDirs":["/w/kmp/build/classes/java/common"]},
+                {"name":"commonTest","srcDirs":[],"classpath":[],
+                 "outputDirs":["/w/kmp/build/classes/java/commonTest"]}]}
+        ]"#;
+        let projects: Vec<GradleProject> = serde_json::from_str(json).unwrap();
+        let import = convert(projects);
+        let dep = |target, scope| Dependency { target, scope };
+        assert_eq!(
+            import.modules[0].dependencies,
+            vec![
+                dep(DependencyTarget::Module(ModuleId(1)), Scope::Compile),
+                dep(DependencyTarget::Module(ModuleId(2)), Scope::Compile),
+                dep(DependencyTarget::ModuleTests(ModuleId(1)), Scope::Test),
+                dep(DependencyTarget::ModuleTests(ModuleId(2)), Scope::Test),
+            ]
+        );
+        let kinds: Vec<SourceRootKind> = import.modules[2]
+            .output_dirs
+            .iter()
+            .map(|r| r.kind)
+            .collect();
+        assert_eq!(kinds, [SourceRootKind::Main, SourceRootKind::Test]);
     }
 
     /// 组合构建里的模块：运行 / 测试类路径跨构建取依赖模块的输出目录和 jar。

@@ -879,6 +879,93 @@ fn gradle_project_is_imported_from_exported_model() {
     client.shutdown();
 }
 
+/// Gradle 的自定义源码集（这里是 bench，像 jmh 一样用到 test 的输出）：按测试代码分析，
+/// 看得到 test 里的类，也不受 main 的 `module-info.java` 约束；真的错误照样报。
+#[test]
+fn gradle_custom_source_set_sees_tests_and_ignores_module_info() {
+    const BENCH: &str = "package app.bench;\n\nimport app.Greeter;\nimport app.testing.TestHelper;\nimport lib.Util;\n\npublic class Bench {\n    void run() {\n        new TestHelper().help();\n        Util.go();\n        new Greeter(\"x\").missing();\n    }\n}\n";
+    let project = TempProject::new(&[
+        (
+            "settings.gradle",
+            "rootProject.name = 'demo'\ninclude 'lib'\n",
+        ),
+        ("build.gradle", "plugins { id 'java' }\n"),
+        ("src/main/java/module-info.java", "module demo {\n}\n"),
+        ("src/main/java/app/Greeter.java", GREETER),
+        (
+            "src/test/java/app/testing/TestHelper.java",
+            "package app.testing;\n\npublic class TestHelper {\n    public void help() {}\n}\n",
+        ),
+        ("src/bench/java/app/bench/Bench.java", BENCH),
+        (
+            "lib/src/main/java/module-info.java",
+            "module demo.lib {\n    exports lib;\n}\n",
+        ),
+        (
+            "lib/src/main/java/lib/Util.java",
+            "package lib;\n\npublic class Util {\n    public static void go() {}\n}\n",
+        ),
+    ]);
+    let out = |set: &str| project.path(&format!("build/classes/java/{set}"));
+    let lib_out = project.path("lib/build/classes/java/main");
+    let model = json!([
+        {
+            "name": "demo",
+            "dir": project.root,
+            "buildDir": project.path("build"),
+            "languageLevel": "17",
+            "sourceSets": [
+                {"name": "main", "srcDirs": [project.path("src/main/java")],
+                 "classpath": [], "outputDirs": [out("main")]},
+                {"name": "test", "srcDirs": [project.path("src/test/java")],
+                 "classpath": [out("main")], "outputDirs": [out("test")]},
+                {"name": "bench", "srcDirs": [project.path("src/bench/java")],
+                 "classpath": [out("main"), out("test"), lib_out], "outputDirs": [out("bench")]},
+            ],
+        },
+        {
+            "name": "lib",
+            "dir": project.path("lib"),
+            "buildDir": project.path("lib/build"),
+            "languageLevel": "17",
+            "sourceSets": [{"name": "main", "srcDirs": [project.path("lib/src/main/java")],
+                            "classpath": [], "outputDirs": [lib_out]}],
+        },
+    ]);
+    let cache_file = project_model::gradle_cache_file(&project.root).expect("没有可用的缓存目录");
+    std::fs::create_dir_all(cache_file.parent().unwrap()).unwrap();
+    std::fs::write(&cache_file, model.to_string()).unwrap();
+
+    let mut client = Client::start_with_options(
+        &project.root,
+        json!({ "textDocument": { "diagnostic": {} } }),
+        json!({ "gradle": { "enabled": false } }),
+    );
+    let url = project.url("src/bench/java/app/bench/Bench.java");
+    client.open(&url, BENCH);
+    // 等工程导入：故意写错的调用报出来了，说明 Greeter 已经解析到
+    let mut items = Vec::new();
+    for () in polling() {
+        let report = client.request_raw(
+            "textDocument/diagnostic",
+            json!({ "textDocument": { "uri": url } }),
+        );
+        items = report["items"].as_array().cloned().unwrap_or_default();
+        if items
+            .iter()
+            .any(|d| d["message"].as_str().is_some_and(|m| m.contains("missing")))
+        {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let _ = std::fs::remove_file(&cache_file);
+    let messages: Vec<&str> = items.iter().filter_map(|d| d["message"].as_str()).collect();
+    assert_eq!(messages.len(), 1, "{messages:?}");
+    assert!(messages[0].contains("missing"), "{messages:?}");
+    client.shutdown();
+}
+
 // ---------------------------------------------------------------------------
 // 协议层的行为：补全项怎么插入、界面文案、code lens 的开关
 // ---------------------------------------------------------------------------
