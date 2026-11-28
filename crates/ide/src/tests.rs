@@ -1851,3 +1851,70 @@ public class Bar {{
         assert_eq!(refs.iter().filter(|r| r.is_declaration).count(), 1);
     }
 }
+
+/// 映射注解里的常量和 `+` 连接要求值：一个方法一条路由，路径带上类上的前缀；
+/// 求不出值的元素和以前一样只取里面的字符串字面量（`(String)` 转型、条件表达式也是合法的常量表达式，
+/// 路由不能因此丢掉）。
+#[test]
+fn endpoint_paths_evaluate_constants_and_concatenation() {
+    let fx = fixture(
+        r#"
+//- /org/springframework/web/bind/annotation/RequestMapping.java
+package org.springframework.web.bind.annotation;
+public @interface RequestMapping { String[] value() default {}; String[] path() default {}; }
+//- /org/springframework/web/bind/annotation/GetMapping.java
+package org.springframework.web.bind.annotation;
+public @interface GetMapping { String[] value() default {}; String[] path() default {}; }
+//- /org/springframework/web/bind/annotation/PostMapping.java
+package org.springframework.web.bind.annotation;
+public @interface PostMapping { String[] value() default {}; String[] path() default {}; }
+//- /org/springframework/web/bind/annotation/RestController.java
+package org.springframework.web.bind.annotation;
+public @interface RestController {}
+//- /app/Api.java
+package app;
+public interface Api { String PREFIX = "/rpc-api/user"; String GET = "/get"; }
+//- /app/UserController.java
+package app;
+import org.springframework.web.bind.annotation.*;
+@RestController
+@RequestMapping(Api.PREFIX)
+public class UserController {
+    @GetMapping("/get") String a() { return ""; }
+    @GetMapping(Api.GET + "/by-id") String b() { return ""; }
+    @GetMapping("/a" + "/b") String c() { return ""; }
+    @PostMapping(value = Api.GET) String d() { return ""; }
+    @GetMapping(Missing.PATH) String e() { return ""; }
+    @GetMapping((String) "/cast") String f() { return ""; }
+    @GetMapping(true ? "/condition" : Api.GET) String g() { return ""; }
+}
+//- /app/BrokenController.java
+package app;
+import org.springframework.web.bind.annotation.*;
+@RestController
+@RequestMapping(Missing.PREFIX)
+public class BrokenController {
+    @GetMapping("/x") String x() { return ""; }
+}
+"#,
+    );
+    let mut routes: Vec<String> = navigation::workspace_symbols(&fx.db, "/", 100)
+        .into_iter()
+        .map(|nav| nav.name.to_string())
+        .collect();
+    routes.sort();
+    assert_eq!(
+        routes,
+        [
+            // 找不到的名字：和以前一样没有路径（`Missing.PATH`）或只有字面量部分（`/x`）
+            "GET /rpc-api/user",
+            "GET /rpc-api/user/a/b",
+            "GET /rpc-api/user/cast",
+            "GET /rpc-api/user/condition",
+            "GET /rpc-api/user/get",
+            "GET /rpc-api/user/get/by-id",
+            "GET /x",
+            "POST /rpc-api/user/get",
+        ]
+    );
+}
