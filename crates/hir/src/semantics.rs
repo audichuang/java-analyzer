@@ -17,7 +17,7 @@ use rustc_hash::FxHashMap;
 use smol_str::SmolStr;
 use syntax::{
     ast::{self, AstNode},
-    SyntaxKind, SyntaxNode, SyntaxNodePtr,
+    SyntaxKind, SyntaxNode, SyntaxNodePtr, TextSize,
 };
 
 use crate::definition::{Definition, LocalDef};
@@ -44,6 +44,8 @@ struct SemaCache {
     decl_nodes: FxHashMap<(SourceFile, SyntaxNodePtr), Option<ClassId>>,
     bodies: FxHashMap<(SourceFile, SyntaxNodePtr), Option<BodyId>>,
     scopes: FxHashMap<(SourceFile, SyntaxNodePtr), TypeScope>,
+    /// 块 / switch case 里直接声明的具名局部类：`(起点偏移, local_classes 下标)`，按起点有序
+    block_locals: FxHashMap<(SourceFile, SyntaxNodePtr), Vec<(TextSize, u32)>>,
     types: FxHashMap<(TypeScope, hir_def::TypeRef), Ty>,
 }
 
@@ -433,10 +435,58 @@ impl<'db> Semantics<'db> {
             }
             None => self.compute_type_scope(file, node),
         };
-        if !scope.in_class_header && hir_def::file_has_local_classes(self.db, file) {
-            scope.local_scope = self.local_scope_at(file, node);
+        if !scope.in_class_header {
+            if let Some(class) = scope.class {
+                let owner = scope.method.filter(|m| m.class == class).map(|m| m.idx);
+                if hir_def::owner_has_local_classes(self.db, class, owner) {
+                    scope.local_scope = self.local_scope_at(file, node);
+                }
+            }
         }
         scope
+    }
+
+    /// 块或 switch case 里起点严格早于 `before` 的最近一个具名局部类下标。
+    fn prev_local_in_block(
+        &self,
+        file: SourceFile,
+        block: &SyntaxNode,
+        before: TextSize,
+    ) -> Option<u32> {
+        let key = (file, SyntaxNodePtr::new(block));
+        let cached = self.cache.borrow().block_locals.contains_key(&key);
+        if !cached {
+            let mut entries = Vec::new();
+            for sib in block.children() {
+                if let Some(decl) = ast::TypeDecl::cast(sib) {
+                    if let Some(idx) = self
+                        .local_class_of_decl(file, &decl)
+                        .and_then(|class| hir_def::local_class_scope_id(self.db, class))
+                    {
+                        entries.push((decl.syntax().text_range().start(), idx));
+                    }
+                }
+            }
+            self.cache.borrow_mut().block_locals.insert(key, entries);
+        }
+        let cache = self.cache.borrow();
+        let entries = cache.block_locals.get(&key)?;
+        let pos = entries.partition_point(|&(start, _)| start < before);
+        pos.checked_sub(1).map(|i| entries[i].1)
+    }
+
+    /// `body` 是不是登记成类的类体（具名类、局部类或非菱形的匿名类）。
+    fn is_registered_class_body(&self, file: SourceFile, body: &SyntaxNode) -> bool {
+        if body.kind() != SyntaxKind::CLASS_BODY {
+            return false;
+        }
+        match body.parent().and_then(ast::TypeDecl::cast) {
+            Some(decl) => {
+                self.class_of_decl(file, &decl).is_some()
+                    || self.local_class_of_decl(file, &decl).is_some()
+            }
+            None => self.anonymous_class_of_body(file, body).is_some(),
+        }
     }
 
     /// `node` 所在的当前体里，在它之前已经声明且作用域覆盖它的最近一个具名局部类
@@ -446,45 +496,40 @@ impl<'db> Semantics<'db> {
         while let Some(parent) = child.parent() {
             match parent.kind() {
                 SyntaxKind::BLOCK | SyntaxKind::SWITCH_CASE => {
-                    let mut prev = child.prev_sibling();
-                    while let Some(sib) = prev {
-                        if let Some(decl) = ast::TypeDecl::cast(sib.clone()) {
-                            if let Some(idx) = self
-                                .local_class_of_decl(file, &decl)
-                                .and_then(|class| hir_def::local_class_scope_id(self.db, class))
-                            {
-                                return Some(idx);
-                            }
-                        }
-                        prev = sib.prev_sibling();
+                    if let Some(idx) =
+                        self.prev_local_in_block(file, &parent, child.text_range().start())
+                    {
+                        return Some(idx);
                     }
                 }
                 SyntaxKind::CLASS_BODY => {
-                    let registered = parent
-                        .parent()
-                        .is_some_and(|p| ast::TypeDecl::can_cast(p.kind()))
-                        || self.anonymous_class_of_body(file, &parent).is_some();
+                    if self.is_registered_class_body(file, &parent) {
+                        break;
+                    }
+                }
+                SyntaxKind::METHOD_DECL
+                | SyntaxKind::CONSTRUCTOR_DECL
+                | SyntaxKind::FIELD_DECL
+                | SyntaxKind::INITIALIZER_BLOCK => {
+                    // 未登记的匿名类（菱形等）的方法、字段和初始化块共享外层体的作用域，继续往外找
+                    let in_unregistered_body = parent.parent().is_some_and(|p| {
+                        p.kind() == SyntaxKind::CLASS_BODY
+                            && !self.is_registered_class_body(file, &p)
+                    });
+                    if !in_unregistered_body {
+                        break;
+                    }
+                }
+                SyntaxKind::ENUM_CONSTANT => break,
+                kind if ast::TypeDecl::can_cast(kind) => {
+                    let registered = ast::TypeDecl::cast(parent.clone()).is_some_and(|decl| {
+                        self.class_of_decl(file, &decl).is_some()
+                            || self.local_class_of_decl(file, &decl).is_some()
+                    });
                     if registered {
                         break;
                     }
                 }
-                SyntaxKind::METHOD_DECL | SyntaxKind::CONSTRUCTOR_DECL => {
-                    // 未登记的匿名类（菱形等）的方法仍然共享外层体的作用域，继续往外找
-                    let in_unregistered_anon = parent.parent().is_some_and(|p| {
-                        p.kind() == SyntaxKind::CLASS_BODY
-                            && !p
-                                .parent()
-                                .is_some_and(|gp| ast::TypeDecl::can_cast(gp.kind()))
-                            && self.anonymous_class_of_body(file, &p).is_none()
-                    });
-                    if !in_unregistered_anon {
-                        break;
-                    }
-                }
-                SyntaxKind::FIELD_DECL
-                | SyntaxKind::INITIALIZER_BLOCK
-                | SyntaxKind::ENUM_CONSTANT => break,
-                kind if ast::TypeDecl::can_cast(kind) => break,
                 _ => {}
             }
             child = parent;

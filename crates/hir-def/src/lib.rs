@@ -49,8 +49,8 @@ pub use crate::{
     },
     modules::{module_graph, module_import_candidates, module_imports, ModuleGraph, ModuleInfo},
     resolver::{
-        file_has_local_classes, local_class_owner, local_class_scope_id, lookup_class_in_scope,
-        member_type, on_demand_import_candidates, resolve_qualified_class,
+        local_class_owner, local_class_scope_id, lookup_class_in_scope, member_type,
+        on_demand_import_candidates, owner_has_local_classes, resolve_qualified_class,
         resolve_qualified_class_from, resolve_qualified_class_visible, resolve_simple_type,
         resolve_type_param, resolve_type_path, resolve_type_ref_to_class, TypeNs, TypeScope,
     },

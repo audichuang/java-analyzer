@@ -42,6 +42,43 @@ class Main {
 }
 
 #[test]
+fn goto_definition_in_diamond_anonymous_class_members() {
+    for src in [
+        r#"
+class Main {
+    static class K {}
+    static class Box<T> {}
+    static void m() {
+        class K<T> {}
+        Box<String> b = new Box<>() {
+            $0K<String> field;
+        };
+    }
+}
+"#,
+        r#"
+class Main {
+    static class K {}
+    static class Box<T> {}
+    static void m() {
+        class K<T> {}
+        Box<String> b = new Box<>() {
+            { $0K<String> x = null; }
+        };
+    }
+}
+"#,
+    ] {
+        let fx = fixture(src);
+        let result = navigation::goto_definition(&fx.db, position(&fx)).unwrap();
+        assert_eq!(result.info.len(), 1);
+        let nav = &result.info[0];
+        assert_eq!(nav.kind, SymbolKind::Class);
+        assert!(slice(&fx, &nav.file, nav.full_range).starts_with("class K<T>"));
+    }
+}
+
+#[test]
 fn goto_definition_across_files() {
     let fx = fixture(
         r#"

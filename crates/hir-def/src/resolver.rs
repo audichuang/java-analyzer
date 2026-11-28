@@ -176,11 +176,20 @@ fn file_local_classes(db: &dyn Db, file: SourceFile) -> Arc<Vec<LocalClassInfo>>
     )
 }
 
-/// 文件里有没有具名局部类。没有时不用在语法树里找词法块作用域。
-pub fn file_has_local_classes(db: &dyn Db, file: SourceFile) -> bool {
-    file_local_classes(db, file)
+/// `outer` 的成员 `owner`（方法下标；`None` 是字段初始化式和初始化块）里有没有具名局部类。
+/// 没有时不用在语法树里找词法块作用域。
+pub fn owner_has_local_classes(db: &dyn Db, outer: ClassId, owner: Option<u32>) -> bool {
+    let Some(file) = class_decl_file(db, outer) else {
+        return false;
+    };
+    let locals = file_local_classes(db, file);
+    if locals.is_empty() {
+        return false;
+    }
+    let outer_name = outer.binary_name(db);
+    locals
         .iter()
-        .any(|l| !l.name.is_empty())
+        .any(|l| !l.name.is_empty() && l.outer == outer_name && l.owner == owner)
 }
 
 /// 具名局部类在文件 `local_classes` 表里的下标（用作 [`TypeScope::local_scope`]）。
