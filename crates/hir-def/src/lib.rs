@@ -56,7 +56,8 @@ pub use crate::{
     },
     signatures::{
         class_at_decl, class_decls, class_header, constructor_indices, field_named, file_scope,
-        method_type_param, methods_named, ClassHeader, FieldRef, FileScope, MethodRef,
+        lombok_unmodeled, method_type_param, methods_named, ClassHeader, FieldRef, FileScope,
+        MethodRef,
     },
     visibility::{is_preferred_from, is_visible_from, lookup_class_from, package_visible_from},
 };

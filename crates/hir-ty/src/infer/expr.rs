@@ -334,14 +334,24 @@ fn hierarchy_reliable(db: &dyn base_db::Db, _ws: base_db::Workspace, class: Clas
             if class_supertypes(db, c).len() != declared {
                 return false;
             }
-            if data.annotations.iter().any(|a| a.contains("lombok")) {
-                return false;
-            }
             match class_source_file(db, c) {
-                Some(file) => !hir_def::file_scope(db, file).imports_lombok(),
-                None => true,
+                // Lombok 生成的类（构建器等）照旧不信；别的类只看文件里有没有没建模的 Lombok 用法
+                Some(file) => {
+                    !(data.flags.contains(Modifiers::SYNTHETIC)
+                        || hir_def::lombok_unmodeled(db, file))
+                }
+                None => !data.annotations.iter().any(|a| a.contains("lombok")),
             }
         })
+}
+
+/// 类的构造器可能有 Lombok 生成、拿不准的（`@Builder` 等的隐式全参构造器、`onConstructor`）：
+/// 类用了 Lombok 的注解，或者所在文件 import 了 Lombok。不论用法是否建模都不下结论。
+fn lombok_constructors(db: &dyn base_db::Db, class: ClassId) -> bool {
+    class_header(db, class)
+        .is_some_and(|data| data.annotations.iter().any(|a| a.contains("lombok")))
+        || class_source_file(db, class)
+            .is_some_and(|file| hir_def::file_scope(db, file).imports_lombok())
 }
 
 impl InferCtx<'_> {
@@ -1055,7 +1065,8 @@ impl InferCtx<'_> {
 
     /// 不带限定符的名字找不到时能否报错：所有可能提供它的地方都必须是确定的。
     fn can_report_unqualified(&self) -> bool {
-        if self.suppress_unresolved {
+        // 文件用了 Lombok 时由下面的 `hierarchy_is_reliable` 把关：生成的成员都建模了才报
+        if self.suppress_members {
             return false;
         }
         let frames_ok = self.frames.iter().all(|frame| match &frame.this_ty {
@@ -1667,6 +1678,7 @@ impl InferCtx<'_> {
         // class 文件里内部类的构造器带着合成的外层实例形参，只对源码里的类下结论
         let candidates_complete = !self.suppress_unresolved
             && class_source_file(db, class).is_some()
+            && !lombok_constructors(db, class)
             && self.hierarchy_is_reliable(class);
         self.report_inapplicable = candidates_complete
             .then(|| class_header(db, class).map(|d| d.name.clone()))
@@ -3244,7 +3256,7 @@ impl InferCtx<'_> {
         }
         let constructor = method_ref.is_constructor();
         let candidates = if constructor {
-            if !is_type {
+            if !is_type || lombok_constructors(db, *class) {
                 return None;
             }
             constructors(db, *class, &Subst::empty())

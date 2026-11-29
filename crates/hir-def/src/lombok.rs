@@ -401,6 +401,78 @@ pub struct LombokConfig {
     pub no_is_prefix: bool,
     /// `lombok.log.fieldName`
     pub log_field_name: Option<String>,
+    /// 设了这里没有建模、会改变生成成员名字的配置项（见 [`UNMODELED_KEYS`]）
+    pub unmodeled: bool,
+}
+
+/// 会改变生成的成员或成员类名字的 `lombok.config` 配置项。
+const UNMODELED_KEYS: &[&str] = &[
+    "lombok.accessors.capitalization",
+    "lombok.builder.className",
+    "lombok.fieldNameConstants.innerTypeName",
+    "lombok.fieldNameConstants.uppercase",
+];
+
+/// 生成的成员已由 [`apply`] 合成、或者不生成外面看得见的成员的 Lombok 注解。名字是 `lombok/`
+/// 下的二进制名去掉 `experimental/`、`extern/<日志库>/` 包，成员类型用 `.` 连接。
+/// 不含 `@Delegate`：`lombok_expand` 只转发字段的，方法上的和 `types` / `excludes` 都没建模。
+const MODELED: &[&str] = &[
+    "Getter",
+    "Setter",
+    "Data",
+    "Value",
+    "With",
+    "Builder",
+    "Builder.Default",
+    "Builder.ObtainVia",
+    "Singular",
+    "SuperBuilder",
+    "NoArgsConstructor",
+    "AllArgsConstructor",
+    "RequiredArgsConstructor",
+    "UtilityClass",
+    "ToString",
+    "ToString.Include",
+    "ToString.Exclude",
+    "EqualsAndHashCode",
+    "EqualsAndHashCode.Include",
+    "EqualsAndHashCode.Exclude",
+    "FieldNameConstants",
+    "FieldNameConstants.Include",
+    "FieldNameConstants.Exclude",
+    "StandardException",
+    "FieldDefaults",
+    "NonFinal",
+    "PackagePrivate",
+    "Accessors",
+    "NonNull",
+    "Cleanup",
+    "SneakyThrows",
+    "Synchronized",
+    "Locked",
+    "Locked.Read",
+    "Locked.Write",
+    "Generated",
+    "Jacksonized",
+    "Slf4j",
+    "XSlf4j",
+    "Log4j2",
+    "Log4j",
+    "Log",
+    "CommonsLog",
+    "JBossLog",
+    "Flogger",
+];
+
+/// Lombok 注解 `name`（`lombok/` 下的二进制名，如 `experimental/Accessors`、`Builder$Default`）
+/// 生成的成员是否都建模了。
+pub(crate) fn is_modeled(name: &str) -> bool {
+    let name = name.strip_prefix("experimental/").unwrap_or(name);
+    let name = match name.strip_prefix("extern/") {
+        Some(rest) => rest.split_once('/').map_or(rest, |(_, n)| n),
+        None => name,
+    };
+    !name.contains('/') && MODELED.contains(&name.replace('$', ".").as_str())
 }
 
 impl LombokConfig {
@@ -443,6 +515,9 @@ impl LombokConfig {
             };
             let value = value.trim_matches('"');
             let flag = value.eq_ignore_ascii_case("true");
+            if UNMODELED_KEYS.contains(&key) {
+                self.unmodeled = true;
+            }
             match (key, op) {
                 ("lombok.accessors.chain", '=') => self.chain = Some(flag),
                 ("lombok.accessors.fluent", '=') => self.fluent = Some(flag),

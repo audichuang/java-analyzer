@@ -373,6 +373,100 @@ pub fn file_scope(db: &dyn Db, file: SourceFile) -> FileScope {
     FileScope(item_tree(db, file))
 }
 
+/// 文件里有没有 Lombok 会生成、这里却没有建模的成员：用了生成的成员没建模的 Lombok 注解
+/// （解析不了、但可能来自 Lombok 的也算），或者 `lombok.config` 设了没建模的配置项。
+/// 这样的文件里的类，找不到的名字可能是 Lombok 生成的。
+#[salsa::tracked]
+pub fn lombok_unmodeled(db: &dyn Db, file: SourceFile) -> bool {
+    let tree = item_tree(db, file);
+    let imports = &tree.imports;
+    let imports_lombok = imports
+        .iter()
+        .any(|i| i.segments.first().is_some_and(|s| s == "lombok"));
+    // 不 import 也能写全名 `@lombok.Getter`
+    if !imports_lombok && !file.text(db).contains("lombok") {
+        return false;
+    }
+    let lombok_on_demand = imports.iter().any(|i| {
+        !i.is_static && i.is_on_demand && i.segments.first().is_some_and(|s| s == "lombok")
+    });
+    let scope = crate::resolver::TypeScope::file(file);
+    let mut uses_lombok = false;
+    let root = base_db::parse(db, file).tree();
+    for annotation in syntax::ast::AstNode::syntax(&root)
+        .descendants()
+        .filter_map(<syntax::ast::Annotation as syntax::ast::AstNode>::cast)
+    {
+        let Some(name) = annotation.name() else {
+            continue;
+        };
+        let segments = name.segments();
+        // onX 的 `@__(...)` 包装在 javac 解析注解类型前就被 Lombok 去掉了
+        if segments.len() == 1 && segments[0] == "__" {
+            continue;
+        }
+        let lombok_name = match crate::resolver::resolve_type_path(db, &scope, &segments) {
+            Some(crate::resolver::TypeNs::Class(class)) => class
+                .binary_name(db)
+                .strip_prefix("lombok/")
+                .map(str::to_owned),
+            Some(crate::resolver::TypeNs::TypeParam(_)) => None,
+            None => unresolved_lombok_name(imports, &segments, lombok_on_demand),
+        };
+        let Some(lombok_name) = lombok_name else {
+            continue;
+        };
+        if !crate::lombok::is_modeled(&lombok_name) {
+            return true;
+        }
+        uses_lombok = true;
+    }
+    uses_lombok && crate::index::lombok_config(db, file.dir(db).clone()).unmodeled
+}
+
+/// 解析不了的注解名可能指的 Lombok 注解（`lombok/` 下的二进制名），不可能来自 Lombok 时为 `None`。
+fn unresolved_lombok_name(
+    imports: &[Import],
+    segments: &[SmolStr],
+    lombok_on_demand: bool,
+) -> Option<String> {
+    let (first, rest) = segments.split_first()?;
+    // 包名是开头的小写段，其后是类和成员类型
+    let binary = |segments: &[SmolStr]| {
+        let split = segments
+            .iter()
+            .position(|s| s.starts_with(|c: char| c.is_ascii_uppercase()))
+            .unwrap_or(segments.len());
+        let (package, types) = segments.split_at(split);
+        let types = types
+            .iter()
+            .map(SmolStr::as_str)
+            .collect::<Vec<_>>()
+            .join("$");
+        package
+            .iter()
+            .map(SmolStr::as_str)
+            .chain(Some(types.as_str()))
+            .collect::<Vec<_>>()
+            .join("/")
+    };
+    if first == "lombok" {
+        return Some(binary(rest));
+    }
+    let single = imports
+        .iter()
+        .find(|i| !i.is_static && !i.is_on_demand && i.segments.last() == Some(first));
+    match single {
+        Some(import) if import.segments.first().is_some_and(|s| s == "lombok") => {
+            let mut full: Vec<SmolStr> = import.segments[1..].to_vec();
+            full.extend(rest.iter().cloned());
+            Some(binary(&full))
+        }
+        Some(_) => None,
+        None => lombok_on_demand.then(|| binary(segments)),
+    }
+}
+
 /// 文件里各个类（含局部类、匿名类）的声明下标和二进制名，按声明下标排序。
 #[salsa::tracked]
 pub fn class_decls(db: &dyn Db, file: SourceFile) -> Arc<Vec<(DeclIdx, SmolStr)>> {

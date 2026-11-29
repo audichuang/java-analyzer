@@ -2314,8 +2314,9 @@ class Main {
         );
     }
 
-    /// 文件用了 Lombok 也照样报 JDK 类型上确定找不到的成员和确定不匹配的实参；
-    /// Lombok 可能生成的（不带限定符的名字、Lombok 类自己的成员、`@ExtensionMethod`）不报。
+    /// 文件用了没建模的 Lombok 注解（这里是 `@ExtensionMethod`）也照样报 JDK 类型上确定找不到的
+    /// 成员和确定不匹配的实参；Lombok 可能生成的（不带限定符的名字、本文件类的成员、
+    /// `@ExtensionMethod` 给值加的方法）不报。
     #[test]
     fn lombok_files_report_missing_members_of_other_types() {
         let diags = check(
@@ -2369,6 +2370,176 @@ class Ext {
             reported,
             ["noSuch", "parseInt", "max", "noField"],
             "{diags:?}"
+        );
+    }
+
+    fn unresolved_members(diags: &[(DiagnosticCode, String)]) -> Vec<&str> {
+        diags
+            .iter()
+            .filter(|(code, _)| {
+                matches!(
+                    code,
+                    DiagnosticCode::UnresolvedName
+                        | DiagnosticCode::UnresolvedField
+                        | DiagnosticCode::UnresolvedMethod
+                        | DiagnosticCode::ArgumentMismatch
+                )
+            })
+            .map(|(_, text)| text.as_str())
+            .collect()
+    }
+
+    /// 只用了生成的成员都建模了的 Lombok 注解（或者只 import 不用）：生成的 getter / setter /
+    /// `log` 照常解析，不存在的名字、不匹配的实参照样报。Lombok 不在类路径上也一样。
+    #[test]
+    fn lombok_files_with_modeled_annotations_report_unqualified_names() {
+        let diags = check(
+            r#"
+import lombok.Data;
+import lombok.extern.slf4j.Slf4j;
+
+@Data
+@Slf4j
+class Main {
+    private String name;
+    String helper(int x) { return ""; }
+    void f() {
+        log.info("x");
+        getName().length();
+        setName("a");
+        helper(1);
+        missing();
+        int a = undefinedVar;
+        this.generated();
+        helper(1, 2);
+        getNmae();
+    }
+}
+"#,
+        );
+        assert_eq!(
+            unresolved_members(&diags),
+            ["missing", "undefinedVar", "generated", "helper", "getNmae"],
+            "{diags:?}"
+        );
+        let diags = check(
+            r#"
+import lombok.Getter;
+
+class Main {
+    void f() {
+        missing();
+    }
+}
+"#,
+        );
+        assert_eq!(unresolved_members(&diags), ["missing"], "{diags:?}");
+    }
+
+    /// Lombok 在类路径上时按解析出来的注解判断：别的库的注解不算 Lombok 的用法；生成的成员没建模的
+    /// 注解（方法上的 `@Delegate`、`@Helper`、`@CustomLog`）和 `lombok.*` 下解析不了的注解，让整个文件里
+    /// 不带限定符的名字、文件里的类及其子类的成员都不报。
+    #[test]
+    fn lombok_annotations_without_modeled_members_keep_names_unreported() {
+        let errors = errors_in_all_files(
+            r#"
+//- /lombok/Getter.java
+package lombok;
+public @interface Getter {}
+//- /lombok/experimental/Delegate.java
+package lombok.experimental;
+public @interface Delegate {}
+//- /lombok/experimental/Helper.java
+package lombok.experimental;
+public @interface Helper {}
+//- /lombok/CustomLog.java
+package lombok;
+public @interface CustomLog {}
+//- /other/Service.java
+package other;
+public @interface Service {}
+//- /app/Modeled.java
+package app;
+import lombok.*;
+import other.*;
+
+@Service
+class Modeled {
+    @Getter String name;
+    void f() {
+        getName().length();
+        modeledMissing();
+    }
+}
+//- /app/Delegating.java
+package app;
+import lombok.experimental.Delegate;
+
+class Delegating {
+    @Delegate Runnable task() { return null; }
+    void f() {
+        run();
+    }
+}
+//- /app/Sub.java
+package app;
+
+class Sub extends Delegating {
+    void g() {
+        run();
+        this.run();
+    }
+}
+//- /app/Helping.java
+package app;
+import lombok.experimental.Helper;
+
+class Helping {
+    void f() {
+        @Helper class H {
+            void help() {}
+        }
+        help();
+    }
+}
+//- /app/Logging.java
+package app;
+import lombok.CustomLog;
+
+@CustomLog
+class Logging {
+    void f() {
+        log.info("x");
+    }
+}
+//- /app/Unknown.java
+package app;
+import lombok.*;
+
+@NotYetKnown
+class Unknown {
+    void f() {
+        generatedByUnknown();
+    }
+}
+"#,
+        );
+        let unresolved: Vec<(&str, &str)> = errors
+            .iter()
+            .filter(|(_, code, _)| {
+                matches!(
+                    code,
+                    DiagnosticCode::UnresolvedName
+                        | DiagnosticCode::UnresolvedMethod
+                        | DiagnosticCode::ArgumentMismatch
+                )
+            })
+            .map(|(path, _, text)| (path.as_str(), text.as_str()))
+            .collect();
+        assert_eq!(
+            unresolved,
+            [("/app/Modeled.java", "modeledMissing")],
+            "{errors:?}"
         );
     }
 
