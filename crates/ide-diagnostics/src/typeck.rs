@@ -261,6 +261,9 @@ fn private_access(
 ///
 /// 从引用处往外走到提供实例的那层类，途中经过静态成员（或者走出体时体本身是静态的）
 /// 就是静态上下文：声明在静态上下文里的匿名类 / 局部类没有外层实例。
+///
+/// 匿名类 / 局部类体里的简单名引用采用严格白名单：只有在明确的普通表达式位置、
+/// 沿途每层嵌套类的父类型首段唯一无歧义、且候选成员按名字在路径和静态导入里唯一时才报。
 fn static_context(
     db: &dyn Db,
     sema: &Semantics<'_>,
@@ -283,6 +286,11 @@ fn static_context(
         }
         BodyId::Field(field) => field_flags(db, field).is_some_and(|f| f.is_static()),
         BodyId::Initializer { .. } => has_static(node),
+    };
+    let in_nested_class = |n: &SyntaxNode| {
+        n.ancestors()
+            .take_while(|a| a != node)
+            .any(|a| a.kind() == SyntaxKind::CLASS_BODY || ast::TypeDecl::can_cast(a.kind()))
     };
     // `supplies` 判断一层局部类 / 匿名类的类体是不是提供实例的类；`None` 表示拿不准，不报。
     // 走出体时由 `outer_supplies` 判断体所在的类或它的外层类是不是提供实例的类
@@ -321,58 +329,168 @@ fn static_context(
         };
         (inner && crate::hierarchy_is_resolved(db, class)).then_some(false)
     };
-    // shortcut: 解析器 local_class_in 不区分块作用域与声明顺序且共用字段 / 初始化块作用域，同体或同初始化作用域存在同名局部类时父类型首段可能指错，保守跳过
-    let local_type_names = std::cell::OnceCell::new();
-    let has_shadowed_super = |class_body: &SyntaxNode| -> bool {
-        let names = local_type_names.get_or_init(|| {
-            let mut set: rustc_hash::FxHashSet<_> = node
-                .descendants()
-                .filter(|n| n != node)
-                .filter_map(ast::TypeDecl::cast)
-                .filter(|decl| {
-                    !decl
-                        .syntax()
-                        .parent()
-                        .is_some_and(|p| p.kind() == SyntaxKind::CLASS_BODY)
-                })
-                .filter_map(|decl| decl.name())
-                .map(|n| n.text())
-                .collect();
-            if matches!(body, BodyId::Field(_) | BodyId::Initializer { .. }) {
-                let outer = body.class().binary_name(db);
-                for local in &hir::item_tree(db, file).local_classes {
-                    if !local.name.is_empty() && local.outer == outer && local.owner.is_none() {
-                        set.insert(local.name.clone());
-                    }
-                }
+    // 规则 1（位置白名单）：嵌套类体里的简单名只在明确的普通值表达式位置或无接收者调用位置检查
+    let in_plain_expr_position = |name: &SyntaxNode, parent: &SyntaxNode| match parent.kind() {
+        SyntaxKind::METHOD_CALL => ast::MethodCall::cast(parent.clone()).is_some_and(|c| {
+            c.receiver().is_none() && c.name_ref().is_some_and(|n| n.syntax() == name)
+        }),
+        SyntaxKind::NAME_EXPR => {
+            let mut expr = parent.clone();
+            while let Some(p) = expr.parent().filter(|p| p.kind() == SyntaxKind::PAREN_EXPR) {
+                expr = p;
             }
-            set
-        });
-        if names.is_empty() {
+            matches!(
+                expr.parent().map(|p| p.kind()),
+                Some(
+                    SyntaxKind::BINARY_EXPR
+                        | SyntaxKind::UNARY_EXPR
+                        | SyntaxKind::POSTFIX_EXPR
+                        | SyntaxKind::ASSIGN_EXPR
+                        | SyntaxKind::CONDITIONAL_EXPR
+                        | SyntaxKind::CAST_EXPR
+                        | SyntaxKind::INSTANCEOF_EXPR
+                        | SyntaxKind::ARRAY_ACCESS
+                        | SyntaxKind::ARRAY_INITIALIZER
+                        | SyntaxKind::ARG_LIST
+                        | SyntaxKind::RETURN_STMT
+                        | SyntaxKind::YIELD_STMT
+                        | SyntaxKind::THROW_STMT
+                        | SyntaxKind::VARIABLE_DECLARATOR
+                        | SyntaxKind::IF_STMT
+                        | SyntaxKind::WHILE_STMT
+                        | SyntaxKind::DO_WHILE_STMT
+                        | SyntaxKind::FOR_STMT
+                        | SyntaxKind::FOREACH_STMT
+                        | SyntaxKind::ASSERT_STMT
+                        | SyntaxKind::SYNCHRONIZED_STMT
+                        | SyntaxKind::SWITCH_STMT
+                        | SyntaxKind::SWITCH_EXPR
+                        | SyntaxKind::SWITCH_CASE
+                        | SyntaxKind::EXPR_STMT
+                        | SyntaxKind::LAMBDA_EXPR
+                )
+            )
+        }
+        _ => false,
+    };
+    // 规则 3（父类型首段唯一）：嵌套类的每个显式父类型首段在文件、局部类、单类型导入和同包里不冲突，
+    // 且解析到的每个直接父类型都是 JDK / 依赖库公开类或本文件非局部类
+    let tree_cell = std::cell::OnceCell::new();
+    let nested_super_is_unambiguous = |class_body: &SyntaxNode, class: ClassId| -> bool {
+        if !hierarchy_is_resolved(db, class) {
             return false;
         }
         let Some(decl) = class_body.parent() else {
             return false;
         };
-        let starts_with_local = |ty: ast::Type| match ty {
-            ast::Type::ClassType(mut ct) => {
-                while let Some(q) = ct.qualifier() {
-                    ct = q;
-                }
-                ct.name_ref().is_some_and(|n| names.contains(&n.text()))
+        let written: Vec<ast::Type> = if let Some(new_expr) = ast::NewExpr::cast(decl.clone()) {
+            if new_expr.qualifier().is_some() {
+                return false;
             }
-            _ => false,
-        };
-        if let Some(new_expr) = ast::NewExpr::cast(decl.clone()) {
-            return new_expr.qualifier().is_none() && new_expr.ty().is_some_and(starts_with_local);
-        }
-        ast::TypeDecl::cast(decl).is_some_and(|td| {
+            let Some(ty) = new_expr.ty() else {
+                return false;
+            };
+            vec![ty]
+        } else if decl.kind() == SyntaxKind::ENUM_CONSTANT {
+            Vec::new()
+        } else if let Some(td) = ast::TypeDecl::cast(decl) {
             td.extends_clause()
                 .into_iter()
                 .flat_map(|c| c.types())
                 .chain(td.implements_clause().into_iter().flat_map(|c| c.types()))
-                .any(starts_with_local)
-        })
+                .collect()
+        } else {
+            return false;
+        };
+        let direct = hir::direct_supers(db, class);
+        let supers_trusted = direct.iter().copied().all(|sup| {
+            let is_public_binary = matches!(
+                hir::class_origin(db, sup),
+                Some(hir::ClassOrigin::Binary { .. })
+            ) && class_header(db, sup)
+                .is_some_and(|h| h.flags.visibility() == Visibility::Public);
+            let is_same_file_non_local = hir::class_decl_file(db, sup) == Some(file)
+                && class_header(db, sup).is_some_and(|h| !h.flags.contains(Modifiers::LOCAL_CLASS));
+            is_public_binary || is_same_file_non_local
+        });
+        if !supers_trusted {
+            return false;
+        }
+        if written.is_empty() {
+            return true;
+        }
+        let tree = tree_cell.get_or_init(|| hir::item_tree(db, file));
+        let direct_binaries: Vec<_> = direct.iter().map(|c| c.binary_name(db)).collect();
+        let pkg = tree.package.as_str();
+        let pkg_classes = hir::package_classes(db, pkg);
+        for ty in written {
+            let ast::Type::ClassType(ct) = ty else {
+                return false;
+            };
+            let qualified = ct.qualifier().is_some();
+            let mut first = ct;
+            while let Some(q) = first.qualifier() {
+                first = q;
+            }
+            let Some(first_name) = first.name_ref().map(|n| n.text()) else {
+                return false;
+            };
+            // 文件里有任何同名局部类就保守跳过
+            if tree.local_classes.iter().any(|l| l.name == first_name) {
+                return false;
+            }
+            let file_matches: Vec<&str> = tree
+                .classes
+                .iter()
+                .filter(|c| c.name == first_name)
+                .map(|c| c.binary_name.as_str())
+                .collect();
+            if qualified {
+                if !file_matches.is_empty() {
+                    return false;
+                }
+            } else {
+                match file_matches.as_slice() {
+                    [] => {}
+                    [only] if direct_binaries.iter().any(|b| b.as_str() == *only) => {}
+                    _ => return false,
+                }
+            }
+            // 同包有同名顶层类时，必须确实解析到它（不能是跨包不可访问的成员类）
+            if pkg_classes.contains(&first_name) {
+                if qualified {
+                    return false;
+                }
+                let expected = if pkg.is_empty() {
+                    first_name.to_string()
+                } else {
+                    format!("{pkg}/{first_name}")
+                };
+                if !direct_binaries.iter().any(|b| b.as_str() == expected) {
+                    return false;
+                }
+            }
+            // 单类型导入里如果出现同名类型，必须唯一且指向已解析的直接父类型
+            for imp in tree.imports.iter().filter(|i| !i.is_on_demand) {
+                if imp.segments.last().is_some_and(|last| *last == first_name) {
+                    if qualified {
+                        return false;
+                    }
+                    let imported = if imp.is_static {
+                        imp.segments.split_last().and_then(|(last, prefix)| {
+                            hir::resolve_qualified_class_from(db, Some(file), prefix)
+                                .and_then(|c| hir::member_type(db, c, last))
+                        })
+                    } else {
+                        hir::resolve_qualified_class_from(db, Some(file), &imp.segments)
+                    };
+                    if !imported.is_some_and(|c| direct.contains(&c)) {
+                        return false;
+                    }
+                }
+            }
+        }
+        true
     };
     for this in node.descendants().filter(|n| {
         matches!(n.kind(), SyntaxKind::THIS_EXPR | SyntaxKind::SUPER_EXPR)
@@ -424,26 +542,17 @@ fn static_context(
         let Some(parent) = name.parent() else {
             continue;
         };
-        // `X.this` / `X.super` / `X.class` 的限定名始终是类型，不当作实例字段
-        let in_type_qualifier = |expr: &SyntaxNode| {
-            let mut cur = expr.clone();
-            while let Some(p) = cur.parent() {
-                match p.kind() {
-                    SyntaxKind::FIELD_ACCESS => cur = p,
-                    SyntaxKind::THIS_EXPR | SyntaxKind::SUPER_EXPR | SyntaxKind::CLASS_LITERAL => {
-                        return true;
-                    }
-                    _ => return false,
+        let nested = in_nested_class(&name);
+        let unqualified = if nested {
+            in_plain_expr_position(&name, &parent)
+        } else {
+            match parent.kind() {
+                SyntaxKind::NAME_EXPR => true,
+                SyntaxKind::METHOD_CALL => {
+                    ast::MethodCall::cast(parent.clone()).is_some_and(|c| c.receiver().is_none())
                 }
+                _ => false,
             }
-            false
-        };
-        let unqualified = match parent.kind() {
-            SyntaxKind::NAME_EXPR => !in_type_qualifier(&parent),
-            SyntaxKind::METHOD_CALL => {
-                ast::MethodCall::cast(parent.clone()).is_some_and(|c| c.receiver().is_none())
-            }
-            _ => false,
         };
         if !unqualified {
             continue;
@@ -549,29 +658,206 @@ fn static_context(
                 });
             unambiguous.then_some(true)
         };
-        let supplies = |class_body: &SyntaxNode| {
-            if has_shadowed_super(class_body) {
-                return None;
-            }
-            let class = sema.local_class_of_body(file, class_body)?;
-            match decide(class)? {
-                true => Some(true),
-                false => pass_through(class_body, class),
-            }
-        };
-        // 走出体之后，体所在的类和它的外层类由内向外第一个有这个名字成员的类决定；都没有时是只经
-        // 静态导入可见的实例成员，名字其实指向别的静态成员（hir-ty 解析时没区分），不报
-        let outer_supplies = || {
-            for class in std::iter::successors(Some(body.class()), |&c| hir::outer_class(db, c)) {
-                match decide(class) {
-                    Some(true) => return true,
-                    Some(false) => {}
-                    None => return false,
+        let reported = if !nested {
+            // 普通静态方法 / static {} 保持原有判断
+            let outer_supplies = || {
+                for class in std::iter::successors(Some(body.class()), |&c| hir::outer_class(db, c))
+                {
+                    match decide(class) {
+                        Some(true) => return true,
+                        Some(false) => {}
+                        None => return false,
+                    }
+                }
+                false
+            };
+            is_static && outer_supplies()
+        } else {
+            // 嵌套类体里：沿途记录所有中间嵌套类，先通过规则 3（父类型首段唯一）和规则 2（候选按名唯一）
+            let mut visited_nested: Vec<ClassId> = Vec::new();
+            let mut static_seen = false;
+            let mut supplier: Option<ClassId> = None;
+            let mut ok = true;
+            for ancestor in name.ancestors().skip(1) {
+                if &ancestor == node {
+                    if static_seen || is_static {
+                        for class in
+                            std::iter::successors(Some(body.class()), |&c| hir::outer_class(db, c))
+                        {
+                            match decide(class) {
+                                Some(true) => {
+                                    supplier = Some(class);
+                                    break;
+                                }
+                                Some(false) => {}
+                                None => {
+                                    ok = false;
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    break;
+                }
+                match ancestor.kind() {
+                    SyntaxKind::METHOD_DECL
+                    | SyntaxKind::FIELD_DECL
+                    | SyntaxKind::INITIALIZER_BLOCK => {
+                        static_seen |= has_static(&ancestor);
+                    }
+                    SyntaxKind::CLASS_BODY => {
+                        let Some(class) = sema.local_class_of_body(file, &ancestor) else {
+                            ok = false;
+                            break;
+                        };
+                        if !nested_super_is_unambiguous(&ancestor, class) {
+                            ok = false;
+                            break;
+                        }
+                        visited_nested.push(class);
+                        match decide(class) {
+                            Some(true) => {
+                                if static_seen {
+                                    supplier = Some(class);
+                                }
+                                break;
+                            }
+                            Some(false) => {
+                                if pass_through(&ancestor, class).is_none() {
+                                    ok = false;
+                                    break;
+                                }
+                            }
+                            None => {
+                                ok = false;
+                                break;
+                            }
+                        }
+                    }
+                    _ => {}
                 }
             }
-            false
+            match (ok, supplier) {
+                (true, Some(supplier)) => {
+                    // 规则 2（按名字唯一）：收集路径上全部外层类、中间嵌套类及其祖先，再查静态导入；
+                    // 不看可访问性、作用域和声明顺序，多于一个候选就沉默（同一类层次内同名同参覆写除外）
+                    let text = name.text().to_string();
+                    let mut path_classes: rustc_hash::FxHashSet<ClassId> =
+                        rustc_hash::FxHashSet::default();
+                    let mut hierarchies_ok = true;
+                    for c in visited_nested
+                        .into_iter()
+                        .chain(std::iter::successors(Some(body.class()), |&c| {
+                            hir::outer_class(db, c)
+                        }))
+                    {
+                        if !hierarchy_is_resolved(db, c) {
+                            hierarchies_ok = false;
+                            break;
+                        }
+                        path_classes.insert(c);
+                        path_classes.extend(hir::all_supers(db, c).iter().copied());
+                    }
+                    let static_import_conflict = || {
+                        let scope = hir::file_scope(db, file);
+                        for imp in scope.static_imports() {
+                            if !imp.is_on_demand {
+                                if imp.segments.last().is_some_and(|last| last == &text) {
+                                    return true;
+                                }
+                                continue;
+                            }
+                            let Some(imp_class) =
+                                hir::resolve_qualified_class_from(db, Some(file), &imp.segments)
+                            else {
+                                return true;
+                            };
+                            if !hierarchy_is_resolved(db, imp_class) {
+                                return true;
+                            }
+                            let supers = hir::all_supers(db, imp_class);
+                            for c in std::iter::once(imp_class).chain(supers.iter().copied()) {
+                                let Some(data) = class_data(db, c) else {
+                                    return true;
+                                };
+                                let has = if is_field {
+                                    data.field_named(&text).is_some()
+                                } else {
+                                    data.methods_named(&text).next().is_some()
+                                };
+                                if has {
+                                    return true;
+                                }
+                            }
+                        }
+                        false
+                    };
+                    if !hierarchies_ok || static_import_conflict() {
+                        false
+                    } else if is_field {
+                        let mut count = 0usize;
+                        let mut matches_picked = false;
+                        let mut loaded = true;
+                        for &c in &path_classes {
+                            let Some(data) = class_data(db, c) else {
+                                loaded = false;
+                                break;
+                            };
+                            if let Some((idx, _)) = data.field_named(&text) {
+                                count += 1;
+                                if (c, idx) == picked {
+                                    matches_picked = true;
+                                }
+                            }
+                        }
+                        loaded && count == 1 && matches_picked
+                    } else {
+                        let picked_arity = class_data(db, picked.0)
+                            .and_then(|d| d.methods.get(picked.1 as usize).map(|m| m.params.len()));
+                        let supplier_supers = hir::all_supers(db, supplier);
+                        let mut found_picked = false;
+                        let mut unique = picked_arity.is_some();
+                        for &c in &path_classes {
+                            let Some(data) = class_data(db, c) else {
+                                unique = false;
+                                break;
+                            };
+                            let iface = data.is_interface();
+                            let mut per_class = 0usize;
+                            for (idx, m) in data.methods_named(&text) {
+                                per_class += 1;
+                                let in_supplier_hierarchy =
+                                    c == supplier || supplier_supers.contains(&c);
+                                let inherited_visible = c == supplier
+                                    || match m.flags.visibility() {
+                                        Visibility::Public | Visibility::Protected => true,
+                                        Visibility::Package => iface,
+                                        Visibility::Private => false,
+                                    };
+                                if per_class > 1
+                                    || !in_supplier_hierarchy
+                                    || !inherited_visible
+                                    || m.flags.is_static()
+                                    || Some(m.params.len()) != picked_arity
+                                {
+                                    unique = false;
+                                    break;
+                                }
+                                if (c, idx) == picked {
+                                    found_picked = true;
+                                }
+                            }
+                            if !unique {
+                                break;
+                            }
+                        }
+                        unique && found_picked
+                    }
+                }
+                _ => false,
+            }
         };
-        if !static_before(&name, &supplies, &outer_supplies) {
+        if !reported {
             continue;
         }
         out.push(error(
