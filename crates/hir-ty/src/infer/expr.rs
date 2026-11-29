@@ -19,7 +19,7 @@ use crate::{
     },
     method_resolution::{certainly_violates_bounds, mentions_type_param, resolve_call, Arg, Call},
     subtype::{binary_numeric_promotion, is_subtype},
-    ty::{Subst, Ty},
+    ty::{is_anonymous, Subst, Ty},
 };
 
 /// 表达式位置上的一个名字可能是值，也可能只是类型名或包名（作为限定符）。
@@ -479,23 +479,7 @@ impl InferCtx<'_> {
                     return Value::Ty(result);
                 };
                 self.infer_class_body(&body, result.clone());
-                // `new T() { ... }.member`：直接访问匿名类自己声明的成员时按匿名类本身的类型；
-                // 别处仍按父类型（避免泛型推断把匿名类型传播出去）
-                let mut outer = it.syntax().clone();
-                while let Some(parent) = outer
-                    .parent()
-                    .filter(|p| p.kind() == SyntaxKind::PAREN_EXPR)
-                {
-                    outer = parent;
-                }
-                let is_receiver = outer.parent().is_some_and(|p| {
-                    matches!(p.kind(), SyntaxKind::FIELD_ACCESS | SyntaxKind::METHOD_CALL)
-                        && p.first_child().is_some_and(|first| first == outer)
-                });
-                match self.class_of_body(&body) {
-                    Some(class) if is_receiver => this_ty(db, class),
-                    _ => result,
-                }
+                self.anonymous_new_ty(it, &body, result)
             }
             ast::Expr::ArrayCreationExpr(it) => {
                 let mut ty = it.element_type().map_or(Ty::Unknown, |t| self.lower_ty(&t));
@@ -677,6 +661,78 @@ impl InferCtx<'_> {
 
     // 下面几种表达式单独成函数（不内联）：`infer_value_inner` 随表达式的嵌套层层递归，
     // 它的栈帧要尽量小
+
+    /// `new T(..) { ... }` 的类型。值只经过括号、条件表达式的分支、switch 表达式的分支结果，
+    /// 最后用作接收者或 `var` 的初始值时，类型是匿名类本身（javac 也这样）；别处仍按父类型
+    /// `result`，避免泛型推断把匿名类型传播出去。没有登记成类的匿名类（`outer.new Inner() { ... }`）
+    /// 表示不出来：访问它自己声明的成员、或用作 `var` 的初始值时按未知处理。
+    #[inline(never)]
+    fn anonymous_new_ty(&self, it: &ast::NewExpr, body: &ast::ClassBody, result: Ty) -> Ty {
+        let mut outer = it.syntax().clone();
+        while let Some(parent) = outer.parent() {
+            outer = match parent.kind() {
+                SyntaxKind::PAREN_EXPR => parent,
+                SyntaxKind::CONDITIONAL_EXPR
+                    if ast::ConditionalExpr::cast(parent.clone())
+                        .and_then(|c| c.condition())
+                        .is_none_or(|c| c.syntax() != &outer) =>
+                {
+                    parent
+                }
+                // `case X -> expr;` 和 `yield expr;`：值是所在 switch 表达式的结果
+                SyntaxKind::EXPR_STMT | SyntaxKind::YIELD_STMT => {
+                    let is_result = parent.kind() == SyntaxKind::YIELD_STMT
+                        || parent
+                            .parent()
+                            .is_some_and(|p| p.kind() == SyntaxKind::SWITCH_CASE);
+                    let switch = parent.ancestors().find(|a| {
+                        matches!(
+                            a.kind(),
+                            SyntaxKind::SWITCH_EXPR
+                                | SyntaxKind::SWITCH_STMT
+                                | SyntaxKind::LAMBDA_EXPR
+                                | SyntaxKind::CLASS_BODY
+                        )
+                    });
+                    match switch {
+                        Some(switch) if is_result && switch.kind() == SyntaxKind::SWITCH_EXPR => {
+                            switch
+                        }
+                        _ => break,
+                    }
+                }
+                _ => break,
+            };
+        }
+        let member_name = outer.parent().and_then(|p| {
+            if p.first_child().is_none_or(|first| first != outer) {
+                return None;
+            }
+            match p.kind() {
+                SyntaxKind::FIELD_ACCESS => ast::FieldAccess::cast(p)?.name_ref(),
+                SyntaxKind::METHOD_CALL => ast::MethodCall::cast(p)?.name_ref(),
+                _ => None,
+            }
+            .map(|n| n.text())
+        });
+        let var_init = outer.parent().is_some_and(|p| {
+            p.kind() == SyntaxKind::VARIABLE_DECLARATOR
+                && p.parent()
+                    .and_then(|decl| match decl.kind() {
+                        SyntaxKind::LOCAL_VAR_DECL => ast::LocalVarDecl::cast(decl)?.ty(),
+                        SyntaxKind::RESOURCE => ast::Resource::cast(decl)?.ty(),
+                        _ => None,
+                    })
+                    .is_some_and(|t| self.is_inferred_local_type(&t))
+        });
+        match self.class_of_body(body) {
+            Some(class) if member_name.is_some() || var_init => this_ty(self.db, class),
+            None if var_init || member_name.is_some_and(|name| declares_member(body, &name)) => {
+                Ty::Unknown
+            }
+            _ => result,
+        }
+    }
 
     #[inline(never)]
     fn infer_array_access(&mut self, it: &ast::ArrayAccess) -> Ty {
@@ -3481,9 +3537,23 @@ impl InferCtx<'_> {
                 }
                 let (a, b) = (a.boxed(db), b.boxed(db));
                 if is_subtype(db, &a, &b) {
-                    b
-                } else {
-                    a
+                    return b;
+                }
+                if is_subtype(db, &b, &a) {
+                    return a;
+                }
+                // 两个不相关的匿名类（两个分支各 `new T() { ... }`）：换成各自的父类型再合并
+                let widen = |ty: &Ty| match ty {
+                    Ty::Class(class, args) if is_anonymous(db, *class) => {
+                        class_supertypes(db, *class)
+                            .first()
+                            .map(|sup| sup.subst(&Subst::for_class(db, *class, args)))
+                    }
+                    _ => None,
+                };
+                match (widen(&a), widen(&b)) {
+                    (None, None) => a,
+                    (wa, wb) => self.merge_branches(&wa.unwrap_or(a), &wb.unwrap_or(b)),
                 }
             }
         }
@@ -3508,4 +3578,15 @@ pub(crate) fn has_declared_type(expr: &ast::Expr) -> bool {
         }
         _ => false,
     }
+}
+
+/// 匿名类的类体自己声明了这个名字的方法或字段。
+fn declares_member(body: &ast::ClassBody, name: &str) -> bool {
+    body.members().any(|member| match member {
+        ast::Member::MethodDecl(m) => m.name().is_some_and(|n| n.text() == name),
+        ast::Member::FieldDecl(f) => f
+            .declarators()
+            .any(|d| d.name().is_some_and(|n| n.text() == name)),
+        _ => false,
+    })
 }

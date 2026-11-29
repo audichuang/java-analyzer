@@ -320,7 +320,7 @@ impl Ty {
 }
 
 /// 源码里的匿名类（二进制名的最后一段是数字时才去查类）。
-fn is_anonymous(db: &dyn Db, class: ClassId) -> bool {
+pub(crate) fn is_anonymous(db: &dyn Db, class: ClassId) -> bool {
     let binary = class.binary_name(db);
     let last = binary.rsplit('$').next().unwrap_or("");
     binary.contains('$')

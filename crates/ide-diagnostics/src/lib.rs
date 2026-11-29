@@ -2921,6 +2921,92 @@ class Main {
         assert!(errors.is_empty(), "{errors:#?}");
     }
 
+    /// 匿名类实例经过括号、条件表达式、switch 表达式的分支、`try (var ...)` 用作接收者时，
+    /// 类型是匿名类本身；限定的 `outer.new Inner() { ... }` 没有登记成类，访问它自己声明的成员时
+    /// 不报错。javac 编译无错误。
+    #[test]
+    fn no_false_errors_from_anonymous_class_receivers() {
+        let errors = errors_in_all_files(
+            r#"
+//- /app/Main.java
+package app;
+
+public class Main {
+    public class Inner implements AutoCloseable {
+        public void close() {}
+    }
+    static class Res implements AutoCloseable {
+        public void close() {}
+    }
+    static class Base {
+        Object self() { return this; }
+    }
+
+    int use(Main outer, boolean b, int k) {
+        outer.new Inner() { void extra() {} }.extra();
+        int f = outer.new Inner() { int f = 1; }.f;
+        try (var r = new Res() { void extra() {} }) {
+            r.extra();
+        }
+        try (var r = outer.new Inner() { void extra() {} }) {
+            r.extra();
+        }
+        (switch (k) { default -> new Res() { void extra() {} }; }).extra();
+        (b ? new Res() { void extra() {} } : null).extra();
+        var s = switch (k) {
+            default -> {
+                yield new Res() { void extra() {} };
+            }
+        };
+        s.extra();
+        (switch (k) { default -> new Base() { @Override String self() { return ""; } }; })
+            .self()
+            .length();
+        return f;
+    }
+}
+"#,
+        );
+        assert!(errors.is_empty(), "{errors:#?}");
+    }
+
+    /// 匿名类上确实没有的成员仍然报错（javac 报 cannot find symbol）。
+    #[test]
+    fn missing_members_of_anonymous_class_receivers_are_reported() {
+        let errors = errors_in_all_files(
+            r#"
+//- /app/Main.java
+package app;
+
+public class Main {
+    public class Inner {}
+    static class Res implements AutoCloseable {
+        public void close() {}
+    }
+
+    void use(Main outer, int k) {
+        outer.new Inner() { void extra() {} }.missing1();
+        try (var r = new Res() { void extra() {} }) {
+            r.missing2();
+        }
+        (switch (k) { default -> new Res() { void extra() {} }; }).missing3();
+        // 两个分支是不同的匿名类：结果是父类型 `Res`，上面没有 `extra`
+        (switch (k) {
+            case 0 -> new Res() { void extra() {} };
+            default -> new Res() { void extra() {} };
+        }).extra();
+    }
+}
+"#,
+        );
+        let names: Vec<_> = errors.iter().map(|(_, _, text)| text.as_str()).collect();
+        assert_eq!(
+            names,
+            ["missing1", "missing2", "missing3", "extra"],
+            "{errors:#?}"
+        );
+    }
+
     #[test]
     fn no_false_errors_from_type_name_lookup() {
         let errors = errors_in_all_files(
