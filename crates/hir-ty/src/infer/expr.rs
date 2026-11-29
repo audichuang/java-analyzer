@@ -79,30 +79,6 @@ fn method_ref_target<'a>(
     let more_specific = |a: &[Ty], b: &[Ty]| {
         a.len() == b.len() && a.iter().zip(b).all(|(x, y)| is_subtype(db, x, y))
     };
-    let varargs_match = || {
-        candidates.iter().find(|c| {
-            let sig = method_sig(db, c.id);
-            if !sig.varargs || sig.params.is_empty() {
-                return false;
-            }
-            let offset = usize::from(takes_receiver(c));
-            let fixed = sig.params.len() - 1;
-            if params.len() < offset + fixed {
-                return false;
-            }
-            let formals = c.param_tys(db);
-            let Some(Ty::Array(elem)) = formals.last() else {
-                return false;
-            };
-            params[offset..offset + fixed]
-                .iter()
-                .zip(&formals[..fixed])
-                .all(|(actual, formal)| crate::subtype::is_assignable(db, actual, formal))
-                && params[offset + fixed..]
-                    .iter()
-                    .all(|actual| crate::subtype::is_assignable(db, actual, elem))
-        })
-    };
     applicable
         .iter()
         .find(|(_, formals)| {
@@ -112,7 +88,6 @@ fn method_ref_target<'a>(
         })
         .or(applicable.first())
         .map(|(c, _)| *c)
-        .or_else(varargs_match)
         .or(shaped.first().map(|(c, _)| *c))
         .or(candidates.first())
 }
@@ -1179,7 +1154,9 @@ impl InferCtx<'_> {
             let mut found: Vec<MethodCandidate> = Vec::new();
             for (class, _) in imported.iter().filter(|(_, kind)| *kind == on_demand) {
                 for candidate in lookup_methods(db, &Ty::class(*class), name) {
-                    if method_flags(self, candidate.id).is_static()
+                    // 静态导入遵循隐藏规则（JLS §7.5.3），不带入仅用于 phase 3 的被隐藏静态可变参数候选
+                    if !candidate.varargs_only
+                        && method_flags(self, candidate.id).is_static()
                         && !found.iter().any(|c| c.id == candidate.id)
                     {
                         found.push(candidate);
@@ -2246,7 +2223,35 @@ impl InferCtx<'_> {
 
     /// 重载决议失败是不是确定的：要么所有候选的参数个数都对不上，
     /// 要么实参和所有候选的形参都是简单类型（不涉及泛型推断、lambda）。
+    /// 当候选里存在 `varargs_only` 项时，拆成"不含它们的原候选列表"和"每个 `varargs_only` 候选自身"
+    /// 分别判断，避免固定数组形参和可变参数形参互相拖垮不同路径的确定性。
     fn inapplicable_is_certain(
+        &self,
+        candidates: &[MethodCandidate],
+        args: &[Arg],
+        arg_exprs: &[ast::Expr],
+        call_receiver: &super::CallReceiver,
+    ) -> bool {
+        if candidates.iter().any(|c| c.varargs_only) {
+            let primary: Vec<MethodCandidate> = candidates
+                .iter()
+                .filter(|c| !c.varargs_only)
+                .cloned()
+                .collect();
+            return self.inapplicable_is_certain_inner(&primary, args, arg_exprs, call_receiver)
+                && candidates.iter().filter(|c| c.varargs_only).all(|c| {
+                    self.inapplicable_is_certain_inner(
+                        std::slice::from_ref(c),
+                        args,
+                        arg_exprs,
+                        call_receiver,
+                    )
+                });
+        }
+        self.inapplicable_is_certain_inner(candidates, args, arg_exprs, call_receiver)
+    }
+
+    fn inapplicable_is_certain_inner(
         &self,
         candidates: &[MethodCandidate],
         args: &[Arg],

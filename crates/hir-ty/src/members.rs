@@ -66,13 +66,14 @@ struct MethodSlot {
     /// 与 `primary.id` 对应的代换后形参类型；`primary` 被取代时同步更新，保持去重索引一致。
     params: Vec<Ty>,
     primary: MethodCandidate,
-    /// 同一签名下继承来的可变参数方法，供可变参数调用阶段使用。
-    varargs: Option<MethodCandidate>,
+    /// 同一签名下通过规则 (a) 非私有 与规则 (c) 接口查找阶段的可变参数候选（附带 `is_static`），
+    /// 等最终 `primary` 定下来后再逐个按规则 (b) 过滤并折叠。
+    varargs: Vec<(MethodCandidate, bool)>,
 }
 
 /// 接收者类型上名为 `name` 的全部方法（含继承来的重载）。被子类覆写的版本不重复出现；
-/// 继承自接口的非可变参数方法不遮蔽签名相同的可变参数方法，后者以 `varargs_only` 形态
-/// 留给可变参数调用阶段使用。
+/// 当最终 `primary` 非可变参数时，同签名下 javac 仍能看见的可变参数声明以 `varargs_only`
+/// 形态追加到末尾，只参与可变参数调用阶段。
 pub fn lookup_methods(db: &dyn Db, receiver: &Ty, name: &str) -> Vec<MethodCandidate> {
     let mut slots: Vec<MethodSlot> = Vec::new();
     for ty in all_super_tys(db, &Subst::capture_receiver(db, receiver)) {
@@ -99,18 +100,17 @@ pub fn lookup_methods(db: &dyn Db, receiver: &Ty, name: &str) -> Vec<MethodCandi
             };
             let params = candidate.param_tys(db);
             let is_varargs = method_sig(db, id).varargs;
+            // 规则 (a) 私有方法不作为 phase-3 候选；规则 (c) 无默认方法且从抽象前缀不可达的接口不参与
+            let eligible_varargs = is_varargs
+                && method.flags.visibility() != Visibility::Private
+                && !hidden_by_interface_phase(db, *class, receiver);
+            let is_static = method.flags.is_static();
             if let Some(slot) = slots
                 .iter_mut()
                 .find(|slot| same_signature(db, id, &params, slot.primary.id, &slot.params))
             {
-                if is_varargs {
-                    match &mut slot.varargs {
-                        Some(existing) if inherited_wins(db, existing, &candidate) => {
-                            *existing = candidate.clone();
-                        }
-                        Some(_) => {}
-                        None => slot.varargs = Some(candidate.clone()),
-                    }
+                if eligible_varargs {
+                    slot.varargs.push((candidate.clone(), is_static));
                 }
                 if inherited_wins(db, &slot.primary, &candidate) {
                     slot.primary = candidate;
@@ -118,7 +118,11 @@ pub fn lookup_methods(db: &dyn Db, receiver: &Ty, name: &str) -> Vec<MethodCandi
                 }
                 continue;
             }
-            let varargs = is_varargs.then(|| candidate.clone());
+            let varargs = if eligible_varargs {
+                vec![(candidate.clone(), is_static)]
+            } else {
+                Vec::new()
+            };
             slots.push(MethodSlot {
                 params,
                 primary: candidate,
@@ -130,21 +134,107 @@ pub fn lookup_methods(db: &dyn Db, receiver: &Ty, name: &str) -> Vec<MethodCandi
     let mut res = Vec::with_capacity(slots.len());
     let mut varargs_extras = Vec::new();
     for slot in slots {
-        // 继承自接口的非可变参数方法不遮蔽签名相同的可变参数方法，除非该接口就是接收者自身
-        // 或覆写声明在父类链上（JLS §15.12.2 / javac `Resolve.notOverriddenIn`）
-        let keep_varargs = !method_sig(db, slot.primary.id).varargs
-            && is_interface(slot.primary.id.class)
-            && receiver.as_class() != Some(slot.primary.id.class);
+        let primary_is_varargs = method_sig(db, slot.primary.id).varargs;
+        let primary_id = slot.primary.id;
         res.push(slot.primary);
-        if keep_varargs {
-            if let Some(mut varargs) = slot.varargs {
-                varargs.varargs_only = true;
-                varargs_extras.push(varargs);
+        if primary_is_varargs || slot.varargs.is_empty() {
+            continue;
+        }
+        // 规则 (b)（javac `Resolve.notOverriddenIn`）：逐个评估是否被类链上的最终 `primary` 遮蔽，
+        // 存活的可变参数候选按 `inherited_wins` 折叠出最具体的那个（如协变返回类型）。
+        let primary_class = primary_id.class;
+        let primary_in_receiver_or_class =
+            receiver.as_class() == Some(primary_class) || !is_interface(primary_class);
+        let primary_is_abstract =
+            method_data(db, primary_id).is_some_and(|m| m.flags.is_abstract());
+        let mut best: Option<MethodCandidate> = None;
+        for (candidate, is_static) in slot.varargs {
+            let hidden_by_class_chain = !is_static
+                && primary_in_receiver_or_class
+                && (!primary_is_abstract
+                    || hir_def::is_subclass_of(db, primary_class, candidate.id.class));
+            if hidden_by_class_chain {
+                continue;
             }
+            match &mut best {
+                Some(existing) if inherited_wins(db, existing, &candidate) => *existing = candidate,
+                Some(_) => {}
+                None => best = Some(candidate),
+            }
+        }
+        if let Some(mut varargs) = best {
+            varargs.varargs_only = true;
+            varargs_extras.push(varargs);
         }
     }
     res.extend(varargs_extras);
     res
+}
+
+/// 接口自身是否声明了任意默认方法（非抽象、非静态、非私有）。
+/// 读取完整 [`class_data`] 以确保方法修饰符改动会触发重新计算。
+fn interface_declares_default_method(db: &dyn Db, iface: ClassId) -> bool {
+    class_data(db, iface).is_some_and(|data| {
+        data.is_interface()
+            && data.methods.iter().any(|m| {
+                !m.is_constructor
+                    && !m.flags.is_abstract()
+                    && !m.flags.is_static()
+                    && m.flags.visibility() != Visibility::Private
+            })
+    })
+}
+
+/// 类型是否属于 javac `InterfaceLookupPhase` 的抽象前缀：接口、枚举或抽象类
+/// （`record` 与匿名类都是具体类）。
+fn in_abstract_prefix(header: &hir_def::ClassHeader) -> bool {
+    header.is_interface()
+        || header.kind == ClassKind::Enum
+        || (header.kind == ClassKind::Class && header.flags.is_abstract())
+}
+
+/// `iface` 是否从 `receiver` 父类链的抽象前缀可达：从 `receiver` 沿父类向上走到第一个
+/// 不属于抽象前缀的类之前，若某个被访问类的直接父接口 `I` 满足 `I == iface` 或 `I <: iface`，
+/// 则可达。
+fn reachable_from_abstract_prefix(db: &dyn Db, receiver: ClassId, iface: ClassId) -> bool {
+    let mut visited = Vec::new();
+    let mut current = Some(receiver);
+    while let Some(class) = current {
+        if visited.contains(&class) {
+            break;
+        }
+        let Some(header) = class_header(db, class) else {
+            break;
+        };
+        if !in_abstract_prefix(&header) {
+            break;
+        }
+        visited.push(class);
+        let mut superclass = None;
+        for &sup in hir_def::direct_supers(db, class).iter() {
+            if class_header(db, sup).is_some_and(|d| d.is_interface()) {
+                if hir_def::is_subclass_of(db, sup, iface) {
+                    return true;
+                }
+            } else if superclass.is_none() {
+                superclass = Some(sup);
+            }
+        }
+        current = superclass;
+    }
+    false
+}
+
+/// 规则 (c)（javac `InterfaceLookupPhase`）：`declaring` 是无默认方法的接口且从接收者
+/// 父类链的抽象前缀不可达时，该接口上的可变参数方法不作为 `varargs_only` 候选。
+/// 非类接收者（类型变量、交叉类型、数组）按可达处理。
+fn hidden_by_interface_phase(db: &dyn Db, declaring: ClassId, receiver: &Ty) -> bool {
+    let Some(receiver_class) = receiver.as_class() else {
+        return false;
+    };
+    class_header(db, declaring).is_some_and(|d| d.is_interface())
+        && !interface_declares_default_method(db, declaring)
+        && !reachable_from_abstract_prefix(db, receiver_class, declaring)
 }
 
 /// 两个方法在代换接收者类型参数后的签名是否覆写等价（JLS §8.4.4）。
@@ -297,7 +387,7 @@ pub fn all_fields(db: &dyn Db, receiver: &Ty) -> Vec<FieldCandidate> {
 /// 接收者类型上所有的方法（不含构造器），覆写关系已去重。
 pub fn all_methods(db: &dyn Db, receiver: &Ty) -> Vec<MethodCandidate> {
     let mut res: Vec<MethodCandidate> = Vec::new();
-    let mut seen: Vec<(Name, Vec<Ty>, usize)> = Vec::new();
+    let mut seen: Vec<((Name, Vec<Ty>), usize)> = Vec::new();
     for ty in all_super_tys(db, &Subst::capture_receiver(db, receiver)) {
         let Ty::Class(class, args) = &ty else {
             continue;
@@ -309,35 +399,27 @@ pub fn all_methods(db: &dyn Db, receiver: &Ty) -> Vec<MethodCandidate> {
         for (idx, method) in data.methods.iter().enumerate() {
             if method.is_constructor
                 || (data.is_interface()
-                    && (method.flags.is_static()
-                        || method.flags.visibility() == Visibility::Private)
+                    && method.flags.is_static()
                     && receiver.as_class() != Some(*class))
             {
                 continue;
             }
-            let id = MethodId {
-                class: *class,
-                idx: idx as u32,
-            };
             let candidate = MethodCandidate {
-                id,
+                id: MethodId {
+                    class: *class,
+                    idx: idx as u32,
+                },
                 subst: subst.clone(),
                 varargs_only: false,
             };
-            let params = candidate.param_tys(db);
-            if let Some((_, seen_params, at)) =
-                seen.iter_mut().find(|(seen_name, seen_params, at)| {
-                    *seen_name == method.name
-                        && same_signature(db, id, &params, res[*at].id, seen_params)
-                })
-            {
+            let key = (method.name.clone(), candidate.param_tys(db));
+            if let Some((_, at)) = seen.iter().find(|(k, _)| *k == key) {
                 if inherited_wins(db, &res[*at], &candidate) {
                     res[*at] = candidate;
-                    *seen_params = params;
                 }
                 continue;
             }
-            seen.push((method.name.clone(), params, res.len()));
+            seen.push((key, res.len()));
             res.push(candidate);
         }
     }

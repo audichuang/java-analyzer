@@ -3627,4 +3627,651 @@ class Main {
             )],
         );
     }
+
+    // --- round 2 pass 2: N1（具体类 / 规则 c 不再放行 javac 看不见的接口可变参数声明） ---
+
+    /// 具体类实现带 `default f(S[])` 的接口时，无默认方法的父接口 `A` 上的 `f(S...)` 不可见（p7）。
+    #[test]
+    fn varargs_dedupe_r2_p7_concrete_class_hides_no_default_iface_varargs() {
+        let diags = check(
+            r#"
+class S {}
+interface A { void f(S... a); }
+interface B extends A { default void f(S[] a) { System.out.println(a.length); } }
+class Main implements B {
+    void g() {
+        f();
+        this.f();
+        new Main().f();
+    }
+}
+"#,
+        );
+        assert_eq!(
+            diags,
+            [
+                (DiagnosticCode::ArgumentMismatch, "f".to_owned()),
+                (DiagnosticCode::ArgumentMismatch, "f".to_owned()),
+                (DiagnosticCode::ArgumentMismatch, "f".to_owned()),
+            ],
+        );
+    }
+
+    /// 具体子类继承实现了 `B` 的具体类时，`A.f(S...)` 仍不可见（q16）。
+    #[test]
+    fn varargs_dedupe_r2_q16_concrete_subclass_hides_no_default_iface_varargs() {
+        let diags = check(
+            r#"
+class S {}
+interface A { void f(S... a); }
+interface B extends A { default void f(S[] a) { System.out.println(a.length); } }
+class M implements B {}
+class N extends M {}
+class Main {
+    void g(N n) { n.f(); }
+}
+"#,
+        );
+        assert_eq!(diags, [(DiagnosticCode::ArgumentMismatch, "f".to_owned())]);
+    }
+
+    /// 抽象类继承具体类 `K`（`K` 实现 `B`）时，抽象前缀在 `K` 之前终止，`A` 不可达（q24）。
+    #[test]
+    fn varargs_dedupe_r2_q24_abstract_extending_concrete_hides_no_default_iface_varargs() {
+        let diags = check(
+            r#"
+class S {}
+interface A { void f(S... a); }
+interface B extends A { default void f(S[] a) { System.out.println(a.length); } }
+class K implements B {}
+abstract class L extends K {}
+class Main {
+    void g(L l) { l.f(); }
+}
+"#,
+        );
+        assert_eq!(diags, [(DiagnosticCode::ArgumentMismatch, "f".to_owned())]);
+    }
+
+    /// 接口里的 `static` 方法不算默认方法，不能让无默认方法的 `A` 在具体类上可见（q25）。
+    #[test]
+    fn varargs_dedupe_r2_q25_iface_static_method_not_default() {
+        let diags = check(
+            r#"
+class S {}
+interface A {
+    void f(S... a);
+    static void z() { System.out.println(1); }
+}
+interface B extends A { default void f(S[] a) { System.out.println(a.length); } }
+class M implements B {}
+class Main {
+    void g(M m) { m.f(); }
+}
+"#,
+        );
+        assert_eq!(diags, [(DiagnosticCode::ArgumentMismatch, "f".to_owned())]);
+    }
+
+    /// 接口里的 `private` 方法不算默认方法，不能让无默认方法的 `A` 在具体类上可见（q26）。
+    #[test]
+    fn varargs_dedupe_r2_q26_iface_private_method_not_default() {
+        let diags = check(
+            r#"
+class S {}
+interface A {
+    void f(S... a);
+    private void z() { if (this.hashCode() == 0) z(); }
+}
+interface B extends A { default void f(S[] a) { System.out.println(a.length); } }
+class M implements B {}
+class Main {
+    void g(M m) { m.f(); }
+}
+"#,
+        );
+        assert_eq!(diags, [(DiagnosticCode::ArgumentMismatch, "f".to_owned())]);
+    }
+
+    /// `record` 是具体类，`A.f(S...)` 不可见（q27b）。
+    #[test]
+    fn varargs_dedupe_r2_q27b_record_concrete_hides_no_default_iface_varargs() {
+        let diags = check(
+            r#"
+class S {}
+interface A { void f(S... a); }
+interface B extends A { default void f(S[] a) { System.out.println(a.length); } }
+record Rec() implements B {}
+class Main {
+    void g(Rec r) { r.f(); }
+}
+"#,
+        );
+        assert_eq!(diags, [(DiagnosticCode::ArgumentMismatch, "f".to_owned())]);
+    }
+
+    /// 匿名类是具体类，`new B() {}.f()` 看不到无默认方法的 `A.f(S...)`（q27c）。
+    #[test]
+    fn varargs_dedupe_r2_q27c_anonymous_class_concrete_hides_no_default_iface_varargs() {
+        let diags = check(
+            r#"
+class S {}
+interface A { void f(S... a); }
+interface B extends A { default void f(S[] a) { System.out.println(a.length); } }
+class Main {
+    void g() { new B() {}.f(); }
+}
+"#,
+        );
+        assert_eq!(diags, [(DiagnosticCode::ArgumentMismatch, "f".to_owned())]);
+    }
+
+    /// 多个父接口均无默认方法时，全部被接口查找阶段过滤（s3r）。
+    #[test]
+    fn varargs_dedupe_r2_s3r_multiple_no_default_ifaces_all_hidden() {
+        let diags = check(
+            r#"
+class S {}
+interface A { void f(S... a); }
+interface A2 { void f(S... a); }
+interface B extends A, A2 { default void f(S[] a) { System.out.println(a.length); } }
+class M implements B {}
+class Main {
+    void g(M m) { m.f(); }
+}
+"#,
+        );
+        assert_eq!(diags, [(DiagnosticCode::ArgumentMismatch, "f".to_owned())]);
+    }
+
+    /// 具体类实现以 `default f(S[])` 覆写 `A`/`B` 的子接口 `E` 时，`B.f(S...)` 不可见（s6r）。
+    #[test]
+    fn varargs_dedupe_r2_s6r_concrete_class_default_override_hides_no_default_varargs() {
+        let diags = check(
+            r#"
+class S {}
+interface A { void f(S[] a); }
+interface B { void f(S... a); }
+interface E extends A, B { default void f(S[] a) { System.out.println(a.length); } }
+class R implements E {}
+class Main {
+    void g(R r) { r.f(); }
+}
+"#,
+        );
+        assert_eq!(diags, [(DiagnosticCode::ArgumentMismatch, "f".to_owned())]);
+    }
+
+    // --- round 2 pass 2: N2（javac 看得见的可变参数声明不再误报） ---
+
+    /// 抽象父类声明抽象 `f(S[])` 但本身不是接口 `V` 的子类型时，不遮蔽 `L` 实现的 `V.f(S...)`（p1）。
+    #[test]
+    fn varargs_dedupe_r2_p1_unrelated_abstract_superclass_keeps_iface_varargs() {
+        let diags = check(
+            r#"
+class S {}
+interface V { void f(S... a); }
+abstract class K { public abstract void f(S[] a); }
+abstract class L extends K implements V {}
+class Main {
+    void g(L l) { l.f(); }
+}
+"#,
+        );
+        assert!(diags.is_empty(), "{diags:?}");
+    }
+
+    /// 隔代抽象父类声明抽象 `f(S[])` 且与 `I` 无子类型关系时，不遮蔽 `L` 实现的 `I.f(S...)`（p18）。
+    #[test]
+    fn varargs_dedupe_r2_p18_indirect_unrelated_abstract_superclass_keeps_iface_varargs() {
+        let diags = check(
+            r#"
+class S {}
+interface I { void f(S... a); }
+abstract class KK { public abstract void f(S[] a); }
+abstract class K extends KK {}
+abstract class L extends K implements I {}
+class Main {
+    void g(L l) { l.f(); }
+}
+"#,
+        );
+        assert!(diags.is_empty(), "{diags:?}");
+    }
+
+    /// 父类里的静态可变参数方法在子类以同签名静态数组方法隐藏后，仍参与 phase 3（p4）。
+    #[test]
+    fn varargs_dedupe_r2_p4_hidden_static_varargs_visible() {
+        let diags = check(
+            r#"
+class S {}
+class P { static void f(S... a) { System.out.println(a.length); } }
+class Q extends P { static void f(S[] a) { System.out.println(a.length); } }
+class Main {
+    void g() { Q.f(); }
+}
+"#,
+        );
+        assert!(diags.is_empty(), "{diags:?}");
+    }
+
+    /// 隐藏的静态可变参数方法在非限定、类型限定、实例限定调用下都可用（s1）。
+    #[test]
+    fn varargs_dedupe_r2_s1_hidden_static_varargs_all_call_forms() {
+        let diags = check(
+            r#"
+class S {}
+class P { static void f(S... a) { System.out.println(a.length); } }
+class Q extends P {
+    static void f(S[] a) { System.out.println(a.length); }
+    void h() {
+        f();
+        Q.f(new S(), new S());
+    }
+}
+class Main {
+    void g(Q q) { q.f(); }
+}
+"#,
+        );
+        assert!(diags.is_empty(), "{diags:?}");
+    }
+
+    /// 静态可变参数覆写数组方法与隔代子类调用被隐藏的静态可变参数方法均通过（q20）。
+    #[test]
+    fn varargs_dedupe_r2_q20_static_varargs_override_and_grandchild() {
+        let diags = check(
+            r#"
+class S {}
+class P { static void f(S[] a) { System.out.println(a.length); } }
+class Q extends P { static void f(S... a) { System.out.println(a.length); } }
+class P2 { public static void f(S... a) { System.out.println(a.length); } }
+class Q2 extends P2 { public static void f(S[] a) { System.out.println(a.length); } }
+class R2 extends Q2 {}
+class Main {
+    void g() {
+        Q.f();
+        R2.f();
+        R2.f(new S[0]);
+    }
+}
+"#,
+        );
+        assert!(diags.is_empty(), "{diags:?}");
+    }
+
+    /// 逐候选评估规则 (b)：`K` 遮蔽了 `V1`（返回 `String`），未遮蔽 `V2`（返回 `Object`），`l.f()` 返回 `Object`（s4）。
+    #[test]
+    fn varargs_dedupe_r2_s4_per_candidate_b_keeps_unrelated_iface_varargs() {
+        let diags = check(
+            r#"
+class S {}
+interface V1 { String f(S... a); }
+interface V2 { Object f(S... a); }
+abstract class K implements V1 { public abstract String f(S[] a); }
+abstract class L extends K implements V2 {}
+class Main {
+    Object g(L l) { return l.f(); }
+}
+"#,
+        );
+        assert!(diags.is_empty(), "{diags:?}");
+    }
+
+    /// 与 s4 相同的类型层次下，`V1` 被 `K` 遮蔽，仅剩 `V2.f` 返回 `Object`，赋给 `String` 报类型不匹配（s4r）。
+    #[test]
+    fn varargs_dedupe_r2_s4r_per_candidate_b_uses_surviving_return_type() {
+        let diags = check(
+            r#"
+class S {}
+interface V1 { String f(S... a); }
+interface V2 { Object f(S... a); }
+abstract class K implements V1 { public abstract String f(S[] a); }
+abstract class L extends K implements V2 {}
+class Main {
+    String g(L l) { return l.f(); }
+}
+"#,
+        );
+        assert_eq!(diags, [(DiagnosticCode::TypeMismatch, "l.f()".to_owned())]);
+    }
+
+    // --- round 2 pass 2: N3（有 `varargs_only` 候选时不适用调用仍须报错） ---
+
+    /// 候选列表含 `varargs_only` 时，实参个数与类型均不适用仍报实参不匹配（q31）。
+    #[test]
+    fn varargs_dedupe_r2_q31_inapplicable_arity_with_varargs_only() {
+        let diags = check(
+            r#"
+class S {}
+interface A { void f(S[] a); }
+interface B { void f(S... a); }
+interface C extends A, B {}
+class Main {
+    void g(C c) { c.f(1, 2); }
+}
+"#,
+        );
+        assert_eq!(diags, [(DiagnosticCode::ArgumentMismatch, "f".to_owned())]);
+    }
+
+    /// 候选列表含 `varargs_only` 时，混合实参与单实参类型不匹配都必须报错（q33）。
+    #[test]
+    fn varargs_dedupe_r2_q33_inapplicable_type_with_varargs_only() {
+        let diags = check(
+            r#"
+class S {}
+interface A { void f(S[] a); }
+interface B { void f(S... a); }
+interface C extends A, B {}
+class Main {
+    void g(C c) {
+        c.f(new S(), "x");
+        c.f("x");
+    }
+}
+"#,
+        );
+        assert_eq!(
+            diags,
+            [
+                (DiagnosticCode::ArgumentMismatch, "f".to_owned()),
+                (DiagnosticCode::ArgumentMismatch, "f".to_owned()),
+            ],
+        );
+    }
+
+    // --- round 2 pass 2: 钉住守卫（f7dfb4d 上已绿，修改后必须继续绿） ---
+
+    /// 抽象类实现 `B` 时，`A` 从抽象前缀可达（q1）。
+    #[test]
+    fn varargs_dedupe_r2_pin_q1_abstract_class_reaches_iface_varargs() {
+        let diags = check(
+            r#"
+class S {}
+interface A { void f(S... a); }
+interface B extends A { default void f(S[] a) { System.out.println(a.length); } }
+abstract class M implements B {}
+class Main {
+    void g(M m) { m.f(); }
+}
+"#,
+        );
+        assert!(diags.is_empty(), "{diags:?}");
+    }
+
+    /// 子接口继承 `B` 时，`A` 从抽象前缀可达（q2）。
+    #[test]
+    fn varargs_dedupe_r2_pin_q2_subinterface_reaches_iface_varargs() {
+        let diags = check(
+            r#"
+class S {}
+interface A { void f(S... a); }
+interface B extends A { default void f(S[] a) { System.out.println(a.length); } }
+interface X extends B {}
+class Main {
+    void g(X x) { x.f(); }
+}
+"#,
+        );
+        assert!(diags.is_empty(), "{diags:?}");
+    }
+
+    /// 接口 `A` 声明了任意其他 `default` 方法时，即使接收者是具体类也可见（q8）。
+    #[test]
+    fn varargs_dedupe_r2_pin_q8_iface_with_other_default_method_visible() {
+        let diags = check(
+            r#"
+class S {}
+interface A {
+    void f(S... a);
+    default void z() { System.out.println(this.hashCode()); }
+}
+interface B extends A { default void f(S[] a) { System.out.println(a.length); } }
+class M implements B {}
+class Main {
+    void g(M m) { m.f(); }
+}
+"#,
+        );
+        assert!(diags.is_empty(), "{diags:?}");
+    }
+
+    /// 接口 `A` 的 `f(S...)` 本身是 `default` 方法时，具体类上也可见（q13）。
+    #[test]
+    fn varargs_dedupe_r2_pin_q13_iface_with_default_varargs_visible() {
+        let diags = check(
+            r#"
+class S {}
+interface A { default void f(S... a) { System.out.println(a.length); } }
+interface B extends A { default void f(S[] a) { System.out.println(a.length); } }
+class M implements B {}
+class Main {
+    void g(M m) { m.f(); }
+}
+"#,
+        );
+        assert!(diags.is_empty(), "{diags:?}");
+    }
+
+    /// 抽象类继承具体类 `K` 但直接 `implements A` 时，`A` 从抽象前缀可达（q24b）。
+    #[test]
+    fn varargs_dedupe_r2_pin_q24b_abstract_subclass_directly_implements_varargs_iface() {
+        let diags = check(
+            r#"
+class S {}
+interface A { void f(S... a); }
+interface B extends A { default void f(S[] a) { System.out.println(a.length); } }
+class K implements B {}
+abstract class L extends K implements A {}
+class Main {
+    void g(L l) { l.f(); }
+}
+"#,
+        );
+        assert!(diags.is_empty(), "{diags:?}");
+    }
+
+    /// `enum` 属于抽象前缀，`En.X.f()` 看得到 `A.f(S...)`（q27）。
+    #[test]
+    fn varargs_dedupe_r2_pin_q27_enum_reaches_iface_varargs() {
+        let diags = check(
+            r#"
+class S {}
+interface A { void f(S... a); }
+interface B extends A { default void f(S[] a) { System.out.println(a.length); } }
+enum En implements B { X }
+class Main {
+    void g() { En.X.f(); }
+}
+"#,
+        );
+        assert!(diags.is_empty(), "{diags:?}");
+    }
+
+    /// 逐候选评估规则 (c)：`A` 无默认方法被过滤，`A2` 有默认方法存活，`m.f()` 通过（s3）。
+    #[test]
+    fn varargs_dedupe_r2_pin_s3_per_candidate_c_keeps_iface_with_default() {
+        let diags = check(
+            r#"
+class S {}
+interface A { void f(S... a); }
+interface A2 {
+    void f(S... a);
+    default void z() { System.out.println(this.hashCode()); }
+}
+interface B extends A, A2 { default void f(S[] a) { System.out.println(a.length); } }
+class M implements B {}
+class Main {
+    void g(M m) { m.f(); }
+}
+"#,
+        );
+        assert!(diags.is_empty(), "{diags:?}");
+    }
+
+    /// 抽象父类 `K` 自身实现了 `V` 并以抽象 `f(S[])` 覆写时，遮蔽 `V.f(S...)`（p3）。
+    #[test]
+    fn varargs_dedupe_r2_pin_p3_related_abstract_superclass_hides_iface_varargs() {
+        let diags = check(
+            r#"
+class S {}
+interface V { void f(S... a); }
+abstract class K implements V { public abstract void f(S[] a); }
+abstract class L extends K {}
+class Main {
+    void g(L l) { l.f(); }
+}
+"#,
+        );
+        assert_eq!(diags, [(DiagnosticCode::ArgumentMismatch, "f".to_owned())]);
+    }
+
+    /// 具体父类的非静态 `f(S[])` 覆写祖父类的 `f(S...)`，对子类 `R` 遮蔽可变参数版本（p5）。
+    #[test]
+    fn varargs_dedupe_r2_pin_p5_concrete_superclass_hides_super_varargs() {
+        let diags = check(
+            r#"
+class S {}
+class P { void f(S... a) { System.out.println(a.length); } }
+class Q extends P { void f(S[] a) { System.out.println(a.length); } }
+class R extends Q {}
+class Main {
+    void g(R r) { r.f(); }
+}
+"#,
+        );
+        assert_eq!(diags, [(DiagnosticCode::ArgumentMismatch, "f".to_owned())]);
+    }
+
+    /// 具体类 `M` 自身声明 `f(S[])` 时，遮蔽经抽象父类继承的接口可变参数方法（q19）。
+    #[test]
+    fn varargs_dedupe_r2_pin_q19_concrete_receiver_class_hides_iface_varargs() {
+        let diags = check(
+            r#"
+class S {}
+interface V { void f(S... a); }
+interface W extends V { void f(S[] a); }
+abstract class K implements W {}
+class M extends K { public void f(S[] a) { System.out.println(a.length); } }
+class Main {
+    void g(M m) { m.f(); }
+}
+"#,
+        );
+        assert_eq!(diags, [(DiagnosticCode::ArgumentMismatch, "f".to_owned())]);
+    }
+
+    /// 父类里的 `private static` 可变参数方法不被继承，即使同嵌套类也不参与 `Q.f()`（s2）。
+    #[test]
+    fn varargs_dedupe_r2_pin_s2_private_static_superclass_varargs_not_inherited() {
+        let diags = check(
+            r#"
+class Main {
+    static class S {}
+    static class P {
+        private static void f(S... a) { System.out.println(a.length); }
+        static void callSelf() { f(); }
+    }
+    static class Q extends P { static void f(S[] a) { System.out.println(a.length); } }
+    void g() { Q.f(); }
+}
+"#,
+        );
+        assert_eq!(diags, [(DiagnosticCode::ArgumentMismatch, "f".to_owned())]);
+    }
+
+    /// 实现类自身声明 `f(S[])` 时，非限定调用 `f()` 被规则 (b) 遮蔽（s5）。
+    #[test]
+    fn varargs_dedupe_r2_pin_s5_receiver_class_impl_hides_iface_varargs() {
+        let diags = check(
+            r#"
+class S {}
+interface A { void f(S[] a); }
+interface B { void f(S... a); }
+interface C extends A, B {}
+class Impl implements C {
+    public void f(S[] a) { System.out.println(a.length); }
+    void h() { f(); }
+}
+"#,
+        );
+        assert_eq!(diags, [(DiagnosticCode::ArgumentMismatch, "f".to_owned())]);
+    }
+
+    /// 抽象类 `R2` 实现 `E` 时 `r2.f()` 通过，接收者是 `E` 自身时 `e.f()` 被规则 (b) 拒绝（s6）。
+    #[test]
+    fn varargs_dedupe_r2_pin_s6_abstract_impl_accepts_but_receiver_iface_rejects() {
+        let ok = check(
+            r#"
+class S {}
+interface A { void f(S[] a); }
+interface B { void f(S... a); }
+interface E extends A, B { default void f(S[] a) { System.out.println(a.length); } }
+abstract class R2 implements E {}
+class Main {
+    void g(R2 r2) { r2.f(); }
+}
+"#,
+        );
+        assert!(ok.is_empty(), "{ok:?}");
+
+        let diags = check(
+            r#"
+class S {}
+interface A { void f(S[] a); }
+interface B { void f(S... a); }
+interface E extends A, B { default void f(S[] a) { System.out.println(a.length); } }
+abstract class R2 implements E {}
+class Main {
+    void g(R2 r2, E e) {
+        r2.f();
+        e.f();
+    }
+}
+"#,
+        );
+        assert_eq!(diags, [(DiagnosticCode::ArgumentMismatch, "f".to_owned())]);
+    }
+
+    /// 静态导入遵循隐藏规则（JLS §7.5.3）：`import static p.Q.f;` 不带入被 `Q.f(S[])` 隐藏的 `P.f(S...)`（q30）。
+    #[test]
+    fn varargs_dedupe_r2_pin_q30_static_import_hides_superclass_varargs() {
+        let diags = check(
+            r#"
+package p;
+import static p.Q.f;
+class S {}
+class P { static void f(S... a) { System.out.println(a.length); } }
+class Q extends P { static void f(S[] a) { System.out.println(a.length); } }
+class Main {
+    void g() { f(); }
+}
+"#,
+        );
+        assert_eq!(diags, [(DiagnosticCode::ArgumentMismatch, "f".to_owned())]);
+    }
+
+    /// 协变返回取代 `primary` 时同步更新 `slot.params`，避免第三个泛型同签名接口方法漏去重（p12）。
+    #[test]
+    fn varargs_dedupe_r2_pin_p12_slot_params_updated_on_covariant_replacement() {
+        let diags = check(
+            r#"
+interface A { <T> Object f(T[] a); }
+interface B { <T> String f(T[] a); }
+interface C { <T> Object f(T[] a); }
+interface D extends A, B, C {}
+class Main {
+    int g(D d) { return d.f(new String[0]); }
+}
+"#,
+        );
+        assert_eq!(
+            diags,
+            [(
+                DiagnosticCode::TypeMismatch,
+                "d.f(new String[0])".to_owned()
+            )],
+        );
+    }
 }
