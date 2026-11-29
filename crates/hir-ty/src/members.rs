@@ -66,8 +66,9 @@ struct MethodSlot {
     /// 与 `primary.id` 对应的代换后形参类型；`primary` 被取代时同步更新，保持去重索引一致。
     params: Vec<Ty>,
     primary: MethodCandidate,
-    /// 同一签名下通过规则 (a) 非私有 与规则 (c) 接口查找阶段的可变参数候选（附带 `is_static`），
-    /// 等最终 `primary` 定下来后再逐个按规则 (b) 过滤并折叠。
+    /// 同一签名下通过规则 (a) 可继承性（非私有，包私有不跨包边界）与规则 (c) 接口查找阶段的
+    /// 可变参数候选（附带 `is_static`），等父类型遍历收集完 `chain_decls` 后再逐个按规则 (b)
+    /// 过滤并折叠。
     varargs: Vec<(MethodCandidate, bool)>,
 }
 
@@ -76,6 +77,11 @@ struct MethodSlot {
 /// 形态追加到末尾，只参与可变参数调用阶段。
 pub fn lookup_methods(db: &dyn Db, receiver: &Ty, name: &str) -> Vec<MethodCandidate> {
     let mut slots: Vec<MethodSlot> = Vec::new();
+    // site 自身及各级父类；算不出 site 时为空，不产生 `varargs_only` 候选
+    let chain =
+        lookup_site(db, receiver, 0).map_or_else(Vec::new, |site| superclass_chain(db, site));
+    // `chain` 上每个同名声明代换后的形参：规则 (b) 比较它们的擦除
+    let mut chain_decls: Vec<(MethodId, Vec<Ty>)> = Vec::new();
     for ty in all_super_tys(db, &Subst::capture_receiver(db, receiver)) {
         let Ty::Class(class, args) = &ty else {
             continue;
@@ -99,11 +105,20 @@ pub fn lookup_methods(db: &dyn Db, receiver: &Ty, name: &str) -> Vec<MethodCandi
                 varargs_only: false,
             };
             let params = candidate.param_tys(db);
+            if chain.contains(class) {
+                chain_decls.push((id, params.clone()));
+            }
             let is_varargs = method_sig(db, id).varargs;
-            // 规则 (a) 私有方法不作为 phase-3 候选；规则 (c) 无默认方法且从抽象前缀不可达的接口不参与
+            // 规则 (a) 私有方法、跨包的包私有方法不是 site 的成员；规则 (c) 无默认方法且从抽象前缀
+            // 不可达的接口不参与
             let eligible_varargs = is_varargs
-                && method.flags.visibility() != Visibility::Private
-                && !hidden_by_interface_phase(db, *class, receiver);
+                && chain.first().is_some_and(|&site| {
+                    (match method.flags.visibility() {
+                        Visibility::Private => false,
+                        Visibility::Package => inherited_within_package(db, *class, &chain),
+                        _ => true,
+                    }) && !hidden_by_interface_phase(db, *class, site)
+                });
             let is_static = method.flags.is_static();
             if let Some(slot) = slots
                 .iter_mut()
@@ -130,30 +145,19 @@ pub fn lookup_methods(db: &dyn Db, receiver: &Ty, name: &str) -> Vec<MethodCandi
             });
         }
     }
-    let is_interface = |class: ClassId| class_header(db, class).is_some_and(|d| d.is_interface());
     let mut res = Vec::with_capacity(slots.len());
     let mut varargs_extras = Vec::new();
     for slot in slots {
         let primary_is_varargs = method_sig(db, slot.primary.id).varargs;
-        let primary_id = slot.primary.id;
         res.push(slot.primary);
         if primary_is_varargs || slot.varargs.is_empty() {
             continue;
         }
-        // 规则 (b)（javac `Resolve.notOverriddenIn`）：逐个评估是否被类链上的最终 `primary` 遮蔽，
-        // 存活的可变参数候选按 `inherited_wins` 折叠出最具体的那个（如协变返回类型）。
-        let primary_class = primary_id.class;
-        let primary_in_receiver_or_class =
-            receiver.as_class() == Some(primary_class) || !is_interface(primary_class);
-        let primary_is_abstract =
-            method_data(db, primary_id).is_some_and(|m| m.flags.is_abstract());
+        // 规则 (b)：逐个评估是否被 site 的父类链覆写，存活的可变参数候选按 `inherited_wins`
+        // 折叠出最具体的那个（如协变返回类型）。
         let mut best: Option<MethodCandidate> = None;
         for (candidate, is_static) in slot.varargs {
-            let hidden_by_class_chain = !is_static
-                && primary_in_receiver_or_class
-                && (!primary_is_abstract
-                    || hir_def::is_subclass_of(db, primary_class, candidate.id.class));
-            if hidden_by_class_chain {
+            if !is_static && overridden_in_chain(db, &candidate, &chain, &chain_decls) {
                 continue;
             }
             match &mut best {
@@ -169,6 +173,75 @@ pub fn lookup_methods(db: &dyn Db, receiver: &Ty, name: &str) -> Vec<MethodCandi
     }
     res.extend(varargs_extras);
     res
+}
+
+/// javac 查找成员用的 site 类（`Attr.selectSym`）：类型变量经由它唯一的上界查找（JLS §4.4）。
+/// 交叉类型（含多个上界的类型变量）在 javac 里是一个没有成员的合成抽象类（JLS §4.9），规则和
+/// 它的每个成员类型都不一样，这里不建模：返回 `None`，调用方不产生 `varargs_only` 候选。
+fn lookup_site(db: &dyn Db, receiver: &Ty, depth: u32) -> Option<ClassId> {
+    match receiver {
+        Ty::Class(class, _) => Some(*class),
+        // `<T extends U, U extends T>` 这类非法的循环上界
+        Ty::TypeParam(param) if depth < 16 => match type_param_bounds(db, *param).as_slice() {
+            [bound] => lookup_site(db, bound, depth + 1),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// site 自身及各级父类，由近到远（javac `Types.supertype`）；接口没有父类。
+fn superclass_chain(db: &dyn Db, site: ClassId) -> Vec<ClassId> {
+    let mut chain = Vec::new();
+    let mut current = Some(site);
+    while let Some(class) = current {
+        if chain.contains(&class) {
+            break;
+        }
+        chain.push(class);
+        current = hir_def::direct_supers(db, class)
+            .iter()
+            .copied()
+            .find(|sup| class_header(db, *sup).is_some_and(|d| !d.is_interface()));
+    }
+    chain
+}
+
+/// 规则 (a) 的包边界（JLS §8.4.8，javac `Symbol.isAccessibleIn`）：包私有方法要成为 site 的成员，
+/// 从 site 沿父类链走到声明类之前的每个类都得和声明类在同一个包里（不只是两头）。
+fn inherited_within_package(db: &dyn Db, declaring: ClassId, chain: &[ClassId]) -> bool {
+    chain.contains(&declaring)
+        && chain
+            .iter()
+            .take_while(|class| **class != declaring)
+            .all(|class| same_package(db, *class, declaring))
+}
+
+/// 规则 (b)（JLS §8.4.8.1，javac `Resolve.notOverriddenIn` → `MethodSymbol.implementation`）：
+/// 从 site 沿父类链往上、到 `candidate` 自己的声明类为止，某个类里有擦除后形参相同的方法 `m`
+/// （子签名包含"等于对方签名的擦除"，JLS §8.4.2），并且 `m` 所在的类是 `candidate` 声明类的子类型
+/// （直接覆写，抽象的也算），或者 `m` 不是抽象的（继承来的实现），`candidate` 就不是 site 的成员。
+/// 和声明类无关的抽象重新声明不算，要继续往上找。宁可多判遮蔽：不产生候选只是退回原来的行为。
+fn overridden_in_chain(
+    db: &dyn Db,
+    candidate: &MethodCandidate,
+    chain: &[ClassId],
+    chain_decls: &[(MethodId, Vec<Ty>)],
+) -> bool {
+    let owner = candidate.id.class;
+    let erased = |params: &[Ty]| params.iter().map(|p| p.erasure(db)).collect::<Vec<_>>();
+    let target = erased(&candidate.param_tys(db));
+    chain
+        .iter()
+        .take_while(|class| **class != owner)
+        .any(|&class| {
+            chain_decls.iter().any(|(m, params)| {
+                m.class == class
+                    && erased(params) == target
+                    && (hir_def::is_subclass_of(db, class, owner)
+                        || method_data(db, *m).is_some_and(|m| !m.flags.is_abstract()))
+            })
+        })
 }
 
 /// 接口自身是否声明了任意默认方法（非抽象、非静态、非私有）。
@@ -225,16 +298,12 @@ fn reachable_from_abstract_prefix(db: &dyn Db, receiver: ClassId, iface: ClassId
     false
 }
 
-/// 规则 (c)（javac `InterfaceLookupPhase`）：`declaring` 是无默认方法的接口且从接收者
+/// 规则 (c)（javac `InterfaceLookupPhase`）：`declaring` 是无默认方法的接口且从 site
 /// 父类链的抽象前缀不可达时，该接口上的可变参数方法不作为 `varargs_only` 候选。
-/// 非类接收者（类型变量、交叉类型、数组）按可达处理。
-fn hidden_by_interface_phase(db: &dyn Db, declaring: ClassId, receiver: &Ty) -> bool {
-    let Some(receiver_class) = receiver.as_class() else {
-        return false;
-    };
+fn hidden_by_interface_phase(db: &dyn Db, declaring: ClassId, site: ClassId) -> bool {
     class_header(db, declaring).is_some_and(|d| d.is_interface())
         && !interface_declares_default_method(db, declaring)
-        && !reachable_from_abstract_prefix(db, receiver_class, declaring)
+        && !reachable_from_abstract_prefix(db, site, declaring)
 }
 
 /// 两个方法在代换接收者类型参数后的签名是否覆写等价（JLS §8.4.4）。

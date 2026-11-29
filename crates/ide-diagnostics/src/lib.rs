@@ -4274,4 +4274,686 @@ class Main {
             )],
         );
     }
+
+    // --- round 3: 规则 (a) 包边界、类型变量 site、规则 (b) 父类链遍历与擦除覆写 ---
+
+    /// 跨包的包私有静态可变参数方法不被子类继承，不作为 `varargs_only` 候选（f1-pkgstatic-acc）。
+    #[test]
+    fn varargs_dedupe_r3_f1_pkgstatic_other_package_not_inherited() {
+        let errors = errors_in_all_files(
+            r#"
+//- /p/P.java
+package p;
+public class P { static String f(String... a) { return ""; } }
+//- /q/Q.java
+package q;
+public class Q extends p.P {
+    public static String f(String[] a) { return ""; }
+    public static Integer f(Object... a) { return 1; }
+}
+//- /p/Main.java
+package p;
+class Main { Integer g() { return q.Q.f(); } }
+"#,
+        );
+        assert!(errors.is_empty(), "{errors:?}");
+    }
+
+    /// 跨包的包私有静态可变参数方法不被继承，期望返回 `String` 仍报类型不匹配（f1-pkgstatic-rej）。
+    #[test]
+    fn varargs_dedupe_r3_f1_pkgstatic_other_package_still_reported() {
+        let errors = errors_in_all_files(
+            r#"
+//- /p/P.java
+package p;
+public class P { static String f(String... a) { return ""; } }
+//- /q/Q.java
+package q;
+public class Q extends p.P {
+    public static String f(String[] a) { return ""; }
+    public static Integer f(Object... a) { return 1; }
+}
+//- /p/Main.java
+package p;
+class Main { String g() { return q.Q.f(); } }
+"#,
+        );
+        assert_eq!(
+            errors,
+            [(
+                "/p/Main.java".to_owned(),
+                DiagnosticCode::TypeMismatch,
+                "q.Q.f()".to_owned(),
+            )],
+        );
+    }
+
+    /// 父类链中间经过其他包的类时，即便两端同包，包私有静态可变参数方法也不被继承（a2-pkgstatic-mid）。
+    #[test]
+    fn varargs_dedupe_r3_a2_pkgstatic_middle_class_other_package() {
+        let ok = errors_in_all_files(
+            r#"
+//- /p/P.java
+package p;
+public class P { static String f(String... a) { return ""; } }
+//- /q/K.java
+package q;
+public class K extends p.P {}
+//- /p/Q.java
+package p;
+public class Q extends q.K {
+    public static String f(String[] a) { return ""; }
+    public static Integer f(Object... a) { return 1; }
+}
+//- /p/Main.java
+package p;
+class Main { Integer g() { return Q.f(); } }
+"#,
+        );
+        assert!(ok.is_empty(), "{ok:?}");
+
+        let rej = errors_in_all_files(
+            r#"
+//- /p/P.java
+package p;
+public class P { static String f(String... a) { return ""; } }
+//- /q/K.java
+package q;
+public class K extends p.P {}
+//- /p/Q.java
+package p;
+public class Q extends q.K {
+    public static String f(String[] a) { return ""; }
+    public static Integer f(Object... a) { return 1; }
+}
+//- /p/Main.java
+package p;
+class Main { String g() { return Q.f(); } }
+"#,
+        );
+        assert_eq!(
+            rej,
+            [(
+                "/p/Main.java".to_owned(),
+                DiagnosticCode::TypeMismatch,
+                "Q.f()".to_owned(),
+            )],
+        );
+    }
+
+    /// 子类体内的非限定静态调用同样不继承跨包的包私有静态可变参数方法（a8-pkgstatic-unqual）。
+    #[test]
+    fn varargs_dedupe_r3_a8_pkgstatic_unqualified() {
+        let ok = errors_in_all_files(
+            r#"
+//- /p/P.java
+package p;
+public class P { static String f(String... a) { return ""; } }
+//- /q/Q.java
+package q;
+public class Q extends p.P {
+    public static String f(String[] a) { return ""; }
+    public static Integer f(Object... a) { return 1; }
+    Integer g() { return f(); }
+}
+"#,
+        );
+        assert!(ok.is_empty(), "{ok:?}");
+
+        let rej = errors_in_all_files(
+            r#"
+//- /p/P.java
+package p;
+public class P { static String f(String... a) { return ""; } }
+//- /q/Q.java
+package q;
+public class Q extends p.P {
+    public static String f(String[] a) { return ""; }
+    public static Integer f(Object... a) { return 1; }
+    String g() { return f(); }
+}
+"#,
+        );
+        assert_eq!(
+            rej,
+            [(
+                "/q/Q.java".to_owned(),
+                DiagnosticCode::TypeMismatch,
+                "f()".to_owned(),
+            )],
+        );
+    }
+
+    /// 类型变量上界是具体类时，按上界应用规则 (c) 隐藏无默认方法接口上的可变参数声明（p1-tvar-concrete-acc）。
+    #[test]
+    fn varargs_dedupe_r3_p1_tvar_concrete_bound() {
+        let errors = errors_in_all_files(
+            r#"
+//- /Main.java
+interface A { String f(String... a); }
+interface B extends A { default String f(String[] a) { return ""; } }
+class M implements B { public Integer f(Object... a) { return 1; } }
+class Main {
+    Integer direct(M m) { return m.f(); }
+    <T extends M> Integer g(T t) { return t.f(); }
+}
+"#,
+        );
+        assert!(errors.is_empty(), "{errors:?}");
+    }
+
+    /// 类型变量上界是接口且自身覆写为数组形参时，按上界应用规则 (b) 隐藏父接口可变参数声明（p2-tvar-iface-acc）。
+    #[test]
+    fn varargs_dedupe_r3_p2_tvar_interface_bound() {
+        let errors = errors_in_all_files(
+            r#"
+//- /Main.java
+interface A { String f(String... a); }
+interface W extends A { String f(String[] a); Integer f(Object... a); }
+class Main {
+    Integer direct(W w) { return w.f(); }
+    <T extends W> Integer g(T t) { return t.f(); }
+}
+"#,
+        );
+        assert!(errors.is_empty(), "{errors:?}");
+    }
+
+    /// 多上界类型变量（交叉类型）不产生 `varargs_only` 候选（p5-intersection-acc）。
+    #[test]
+    fn varargs_dedupe_r3_p5_intersection_receiver() {
+        let errors = errors_in_all_files(
+            r#"
+//- /Main.java
+interface A { String f(String... a); }
+interface B extends A { default String f(String[] a) { return ""; } }
+class M implements B { public Integer f(Object... a) { return 1; } }
+class Main {
+    <T extends M & Runnable> Integer g(T t) { return t.f(); }
+}
+"#,
+        );
+        assert!(errors.is_empty(), "{errors:?}");
+    }
+
+    /// 链式单上界类型变量（`T extends U, U extends M`）与类类型参数均沿上界解析 site（t1-tvar-chain-acc）。
+    #[test]
+    fn varargs_dedupe_r3_t1_tvar_bound_chain() {
+        let errors = errors_in_all_files(
+            r#"
+//- /Main.java
+interface A { String f(String... a); }
+interface B extends A { default String f(String[] a) { return ""; } }
+class M implements B { public Integer f(Object... a) { return 1; } }
+class Box<C extends M> { Integer h(C c) { return c.f(); } }
+class Main {
+    <U extends M, T extends U> Integer g(T t) { return t.f(); }
+}
+"#,
+        );
+        assert!(errors.is_empty(), "{errors:?}");
+    }
+
+    /// 父类抽象重声明不阻断规则 (b) 继续向上找祖父类的具体实现（p3-reabstract）。
+    #[test]
+    fn varargs_dedupe_r3_p3_reabstract_concrete_above() {
+        let ok = errors_in_all_files(
+            r#"
+//- /Main.java
+interface V { String f(String... a); }
+abstract class G { public String f(String[] a) { return ""; } public Integer f(Object... a) { return 1; } }
+abstract class K extends G { public abstract String f(String[] a); }
+abstract class L extends K implements V {}
+class Main { Integer g(L l) { return l.f(); } }
+"#,
+        );
+        assert!(ok.is_empty(), "{ok:?}");
+
+        let rej = errors_in_all_files(
+            r#"
+//- /Main.java
+interface V { String f(String... a); }
+abstract class G { public String f(String[] a) { return ""; } }
+abstract class K extends G { public abstract String f(String[] a); }
+abstract class L extends K implements V {}
+class Main { String g(L l) { return l.f(); } }
+"#,
+        );
+        assert_eq!(
+            rej,
+            [(
+                "/Main.java".to_owned(),
+                DiagnosticCode::ArgumentMismatch,
+                "f".to_owned(),
+            )],
+        );
+    }
+
+    /// 连续两层无关抽象重声明时，规则 (b) 仍继续向上命中祖父类的具体方法（b2-reabstract-twice）。
+    #[test]
+    fn varargs_dedupe_r3_b2_reabstract_twice() {
+        let ok = errors_in_all_files(
+            r#"
+//- /Main.java
+interface V { String f(String... a); }
+abstract class G { public String f(String[] a) { return ""; } public Integer f(Object... a) { return 1; } }
+abstract class K extends G { public abstract String f(String[] a); }
+abstract class KK extends K { public abstract String f(String[] a); }
+abstract class L extends KK implements V {}
+class Main { Integer g(L l) { return l.f(); } }
+"#,
+        );
+        assert!(ok.is_empty(), "{ok:?}");
+
+        let rej = errors_in_all_files(
+            r#"
+//- /Main.java
+interface V { String f(String... a); }
+abstract class G { public String f(String[] a) { return ""; } public Integer f(Object... a) { return 1; } }
+abstract class K extends G { public abstract String f(String[] a); }
+abstract class KK extends K { public abstract String f(String[] a); }
+abstract class L extends KK implements V {}
+class Main { String g(L l) { return l.f(); } }
+"#,
+        );
+        assert_eq!(
+            rej,
+            [(
+                "/Main.java".to_owned(),
+                DiagnosticCode::TypeMismatch,
+                "l.f()".to_owned(),
+            )],
+        );
+    }
+
+    /// 抽象重声明下的非限定调用同样隐藏接口可变参数方法（b5-reabstract-unqual-rej）。
+    #[test]
+    fn varargs_dedupe_r3_b5_reabstract_unqualified() {
+        let errors = errors_in_all_files(
+            r#"
+//- /Main.java
+interface V { String f(String... a); }
+abstract class G { public String f(String[] a) { return ""; } }
+abstract class K extends G { public abstract String f(String[] a); }
+abstract class L extends K implements V { String g() { return f(); } }
+"#,
+        );
+        assert_eq!(
+            errors,
+            [(
+                "/Main.java".to_owned(),
+                DiagnosticCode::ArgumentMismatch,
+                "f".to_owned(),
+            )],
+        );
+    }
+
+    /// 泛型方法经抽象重声明后，规则 (b) 按擦除形参命中上层具体泛型方法（b8-reabstract-generic-method-rej）。
+    #[test]
+    fn varargs_dedupe_r3_b8_reabstract_generic_method() {
+        let errors = errors_in_all_files(
+            r#"
+//- /Main.java
+interface V { <T> String f(T... a); }
+abstract class G { public <S> String f(S[] a) { return ""; } }
+abstract class K extends G { public abstract <S> String f(S[] a); }
+abstract class L extends K implements V {}
+class Main { String g(L l) { return l.f(); } }
+"#,
+        );
+        assert_eq!(
+            errors,
+            [(
+                "/Main.java".to_owned(),
+                DiagnosticCode::ArgumentMismatch,
+                "f".to_owned(),
+            )],
+        );
+    }
+
+    /// 经由类型变量调用跨包子类静态方法时，包边界规则在 site 上生效（a10-pkgstatic-tvar-acc）。
+    #[test]
+    fn varargs_dedupe_r3_a10_pkgstatic_through_type_variable() {
+        let errors = errors_in_all_files(
+            r#"
+//- /p/P.java
+package p;
+public class P { static String f(String... a) { return ""; } }
+//- /q/Q.java
+package q;
+public class Q extends p.P {
+    public static String f(String[] a) { return ""; }
+    public static Integer f(Object... a) { return 1; }
+}
+//- /p/Main.java
+package p;
+class Main { <T extends q.Q> Integer g(T t) { return t.f(); } }
+"#,
+        );
+        assert!(errors.is_empty(), "{errors:?}");
+    }
+
+    /// 父类原始类型方法按擦除覆写接口参数化可变参数方法，规则 (b) 跨 slot 遮蔽（e2-raw-list）。
+    #[test]
+    fn varargs_dedupe_r3_e2_erased_override() {
+        let ok = errors_in_all_files(
+            r#"
+//- /Main.java
+class Box<T> {}
+interface A { String f(Box<String>[] a); }
+interface B { String f(Box<String>... a); }
+abstract class G { public String f(Box[] a) { return ""; } public Integer f(Object... a) { return 1; } }
+abstract class L extends G implements A, B {}
+class Main { Integer g(L l) { return l.f(); } }
+"#,
+        );
+        assert!(ok.is_empty(), "{ok:?}");
+
+        let rej = errors_in_all_files(
+            r#"
+//- /Main.java
+class Box<T> {}
+interface A { String f(Box<String>[] a); }
+interface B { String f(Box<String>... a); }
+abstract class G { public String f(Box[] a) { return ""; } }
+abstract class L extends G implements A, B {}
+class Main { String g(L l) { return l.f(); } }
+"#,
+        );
+        assert_eq!(
+            rej,
+            [(
+                "/Main.java".to_owned(),
+                DiagnosticCode::ArgumentMismatch,
+                "f".to_owned(),
+            )],
+        );
+    }
+
+    // --- round 3 pins（防止规则过度遮蔽） ---
+
+    /// 同包父类的包私有静态可变参数方法仍被继承且优先于更宽泛重载（a3-pkgstatic-same）。
+    #[test]
+    fn varargs_dedupe_r3_pin_a3_pkgstatic_same_package_visible() {
+        let ok = errors_in_all_files(
+            r#"
+//- /p/Main.java
+package p;
+class P { static String f(String... a) { return ""; } }
+class Q extends P {
+    static String f(String[] a) { return ""; }
+    static Integer f(Object... a) { return 1; }
+}
+class Main { String g() { return Q.f(); } }
+"#,
+        );
+        assert!(ok.is_empty(), "{ok:?}");
+
+        let rej = errors_in_all_files(
+            r#"
+//- /p/Main.java
+package p;
+class P { static String f(String... a) { return ""; } }
+class Q extends P {
+    static String f(String[] a) { return ""; }
+    static Integer f(Object... a) { return 1; }
+}
+class Main { Integer g() { return Q.f(); } }
+"#,
+        );
+        assert_eq!(
+            rej,
+            [(
+                "/p/Main.java".to_owned(),
+                DiagnosticCode::TypeMismatch,
+                "Q.f()".to_owned(),
+            )],
+        );
+    }
+
+    /// 跨包 `protected static` 可变参数方法被子类继承，在子类内可见（a7-protstatic-sub-acc）。
+    #[test]
+    fn varargs_dedupe_r3_pin_a7_protected_static_from_subclass() {
+        let errors = errors_in_all_files(
+            r#"
+//- /p/P.java
+package p;
+public class P { protected static String f(String... a) { return ""; } }
+//- /q/Q.java
+package q;
+public class Q extends p.P {
+    public static String f(String[] a) { return ""; }
+    public static Integer f(Object... a) { return 1; }
+    String g() { return f(); }
+    String h() { return Q.f(); }
+}
+"#,
+        );
+        assert!(errors.is_empty(), "{errors:?}");
+    }
+
+    /// 跨包 `protected static` 方法被继承但调用点在第三包不可访问时由 `without_inaccessible` 过滤（a5-protstatic-outside）。
+    #[test]
+    fn varargs_dedupe_r3_pin_a5_protected_static_inaccessible() {
+        let ok = errors_in_all_files(
+            r#"
+//- /p/P.java
+package p;
+public class P { protected static String f(String... a) { return ""; } }
+//- /q/Q.java
+package q;
+public class Q extends p.P {
+    public static String f(String[] a) { return ""; }
+    public static Integer f(Object... a) { return 1; }
+}
+//- /r/Main.java
+package r;
+class Main { Integer g() { return q.Q.f(); } }
+"#,
+        );
+        assert!(ok.is_empty(), "{ok:?}");
+
+        let rej = errors_in_all_files(
+            r#"
+//- /p/P.java
+package p;
+public class P { protected static String f(String... a) { return ""; } }
+//- /q/Q.java
+package q;
+public class Q extends p.P {
+    public static String f(String[] a) { return ""; }
+    public static Integer f(Object... a) { return 1; }
+}
+//- /r/Main.java
+package r;
+class Main { String g() { return q.Q.f(); } }
+"#,
+        );
+        assert_eq!(
+            rej,
+            [(
+                "/r/Main.java".to_owned(),
+                DiagnosticCode::TypeMismatch,
+                "q.Q.f()".to_owned(),
+            )],
+        );
+    }
+
+    /// 单上界类型变量接收者保留上界接口上可见的可变参数方法（t2-tvar-visible）。
+    #[test]
+    fn varargs_dedupe_r3_pin_t2_tvar_single_bound_keeps_varargs() {
+        let ok = errors_in_all_files(
+            r#"
+//- /Main.java
+interface A { String f(String[] a); }
+interface B { String f(String... a); }
+interface C extends A, B { Integer f(Object... a); }
+class Main {
+    String direct(C c) { return c.f(); }
+    <T extends C> String g(T t) { return t.f(); }
+}
+"#,
+        );
+        assert!(ok.is_empty(), "{ok:?}");
+
+        let rej = errors_in_all_files(
+            r#"
+//- /Main.java
+interface A { String f(String[] a); }
+interface B { String f(String... a); }
+interface C extends A, B { Integer f(Object... a); }
+class Main {
+    Integer direct(C c) { return c.f(); }
+    <T extends C> Integer g(T t) { return t.f(); }
+}
+"#,
+        );
+        assert_eq!(
+            rej,
+            [
+                (
+                    "/Main.java".to_owned(),
+                    DiagnosticCode::TypeMismatch,
+                    "c.f()".to_owned(),
+                ),
+                (
+                    "/Main.java".to_owned(),
+                    DiagnosticCode::TypeMismatch,
+                    "t.f()".to_owned(),
+                ),
+            ],
+        );
+    }
+
+    /// 类型变量上界是抽象类时仍经由抽象前缀可达接口可变参数方法（t6-tvar-abstract-prefix-acc）。
+    #[test]
+    fn varargs_dedupe_r3_pin_t6_tvar_abstract_class_bound() {
+        let errors = errors_in_all_files(
+            r#"
+//- /Main.java
+interface A { String f(String[] a); }
+interface B { String f(String... a); }
+abstract class K implements A, B { public Integer f(Object... a) { return 1; } }
+class Main {
+    String d(K k) { return k.f(); }
+    <T extends K> String g(T t) { return t.f(); }
+}
+"#,
+        );
+        assert!(errors.is_empty(), "{errors:?}");
+    }
+
+    /// 类型变量上界是具体类时，带默认方法的接口 `A` 上的可变参数声明仍可见（t7-tvar-default-phase-acc）。
+    #[test]
+    fn varargs_dedupe_r3_pin_t7_tvar_default_phase() {
+        let errors = errors_in_all_files(
+            r#"
+//- /Main.java
+interface A { String f(String... a); default void x() {} }
+interface B extends A { default String f(String[] a) { return ""; } }
+class M implements B { public Integer f(Object... a) { return 1; } }
+class Main {
+    String d(M m) { return m.f(); }
+    <T extends M> String g(T t) { return t.f(); }
+}
+"#,
+        );
+        assert!(errors.is_empty(), "{errors:?}");
+    }
+
+    /// 直接实现 `V` 的抽象父类重声明为数组形参时，规则 (b) 仍遮蔽 `V.f(String...)`（b1-direct-abstract-acc）。
+    #[test]
+    fn varargs_dedupe_r3_pin_b1_direct_abstract_override_hides() {
+        let errors = errors_in_all_files(
+            r#"
+//- /Main.java
+interface V { String f(String... a); }
+abstract class K implements V { public abstract String f(String[] a); public Integer f(Object... a) { return 1; } }
+abstract class L extends K {}
+class Main { Integer g(L l) { return l.f(); } }
+"#,
+        );
+        assert!(errors.is_empty(), "{errors:?}");
+    }
+
+    /// 与 `V` 无关的抽象父类仅声明抽象 `f(String[])`（上方无具体实现）时，`V.f(String...)` 仍可见（b3-abstract-only-visible）。
+    #[test]
+    fn varargs_dedupe_r3_pin_b3_unrelated_abstract_keeps_varargs() {
+        let ok = errors_in_all_files(
+            r#"
+//- /Main.java
+interface V { String f(String... a); }
+abstract class K { public abstract String f(String[] a); public Integer f(Object... a) { return 1; } }
+abstract class L extends K implements V {}
+class Main { String g(L l) { return l.f(); } }
+"#,
+        );
+        assert!(ok.is_empty(), "{ok:?}");
+
+        let rej = errors_in_all_files(
+            r#"
+//- /Main.java
+interface V { String f(String... a); }
+abstract class K { public abstract String f(String[] a); public Integer f(Object... a) { return 1; } }
+abstract class L extends K implements V {}
+class Main { Integer g(L l) { return l.f(); } }
+"#,
+        );
+        assert_eq!(
+            rej,
+            [(
+                "/Main.java".to_owned(),
+                DiagnosticCode::TypeMismatch,
+                "l.f()".to_owned(),
+            )],
+        );
+    }
+
+    /// 中间类实现 `V` 且子类再抽象重声明时，父类链命中具体实现或直接覆写均遮蔽 `V.f`（b4-reabstract-mid-iface-acc）。
+    #[test]
+    fn varargs_dedupe_r3_pin_b4_reabstract_below_interface() {
+        let errors = errors_in_all_files(
+            r#"
+//- /Main.java
+interface V { String f(String... a); }
+abstract class G { public String f(String[] a) { return ""; } public Integer f(Object... a) { return 1; } }
+abstract class K extends G implements V { }
+abstract class L extends K { public abstract String f(String[] a); }
+abstract class N extends L {}
+class Main { Integer g(N n) { return n.f(); } Integer h(K k) { return k.f(); } }
+"#,
+        );
+        assert!(errors.is_empty(), "{errors:?}");
+    }
+
+    /// 泛型子类继承具体父类 `f(Object[])` 并实现 `B<T>` 时，擦除一致遮蔽 `B.f(T...)`（e3-generic-class-acc）。
+    #[test]
+    fn varargs_dedupe_r3_pin_e3_generic_class_erased_override() {
+        let errors = errors_in_all_files(
+            r#"
+//- /Main.java
+interface A<T> { String f(T[] a); }
+interface B<T> { String f(T... a); }
+abstract class G { public String f(Object[] a) { return ""; } public Integer f(Number... a) { return 1; } }
+abstract class L<T> extends G implements A<T>, B<T> { Integer g() { return f(); } }
+class Main { Integer g(L<Object> l) { return l.f(); } }
+"#,
+        );
+        assert!(errors.is_empty(), "{errors:?}");
+    }
+
+    /// 枚举属于抽象前缀，仍可达实现接口上的可变参数声明（g2-enum-acc）。
+    #[test]
+    fn varargs_dedupe_r3_pin_g2_enum_reaches_iface_varargs() {
+        let errors = errors_in_all_files(
+            r#"
+//- /Main.java
+interface A { String f(String[] a); }
+interface B { String f(String... a); }
+enum E implements A, B { X { public String f(String[] a) { return ""; } }; String g() { return f(); } }
+class Main { String k(E e) { return e.f("a", "b"); } }
+"#,
+        );
+        assert!(errors.is_empty(), "{errors:?}");
+    }
 }
