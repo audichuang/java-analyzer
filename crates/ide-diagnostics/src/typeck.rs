@@ -777,6 +777,30 @@ impl InheritedMethod {
                 .all(|(a, b)| same_ty(db, a, b))
     }
 
+    /// 这个方法在 `class` 里能不能充当抽象方法 `abstract_method` 的实现（javac 的
+    /// `MethodSymbol.overrides`）。父类的包私有方法要么是 `class` 的成员（没有被跨包的父类链
+    /// 挡住，JLS §8.4.8），要么在声明它的类里就已经覆写了 `abstract_method`（JLS §8.4.8.1）；
+    /// 两样都不是的，在 `class` 里和 `abstract_method` 没有关系。
+    fn can_implement(
+        &self,
+        db: &dyn Db,
+        class: ClassId,
+        abstract_method: &InheritedMethod,
+    ) -> bool {
+        if self.owner_is_interface || self.flags.visibility() != Visibility::Package {
+            return true;
+        }
+        hir::inherits_package_member(db, class, self.owner)
+            || (hir::is_subclass_of(db, self.owner, abstract_method.owner)
+                && (abstract_method.owner_is_interface
+                    || is_accessible(
+                        db,
+                        abstract_method.flags,
+                        abstract_method.owner,
+                        Some(self.owner),
+                    )))
+    }
+
     /// 访问级别；接口的方法隐含 public。
     fn rank(&self) -> u8 {
         if self.owner_is_interface {
@@ -874,11 +898,13 @@ fn unimplemented_abstract_methods(
             settled_by_superclass.extend(hir::all_supers(db, sup).iter().copied());
         }
     }
-    // 继承链上任何地方有非抽象的、同名且形参类型覆写等价、返回类型兼容的方法，就认为实现了。
+    // 继承链上任何地方有非抽象的、同名且形参类型覆写等价、返回类型兼容的方法，就认为实现了
+    // （继承不到的跨包包私有方法除外，见 `can_implement`）。
     // 同名的静态方法是另一种错误（静态方法不能隐藏实例方法），这里按"有实现"处理
     let implements = |concrete: &InheritedMethod, abstract_method: &InheritedMethod| {
         concrete.name == abstract_method.name
             && param_keys_match(&concrete.keys, &abstract_method.keys)
+            && concrete.can_implement(db, class, abstract_method)
             && (concrete.flags.is_static()
                 || return_type_compatible(
                     db,
@@ -904,7 +930,8 @@ fn unimplemented_abstract_methods(
 
 /// 从父类继承来、实现某个抽象方法的方法不合格时的说明（javac 的 `checkImplementations`）。
 /// 实现是沿父类链（自己、父类、父类的父类……）找到的第一个同签名方法；类自己声明的方法
-/// 在方法上单独检查。只看形参类型都确定的抽象方法。
+/// 在方法上单独检查，充当不了实现的方法（见 [`InheritedMethod::can_implement`]）不检查。
+/// 只看形参类型都确定的抽象方法。
 fn inherited_implementation_problem(
     db: &dyn Db,
     class: ClassId,
@@ -928,7 +955,10 @@ fn inherited_implementation_problem(
         }) else {
             continue;
         };
-        if implementation.owner == class || implementation.is_abstract() {
+        if implementation.owner == class
+            || implementation.is_abstract()
+            || !implementation.can_implement(db, class, abstract_method)
+        {
             continue;
         }
         let owner_name =

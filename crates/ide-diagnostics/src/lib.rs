@@ -3936,4 +3936,194 @@ public class C { int g(x5.q.B b) { return b.x; } }
             "{errors:#?}"
         );
     }
+
+    /// 跨包父类的包私有方法不是子类的成员，子类里它和同签名的接口方法没有关系：不能拿它去
+    /// 检查访问级别、返回类型、是不是静态（JLS §8.4.8、§8.4.8.1）。javac 编译无错误。
+    #[test]
+    fn package_private_superclass_method_is_not_checked_as_inherited_implementation() {
+        let errors = errors_in_all_files(
+            r#"
+//- /x24/p/A.java
+package x24.p;
+public class A {
+    void f() {}
+    int g() { return 1; }
+    static void h() {}
+}
+//- /x24/q/I.java
+package x24.q;
+public interface I {
+    void f();
+    String g();
+    void h();
+}
+//- /x24/q/B.java
+package x24.q;
+public abstract class B extends x24.p.A implements I { int len() { return g().length(); } }
+//- /x24/q/D.java
+package x24.q;
+public class D extends B {
+    public void f() {}
+    public String g() { return ""; }
+    public void h() {}
+}
+//- /x24/q/Main.java
+package x24.q;
+public class Main {
+    I anonymous() {
+        return new B() {
+            public void f() {}
+            public String g() { return ""; }
+            public void h() {}
+        };
+    }
+    void local() {
+        abstract class L extends x24.p.A implements I {}
+    }
+}
+//- /a08/p/A.java
+package a08.p;
+public class A { void f() {} }
+//- /a08/q/J.java
+package a08.q;
+public interface J { void f(); }
+//- /a08/q/I.java
+package a08.q;
+public interface I extends J { default void f() {} }
+//- /a08/q/B.java
+package a08.q;
+public class B extends a08.p.A implements I {}
+//- /a09/p/A.java
+package a09.p;
+public class A { void f() {} }
+//- /a09/q/B.java
+package a09.q;
+public class B extends a09.p.A {}
+//- /a09/p/I.java
+package a09.p;
+public interface I { void f(); }
+//- /a09/p/C.java
+package a09.p;
+public abstract class C extends a09.q.B implements I {}
+//- /a22/r/M.java
+package a22.r;
+public abstract class M {
+    abstract void f();
+    abstract void g();
+}
+//- /a22/p/A.java
+package a22.p;
+public abstract class A extends a22.r.M {
+    static void f() {}
+    int g() { return 1; }
+}
+//- /a22/r/B.java
+package a22.r;
+public abstract class B extends a22.p.A {}
+//- /a33/r/M.java
+package a33.r;
+public abstract class M { abstract void f(); }
+//- /a33/p/X.java
+package a33.p;
+public abstract class X extends a33.r.M { private void f() {} }
+//- /a33/p/A.java
+package a33.p;
+public abstract class A extends X { void f() {} }
+//- /a33/r/B.java
+package a33.r;
+public abstract class B extends a33.p.A {}
+"#,
+        );
+        assert!(errors.is_empty(), "{errors:#?}");
+    }
+
+    /// 包私有方法在声明它的类里就覆写了同包的抽象方法时，更下层的类即使隔着别的包、继承不到
+    /// 它，抽象方法也已经有实现（JLS §8.4.8.1）。javac 编译无错误。
+    #[test]
+    fn package_private_method_still_implements_abstract_method_it_overrides() {
+        let errors = errors_in_all_files(
+            r#"
+//- /x31/p/A0.java
+package x31.p;
+public abstract class A0<T> {
+    abstract void f();
+    abstract void g(T t);
+}
+//- /x31/p/A.java
+package x31.p;
+public class A extends A0<String> {
+    void f() {}
+    void g(String s) {}
+}
+//- /x31/q/B.java
+package x31.q;
+public abstract class B extends x31.p.A {}
+//- /x31/p/C.java
+package x31.p;
+public class C extends x31.q.B {}
+//- /x31/q/D.java
+package x31.q;
+public class D extends B {}
+"#,
+        );
+        assert!(errors.is_empty(), "{errors:#?}");
+    }
+
+    /// 继承不到的包私有方法也不算实现：具体类照样要报没有实现抽象方法；同包继承到的包私有
+    /// 方法实现接口方法时访问级别更窄，照样报。两处 javac 都拒绝。
+    #[test]
+    fn package_private_superclass_method_does_not_implement_abstract_method() {
+        let errors = errors_in_all_files(
+            r#"
+//- /x25/p/A.java
+package x25.p;
+public class A { void f() {} }
+//- /x25/q/I.java
+package x25.q;
+public interface I { void f(); }
+//- /x25/q/B.java
+package x25.q;
+public class B extends x25.p.A implements I {}
+//- /r07/p/A.java
+package r07.p;
+public class A { void f() {} }
+//- /r07/q/M.java
+package r07.q;
+public abstract class M extends r07.p.A { abstract void f(); }
+//- /r07/q/B.java
+package r07.q;
+public class B extends M {}
+//- /r04/p/A.java
+package r04.p;
+public class A { void f() {} }
+//- /r04/p/I.java
+package r04.p;
+public interface I { void f(); }
+//- /r04/p/B.java
+package r04.p;
+public abstract class B extends A implements I {}
+"#,
+        );
+        assert_eq!(
+            errors,
+            [
+                (
+                    "/x25/q/B.java".to_owned(),
+                    DiagnosticCode::MissingImplementation,
+                    "B".to_owned(),
+                ),
+                (
+                    "/r07/q/B.java".to_owned(),
+                    DiagnosticCode::MissingImplementation,
+                    "B".to_owned(),
+                ),
+                (
+                    "/r04/p/B.java".to_owned(),
+                    DiagnosticCode::InvalidOverride,
+                    "B".to_owned(),
+                ),
+            ],
+            "{errors:#?}"
+        );
+    }
 }
