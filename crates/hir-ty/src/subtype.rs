@@ -17,6 +17,16 @@ use crate::{
 /// `ty` 自身（如果是类类型）及其全部父类型，类型实参已按继承链代换。
 /// 广度优先，`Object` 在最后。
 pub fn all_super_tys(db: &dyn Db, ty: &Ty) -> Vec<Ty> {
+    super_tys_while(db, ty, |_| true)
+}
+
+/// 同 [`all_super_tys`]，但 `descend` 返回 `false` 的类不再往上走：只有经由它才能到达的父类型
+/// 不出现在结果里（它自己还在）。顺序和 [`all_super_tys`] 一致。
+pub(crate) fn super_tys_while(
+    db: &dyn Db,
+    ty: &Ty,
+    mut descend: impl FnMut(ClassId) -> bool,
+) -> Vec<Ty> {
     let mut res = Vec::new();
     let mut seen: FxHashSet<ClassId> = FxHashSet::default();
     let mut queue: VecDeque<Ty> = VecDeque::new();
@@ -28,9 +38,11 @@ pub fn all_super_tys(db: &dyn Db, ty: &Ty) -> Vec<Ty> {
                 if !seen.insert(*class) {
                     continue;
                 }
-                let subst = Subst::for_class(db, *class, args);
-                for sup in class_supertypes(db, *class).iter() {
-                    queue.push_back(sup.subst(&subst));
+                if descend(*class) {
+                    let subst = Subst::for_class(db, *class, args);
+                    for sup in class_supertypes(db, *class).iter() {
+                        queue.push_back(sup.subst(&subst));
+                    }
                 }
                 res.push(current);
             }

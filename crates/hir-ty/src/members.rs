@@ -5,11 +5,10 @@ use hir_def::{
     class_data, class_header, constructor_indices, field_named, methods_named, ClassId, ClassKind,
     FieldId, GenericOwner, MethodId, Modifiers, Name, TypeParamId, Visibility,
 };
-use rustc_hash::FxHashSet;
 
 use crate::{
-    lower::{class_supertypes, field_flags, field_ty, method_data, method_sig, type_param_bounds},
-    subtype::all_super_tys,
+    lower::{field_flags, field_ty, method_data, method_sig, type_param_bounds},
+    subtype::{all_super_tys, super_tys_while},
     ty::{Subst, Ty},
 };
 
@@ -42,19 +41,36 @@ impl MethodCandidate {
     }
 }
 
+/// 包私有成员（声明在 `declaring` 里）是不是 `heir` 的成员：跨包的子类继承不到（JLS §8.2）。
+/// `heir` 是成员查找落到的那个类（类型变量、交集类型取第一个类上界），没有时从宽。
+fn inherits_member(
+    db: &dyn Db,
+    heir: Option<ClassId>,
+    flags: Modifiers,
+    declaring: ClassId,
+) -> bool {
+    flags.visibility() != Visibility::Package
+        || heir.is_none_or(|heir| hir_def::inherits_package_member(db, heir, declaring))
+}
+
 /// 在接收者类型及其父类型里找字段。
+///
+/// 每条继承路径上第一个声明了 `name` 的类决定这条路径（JLS §8.3）：它的字段继承不到
+/// （跨包的包私有）时，这条路径上更上层的同名字段仍然被它隐藏，只能经由别的路径（父接口）找到。
 pub fn lookup_field(db: &dyn Db, receiver: &Ty, name: &str) -> Option<FieldCandidate> {
-    let captured = Subst::capture_receiver(db, receiver);
-    if let Ty::Class(heir, _) = &captured {
-        let mut seen = FxHashSet::default();
-        return lookup_field_in_class(db, *heir, &captured, name, &mut seen);
-    }
-    for ty in all_super_tys(db, &captured) {
+    let supers = super_tys_while(db, &Subst::capture_receiver(db, receiver), |class| {
+        field_named(db, class, name).is_none()
+    });
+    let heir = supers.iter().find_map(Ty::as_class);
+    for ty in supers {
         let Ty::Class(class, args) = &ty else {
             continue;
         };
         if let Some(idx) = field_named(db, *class, name) {
             let id = FieldId { class: *class, idx };
+            if field_flags(db, id).is_some_and(|flags| !inherits_member(db, heir, flags, *class)) {
+                continue;
+            }
             let subst = Subst::for_member_access(db, *class, args);
             return Some(FieldCandidate {
                 id,
@@ -65,55 +81,14 @@ pub fn lookup_field(db: &dyn Db, receiver: &Ty, name: &str) -> Option<FieldCandi
     None
 }
 
-/// 沿继承路径在 `ty` 及其父类型里找 `heir` 继承到的字段 `name`（JLS §8.3）。
-///
-/// 每条路径上第一个声明了 `name` 的类决定这条路径：如果它是包私有且不被 `heir` 继承，
-/// 它仍然隐藏其更上层祖先的同名字段，沿这条路径返回 `None`，但其它路径（如父接口）继续查找。
-fn lookup_field_in_class(
-    db: &dyn Db,
-    heir: ClassId,
-    ty: &Ty,
-    name: &str,
-    seen: &mut FxHashSet<ClassId>,
-) -> Option<FieldCandidate> {
-    let Ty::Class(class, args) = ty else {
-        return None;
-    };
-    if !seen.insert(*class) {
-        return None;
-    }
-    if let Some(idx) = field_named(db, *class, name) {
-        let id = FieldId { class: *class, idx };
-        let not_inherited = field_flags(db, id).is_some_and(|flags| {
-            flags.visibility() == Visibility::Package
-                && !hir_def::inherits_package_member(db, heir, *class)
-        });
-        if not_inherited {
-            return None;
-        }
-        let subst = Subst::for_member_access(db, *class, args);
-        return Some(FieldCandidate {
-            id,
-            ty: field_ty(db, id).subst(&subst),
-        });
-    }
-    let subst = Subst::for_class(db, *class, args);
-    for sup in class_supertypes(db, *class).iter() {
-        let sup_ty = sup.subst(&subst);
-        if let Some(found) = lookup_field_in_class(db, heir, &sup_ty, name, seen) {
-            return Some(found);
-        }
-    }
-    None
-}
-
 /// 接收者类型上名为 `name` 的全部方法（含继承来的重载）。被子类覆写的版本不重复出现。
 pub fn lookup_methods(db: &dyn Db, receiver: &Ty, name: &str) -> Vec<MethodCandidate> {
     let mut res: Vec<MethodCandidate> = Vec::new();
     // 已经收下的签名 → 在 `res` 里的下标
     let mut seen: Vec<(Vec<Ty>, usize)> = Vec::new();
-    let receiver_class = receiver.as_class();
-    for ty in all_super_tys(db, &Subst::capture_receiver(db, receiver)) {
+    let supers = all_super_tys(db, &Subst::capture_receiver(db, receiver));
+    let heir = supers.iter().find_map(Ty::as_class);
+    for ty in supers {
         let Ty::Class(class, args) = &ty else {
             continue;
         };
@@ -132,10 +107,7 @@ pub fn lookup_methods(db: &dyn Db, receiver: &Ty, name: &str) -> Vec<MethodCandi
             }
             // 跨包的父类包私有方法不被继承（JLS §8.2 / §8.4.8），在按签名去重前过滤，
             // 避免压掉或遮蔽同签名的接口 default 方法。
-            if method.flags.visibility() == Visibility::Package
-                && receiver_class
-                    .is_some_and(|heir| !hir_def::inherits_package_member(db, heir, *class))
-            {
+            if !inherits_member(db, heir, method.flags, *class) {
                 continue;
             }
             let candidate = MethodCandidate {

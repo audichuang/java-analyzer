@@ -3788,4 +3788,152 @@ public class C extends g1.p.B { String g() { return x; } }
             "{errors:#?}"
         );
     }
+
+    /// 包私有字段的继承检查不改变字段查找的顺序：更上层父类里访问不到的私有字段照旧
+    /// 不挡住接口字段（不带限定符、带接收者都一样）。javac 编译无错误。
+    #[test]
+    fn package_private_field_check_keeps_field_lookup_order() {
+        let errors = errors_in_all_files(
+            r#"
+//- /x16/q/A.java
+package x16.q;
+public class A { private int x; }
+//- /x16/q/B.java
+package x16.q;
+public class B extends A {}
+//- /x16/q/I.java
+package x16.q;
+public interface I { String x = ""; }
+//- /x16/q/C.java
+package x16.q;
+public class C extends B implements I { int g() { return x.length(); } }
+//- /x16/q/D.java
+package x16.q;
+public class D { int g(C c) { return c.x.length(); } }
+"#,
+        );
+        assert!(errors.is_empty(), "{errors:#?}");
+    }
+
+    /// 接收者是类型变量时，成员按它的类上界来找（JLS §4.4）：跨包父类的包私有方法和字段
+    /// 同样不是它的成员。javac 编译无错误。
+    #[test]
+    fn package_private_superclass_members_excluded_for_type_variable_receivers() {
+        let errors = errors_in_all_files(
+            r#"
+//- /x1/p/A.java
+package x1.p;
+public class A {
+    String f(String s) { return s; }
+    public int f(Object o) { return 1; }
+    int x;
+}
+//- /x1/q/I.java
+package x1.q;
+public interface I { String x = ""; }
+//- /x1/q/B.java
+package x1.q;
+public class B extends x1.p.A implements I {}
+//- /x1/p/C.java
+package x1.p;
+public class C {
+    <T extends x1.q.B> int g(T t) { return t.f(""); }
+    <T extends x1.q.B> int h(T t) { return t.x.length(); }
+}
+"#,
+        );
+        assert!(errors.is_empty(), "{errors:#?}");
+    }
+
+    /// 带接收者访问字段（`b.x`、`B.x`、`super.x`、`this.x`）找的也是接收者类型的成员：
+    /// 跨包父类的包私有字段不算，接口字段才是。javac 编译无错误。
+    #[test]
+    fn package_private_superclass_field_excluded_on_explicit_receivers() {
+        let errors = errors_in_all_files(
+            r#"
+//- /x4/p/A.java
+package x4.p;
+public class A { int x; }
+//- /x4/q/I.java
+package x4.q;
+public interface I { String x = ""; }
+//- /x4/q/B.java
+package x4.q;
+public class B extends x4.p.A implements I {}
+//- /x4/p/C.java
+package x4.p;
+public class C extends x4.q.B {
+    int viaExpr(x4.q.B b) { return b.x.length(); }
+    int viaType() { return x4.q.B.x.length(); }
+    int viaSuper() { return super.x.length(); }
+    int viaThis() { return this.x.length(); }
+}
+"#,
+        );
+        assert!(errors.is_empty(), "{errors:#?}");
+    }
+
+    /// 上面几种形状里 javac 拒绝的写法照样要报：接口字段的类型不对、类型变量接收者上选中的
+    /// 重载返回类型不对、继承不到的字段带接收者也访问不到。
+    #[test]
+    fn package_private_inheritance_rejected_shapes_on_receivers() {
+        let errors = errors_in_all_files(
+            r#"
+//- /x16r/q/A.java
+package x16r.q;
+public class A { private int x; }
+//- /x16r/q/B.java
+package x16r.q;
+public class B extends A {}
+//- /x16r/q/I.java
+package x16r.q;
+public interface I { String x = ""; }
+//- /x16r/q/C.java
+package x16r.q;
+public class C extends B implements I { int g() { return x; } }
+//- /x1r/p/A.java
+package x1r.p;
+public class A {
+    String f(String s) { return s; }
+    public int f(Object o) { return 1; }
+}
+//- /x1r/q/B.java
+package x1r.q;
+public class B extends x1r.p.A {}
+//- /x1r/p/C.java
+package x1r.p;
+public class C { <T extends x1r.q.B> String g(T t) { return t.f(""); } }
+//- /x5/p/A.java
+package x5.p;
+public class A { int x; }
+//- /x5/q/B.java
+package x5.q;
+public class B extends x5.p.A {}
+//- /x5/p/C.java
+package x5.p;
+public class C { int g(x5.q.B b) { return b.x; } }
+"#,
+        );
+        assert_eq!(
+            errors,
+            [
+                (
+                    "/x16r/q/C.java".to_owned(),
+                    DiagnosticCode::TypeMismatch,
+                    "x".to_owned(),
+                ),
+                (
+                    "/x1r/p/C.java".to_owned(),
+                    DiagnosticCode::TypeMismatch,
+                    "t.f(\"\")".to_owned(),
+                ),
+                (
+                    "/x5/p/C.java".to_owned(),
+                    DiagnosticCode::UnresolvedField,
+                    "x".to_owned(),
+                ),
+            ],
+            "{errors:#?}"
+        );
+    }
 }
