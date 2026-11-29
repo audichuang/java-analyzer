@@ -3556,33 +3556,33 @@ public class Outer {
     fn package_private_superclass_method_does_not_suppress_interface_default() {
         let errors = errors_in_all_files(
             r#"
-//- /f1a/p/A.java
-package f1a.p;
+//- /default_void/p/A.java
+package default_void.p;
 public class A { void f() {} }
-//- /f1a/q/I.java
-package f1a.q;
+//- /default_void/q/I.java
+package default_void.q;
 public interface I { default void f() {} }
-//- /f1a/q/B.java
-package f1a.q;
-public class B extends f1a.p.A implements I { void g() { f(); } }
-//- /f1c/p/A.java
-package f1c.p;
+//- /default_void/q/B.java
+package default_void.q;
+public class B extends default_void.p.A implements I { void g() { f(); } }
+//- /default_returning/p/A.java
+package default_returning.p;
 public class A { int f() { return 1; } }
-//- /f1c/q/I.java
-package f1c.q;
+//- /default_returning/q/I.java
+package default_returning.q;
 public interface I { default String f() { return ""; } }
-//- /f1c/q/B.java
-package f1c.q;
-public class B extends f1c.p.A implements I { int g() { return f().length(); } }
-//- /g7/p/A.java
-package g7.p;
+//- /default_returning/q/B.java
+package default_returning.q;
+public class B extends default_returning.p.A implements I { int g() { return f().length(); } }
+//- /anonymous_body/p/A.java
+package anonymous_body.p;
 public class A { void f(int x) {} }
-//- /g7/q/C.java
-package g7.q;
+//- /anonymous_body/q/C.java
+package anonymous_body.q;
 public class C {
     void f(String s) {}
     Object g() {
-        return new g7.p.A() {
+        return new anonymous_body.p.A() {
             void h() { f(""); }
         };
     }
@@ -3598,61 +3598,61 @@ public class C {
     fn package_private_superclass_field_does_not_hide_interface_field() {
         let errors = errors_in_all_files(
             r#"
-//- /f2a/p/A.java
-package f2a.p;
+//- /iface_field/p/A.java
+package iface_field.p;
 public class A { int x; }
-//- /f2a/q/I.java
-package f2a.q;
+//- /iface_field/q/I.java
+package iface_field.q;
 public interface I { String x = ""; }
-//- /f2a/q/B.java
-package f2a.q;
-public class B extends f2a.p.A implements I { int g() { return x.length(); } }
-//- /f2b/p/A.java
-package f2b.p;
+//- /iface_field/q/B.java
+package iface_field.q;
+public class B extends iface_field.p.A implements I { int g() { return x.length(); } }
+//- /iface_field_static_import/p/A.java
+package iface_field_static_import.p;
 public class A { static int x; }
-//- /f2b/q/I.java
-package f2b.q;
+//- /iface_field_static_import/q/I.java
+package iface_field_static_import.q;
 public interface I { String x = ""; }
-//- /f2b/q/B.java
-package f2b.q;
-public class B extends f2b.p.A implements I {}
-//- /f2b/q/C.java
-package f2b.q;
-import static f2b.q.B.x;
+//- /iface_field_static_import/q/B.java
+package iface_field_static_import.q;
+public class B extends iface_field_static_import.p.A implements I {}
+//- /iface_field_static_import/q/C.java
+package iface_field_static_import.q;
+import static iface_field_static_import.q.B.x;
 public class C { int g() { return x.length(); } }
-//- /f2d/p/A.java
-package f2d.p;
+//- /iface_int_field/p/A.java
+package iface_int_field.p;
 public class A { int x; }
-//- /f2d/q/I.java
-package f2d.q;
+//- /iface_int_field/q/I.java
+package iface_int_field.q;
 public interface I { int x = 7; }
-//- /f2d/q/B.java
-package f2d.q;
-public class B extends f2d.p.A implements I { int g() { return x; } }
-//- /f2e/p/A.java
-package f2e.p;
+//- /iface_int_field/q/B.java
+package iface_int_field.q;
+public class B extends iface_int_field.p.A implements I { int g() { return x; } }
+//- /iface_int_field_static_import/p/A.java
+package iface_int_field_static_import.p;
 public class A { static int x; }
-//- /f2e/q/I.java
-package f2e.q;
+//- /iface_int_field_static_import/q/I.java
+package iface_int_field_static_import.q;
 public interface I { int x = 7; }
-//- /f2e/q/B.java
-package f2e.q;
-public class B extends f2e.p.A implements I {}
-//- /f2e/q/C.java
-package f2e.q;
-import static f2e.q.B.x;
+//- /iface_int_field_static_import/q/B.java
+package iface_int_field_static_import.q;
+public class B extends iface_int_field_static_import.p.A implements I {}
+//- /iface_int_field_static_import/q/C.java
+package iface_int_field_static_import.q;
+import static iface_int_field_static_import.q.B.x;
 public class C { int g() { return x; } }
-//- /g2/p/A.java
-package g2.p;
+//- /hiding_field_vs_outer/p/A.java
+package hiding_field_vs_outer.p;
 public class A { public int x; }
-//- /g2/p/B.java
-package g2.p;
+//- /hiding_field_vs_outer/p/B.java
+package hiding_field_vs_outer.p;
 public class B extends A { int x; }
-//- /g2/q/Outer.java
-package g2.q;
+//- /hiding_field_vs_outer/q/Outer.java
+package hiding_field_vs_outer.q;
 public class Outer {
     String x;
-    class C extends g2.p.B {
+    class C extends hiding_field_vs_outer.p.B {
         String g() { return x; }
     }
 }
@@ -3667,40 +3667,40 @@ public class Outer {
     fn package_private_superclass_method_excluded_on_explicit_super_and_static_import() {
         let errors = errors_in_all_files(
             r#"
-//- /f3/p/A.java
-package f3.p;
+//- /overload/p/A.java
+package overload.p;
 public class A {
     String f(String s) { return s; }
     public int f(Object o) { return 1; }
 }
-//- /f3/q/B.java
-package f3.q;
-public class B extends f3.p.A {}
-//- /f3/p/CExplicit.java
-package f3.p;
+//- /overload/q/B.java
+package overload.q;
+public class B extends overload.p.A {}
+//- /overload/p/CExplicit.java
+package overload.p;
 public class CExplicit {
-    int g(f3.q.B b) { return b.f(""); }
-    String castBack(f3.q.B b) { return ((A) b).f(""); }
+    int g(overload.q.B b) { return b.f(""); }
+    String castBack(overload.q.B b) { return ((A) b).f(""); }
 }
-//- /f3/p/CSuper.java
-package f3.p;
-public class CSuper extends f3.q.B {
+//- /overload/p/CSuper.java
+package overload.p;
+public class CSuper extends overload.q.B {
     int g() { return super.f(""); }
     @Override
     String f(String s) { return s; }
 }
-//- /f3c/p/A.java
-package f3c.p;
+//- /overload_static_import/p/A.java
+package overload_static_import.p;
 public class A {
     static String f(String s) { return s; }
     public static int f(Object o) { return 1; }
 }
-//- /f3c/q/B.java
-package f3c.q;
-public class B extends f3c.p.A {}
-//- /f3c/p/C.java
-package f3c.p;
-import static f3c.q.B.f;
+//- /overload_static_import/q/B.java
+package overload_static_import.q;
+public class B extends overload_static_import.p.A {}
+//- /overload_static_import/p/C.java
+package overload_static_import.p;
+import static overload_static_import.q.B.f;
 public class C { int g() { return f(""); } }
 "#,
         );
@@ -3710,77 +3710,77 @@ public class C { int g() { return f(""); } }
     /// 继承到的接口 default 方法、接口字段、以及显式接收者落到的重载都应如实报错；
     /// 被父类包私有字段隐藏的更上层公有字段不能复活。
     #[test]
-    fn package_private_inheritance_rejected_shapes_and_hidden_field_guard() {
+    fn package_private_superclass_members_do_not_mask_real_errors() {
         let errors = errors_in_all_files(
             r#"
-//- /f1b/p/A.java
-package f1b.p;
+//- /default_vs_static_import/p/A.java
+package default_vs_static_import.p;
 public class A { int f() { return 1; } }
-//- /f1b/q/I.java
-package f1b.q;
+//- /default_vs_static_import/q/I.java
+package default_vs_static_import.q;
 public interface I { default int f() { return 1; } }
-//- /f1b/q/Util.java
-package f1b.q;
+//- /default_vs_static_import/q/Util.java
+package default_vs_static_import.q;
 public class Util { public static String f() { return ""; } }
-//- /f1b/q/B.java
-package f1b.q;
-import static f1b.q.Util.f;
-public class B extends f1b.p.A implements I { String g() { return f(); } }
-//- /f2c/p/A.java
-package f2c.p;
+//- /default_vs_static_import/q/B.java
+package default_vs_static_import.q;
+import static default_vs_static_import.q.Util.f;
+public class B extends default_vs_static_import.p.A implements I { String g() { return f(); } }
+//- /iface_field_vs_outer/p/A.java
+package iface_field_vs_outer.p;
 public class A { int x; }
-//- /f2c/q/I.java
-package f2c.q;
+//- /iface_field_vs_outer/q/I.java
+package iface_field_vs_outer.q;
 public interface I { int x = 7; }
-//- /f2c/q/Outer.java
-package f2c.q;
+//- /iface_field_vs_outer/q/Outer.java
+package iface_field_vs_outer.q;
 public class Outer {
     String x;
-    class B extends f2c.p.A implements I { String g() { return x; } }
+    class B extends iface_field_vs_outer.p.A implements I { String g() { return x; } }
 }
-//- /f3d/p/A.java
-package f3d.p;
+//- /overload_rejected/p/A.java
+package overload_rejected.p;
 public class A {
     String f(String s) { return s; }
     public int f(Object o) { return 1; }
 }
-//- /f3d/q/B.java
-package f3d.q;
-public class B extends f3d.p.A {}
-//- /f3d/p/C.java
-package f3d.p;
-public class C { String g(f3d.q.B b) { return b.f(""); } }
-//- /g1/p/A.java
-package g1.p;
+//- /overload_rejected/q/B.java
+package overload_rejected.q;
+public class B extends overload_rejected.p.A {}
+//- /overload_rejected/p/C.java
+package overload_rejected.p;
+public class C { String g(overload_rejected.q.B b) { return b.f(""); } }
+//- /hiding_field_rejected/p/A.java
+package hiding_field_rejected.p;
 public class A { public String x; }
-//- /g1/p/B.java
-package g1.p;
+//- /hiding_field_rejected/p/B.java
+package hiding_field_rejected.p;
 public class B extends A { int x; }
-//- /g1/q/C.java
-package g1.q;
-public class C extends g1.p.B { String g() { return x; } }
+//- /hiding_field_rejected/q/C.java
+package hiding_field_rejected.q;
+public class C extends hiding_field_rejected.p.B { String g() { return x; } }
 "#,
         );
         assert_eq!(
             errors,
             [
                 (
-                    "/f1b/q/B.java".to_owned(),
+                    "/default_vs_static_import/q/B.java".to_owned(),
                     DiagnosticCode::TypeMismatch,
                     "f()".to_owned(),
                 ),
                 (
-                    "/f2c/q/Outer.java".to_owned(),
+                    "/iface_field_vs_outer/q/Outer.java".to_owned(),
                     DiagnosticCode::TypeMismatch,
                     "x".to_owned(),
                 ),
                 (
-                    "/f3d/p/C.java".to_owned(),
+                    "/overload_rejected/p/C.java".to_owned(),
                     DiagnosticCode::TypeMismatch,
                     "b.f(\"\")".to_owned(),
                 ),
                 (
-                    "/g1/q/C.java".to_owned(),
+                    "/hiding_field_rejected/q/C.java".to_owned(),
                     DiagnosticCode::UnresolvedName,
                     "x".to_owned(),
                 ),
@@ -3795,20 +3795,20 @@ public class C extends g1.p.B { String g() { return x; } }
     fn package_private_field_check_keeps_field_lookup_order() {
         let errors = errors_in_all_files(
             r#"
-//- /x16/q/A.java
-package x16.q;
+//- /private_field/q/A.java
+package private_field.q;
 public class A { private int x; }
-//- /x16/q/B.java
-package x16.q;
+//- /private_field/q/B.java
+package private_field.q;
 public class B extends A {}
-//- /x16/q/I.java
-package x16.q;
+//- /private_field/q/I.java
+package private_field.q;
 public interface I { String x = ""; }
-//- /x16/q/C.java
-package x16.q;
+//- /private_field/q/C.java
+package private_field.q;
 public class C extends B implements I { int g() { return x.length(); } }
-//- /x16/q/D.java
-package x16.q;
+//- /private_field/q/D.java
+package private_field.q;
 public class D { int g(C c) { return c.x.length(); } }
 "#,
         );
@@ -3821,24 +3821,24 @@ public class D { int g(C c) { return c.x.length(); } }
     fn package_private_superclass_members_excluded_for_type_variable_receivers() {
         let errors = errors_in_all_files(
             r#"
-//- /x1/p/A.java
-package x1.p;
+//- /type_variable/p/A.java
+package type_variable.p;
 public class A {
     String f(String s) { return s; }
     public int f(Object o) { return 1; }
     int x;
 }
-//- /x1/q/I.java
-package x1.q;
+//- /type_variable/q/I.java
+package type_variable.q;
 public interface I { String x = ""; }
-//- /x1/q/B.java
-package x1.q;
-public class B extends x1.p.A implements I {}
-//- /x1/p/C.java
-package x1.p;
+//- /type_variable/q/B.java
+package type_variable.q;
+public class B extends type_variable.p.A implements I {}
+//- /type_variable/p/C.java
+package type_variable.p;
 public class C {
-    <T extends x1.q.B> int g(T t) { return t.f(""); }
-    <T extends x1.q.B> int h(T t) { return t.x.length(); }
+    <T extends type_variable.q.B> int g(T t) { return t.f(""); }
+    <T extends type_variable.q.B> int h(T t) { return t.x.length(); }
 }
 "#,
         );
@@ -3851,20 +3851,20 @@ public class C {
     fn package_private_superclass_field_excluded_on_explicit_receivers() {
         let errors = errors_in_all_files(
             r#"
-//- /x4/p/A.java
-package x4.p;
+//- /field_receivers/p/A.java
+package field_receivers.p;
 public class A { int x; }
-//- /x4/q/I.java
-package x4.q;
+//- /field_receivers/q/I.java
+package field_receivers.q;
 public interface I { String x = ""; }
-//- /x4/q/B.java
-package x4.q;
-public class B extends x4.p.A implements I {}
-//- /x4/p/C.java
-package x4.p;
-public class C extends x4.q.B {
-    int viaExpr(x4.q.B b) { return b.x.length(); }
-    int viaType() { return x4.q.B.x.length(); }
+//- /field_receivers/q/B.java
+package field_receivers.q;
+public class B extends field_receivers.p.A implements I {}
+//- /field_receivers/p/C.java
+package field_receivers.p;
+public class C extends field_receivers.q.B {
+    int viaExpr(field_receivers.q.B b) { return b.x.length(); }
+    int viaType() { return field_receivers.q.B.x.length(); }
     int viaSuper() { return super.x.length(); }
     int viaThis() { return this.x.length(); }
 }
@@ -3876,64 +3876,221 @@ public class C extends x4.q.B {
     /// 上面几种形状里 javac 拒绝的写法照样要报：接口字段的类型不对、类型变量接收者上选中的
     /// 重载返回类型不对、继承不到的字段带接收者也访问不到。
     #[test]
-    fn package_private_inheritance_rejected_shapes_on_receivers() {
+    fn package_private_superclass_members_excluded_on_receivers_still_report() {
         let errors = errors_in_all_files(
             r#"
-//- /x16r/q/A.java
-package x16r.q;
+//- /private_field_rejected/q/A.java
+package private_field_rejected.q;
 public class A { private int x; }
-//- /x16r/q/B.java
-package x16r.q;
+//- /private_field_rejected/q/B.java
+package private_field_rejected.q;
 public class B extends A {}
-//- /x16r/q/I.java
-package x16r.q;
+//- /private_field_rejected/q/I.java
+package private_field_rejected.q;
 public interface I { String x = ""; }
-//- /x16r/q/C.java
-package x16r.q;
+//- /private_field_rejected/q/C.java
+package private_field_rejected.q;
 public class C extends B implements I { int g() { return x; } }
-//- /x1r/p/A.java
-package x1r.p;
+//- /type_variable_rejected/p/A.java
+package type_variable_rejected.p;
 public class A {
     String f(String s) { return s; }
     public int f(Object o) { return 1; }
 }
-//- /x1r/q/B.java
-package x1r.q;
-public class B extends x1r.p.A {}
-//- /x1r/p/C.java
-package x1r.p;
-public class C { <T extends x1r.q.B> String g(T t) { return t.f(""); } }
-//- /x5/p/A.java
-package x5.p;
+//- /type_variable_rejected/q/B.java
+package type_variable_rejected.q;
+public class B extends type_variable_rejected.p.A {}
+//- /type_variable_rejected/p/C.java
+package type_variable_rejected.p;
+public class C { <T extends type_variable_rejected.q.B> String g(T t) { return t.f(""); } }
+//- /field_rejected/p/A.java
+package field_rejected.p;
 public class A { int x; }
-//- /x5/q/B.java
-package x5.q;
-public class B extends x5.p.A {}
-//- /x5/p/C.java
-package x5.p;
-public class C { int g(x5.q.B b) { return b.x; } }
+//- /field_rejected/q/B.java
+package field_rejected.q;
+public class B extends field_rejected.p.A {}
+//- /field_rejected/p/C.java
+package field_rejected.p;
+public class C { int g(field_rejected.q.B b) { return b.x; } }
 "#,
         );
         assert_eq!(
             errors,
             [
                 (
-                    "/x16r/q/C.java".to_owned(),
+                    "/private_field_rejected/q/C.java".to_owned(),
                     DiagnosticCode::TypeMismatch,
                     "x".to_owned(),
                 ),
                 (
-                    "/x1r/p/C.java".to_owned(),
+                    "/type_variable_rejected/p/C.java".to_owned(),
                     DiagnosticCode::TypeMismatch,
                     "t.f(\"\")".to_owned(),
                 ),
                 (
-                    "/x5/p/C.java".to_owned(),
+                    "/field_rejected/p/C.java".to_owned(),
                     DiagnosticCode::UnresolvedField,
                     "x".to_owned(),
                 ),
             ],
             "{errors:#?}"
         );
+    }
+
+    /// 接收者的类型是推断出来的（条件表达式、`switch`、`var`、泛型方法的返回值、隐式类型的
+    /// lambda 形参）：javac 眼里它是两个跨包兄弟子类的公共父类 `A`，`A` 的包私有成员在同包里
+    /// 照常能用，不能按推断出的那个兄弟子类当成继承不到。
+    #[test]
+    fn package_private_members_resolve_on_inferred_sibling_receivers() {
+        let errors = errors_in_all_files(
+            r#"
+//- /p/A.java
+package p;
+public class A {
+    int value;
+    int value() { return value; }
+    String name(String s) { return s; }
+    public int name(Object o) { return 1; }
+}
+//- /q/B.java
+package q;
+public class B extends p.A {}
+//- /q/D.java
+package q;
+public class D extends p.A {}
+//- /p/C.java
+package p;
+import java.util.List;
+import java.util.function.Supplier;
+public class C {
+    static <T> T pick(T x, T y) { return x; }
+    int conditional(boolean flag, q.B b, q.D d) {
+        return (flag ? b : d).value() + (flag ? b : d).value;
+    }
+    String conditionalOverload(boolean flag, q.B b, q.D d) { return (flag ? b : d).name(""); }
+    int switchExpression(int k, q.B b, q.D d) {
+        return (switch (k) { case 0 -> b; default -> d; }).value();
+    }
+    int varLocal(boolean flag, q.B b, q.D d) {
+        var x = flag ? b : d;
+        var y = x;
+        return x.value() + y.value;
+    }
+    int genericMethod(q.B b, q.D d) { return pick(b, d).value() + pick(b, d).value; }
+    int listElement(q.B b, q.D d) { return List.of(b, d).get(0).value(); }
+    int foreachVar(q.B b, q.D d) {
+        int sum = 0;
+        for (var x : List.of(b, d)) { sum += x.value; }
+        return sum;
+    }
+    List<Integer> lambdaParam(q.B b, q.D d) {
+        return List.of(b, d).stream().map(x -> x.value()).toList();
+    }
+    Supplier<Integer> methodReference(boolean flag, q.B b, q.D d) { return (flag ? b : d)::value; }
+    <T extends q.B, U extends q.D> int typeVariables(boolean flag, T b, U d) {
+        return (flag ? b : d).value();
+    }
+}
+"#,
+        );
+        assert!(errors.is_empty(), "{errors:#?}");
+    }
+
+    /// 接收者的静态类型是声明出来的（形参、显式类型的局部变量、字段、强制转换、`new`、
+    /// 非泛型方法的返回值、数组元素，以及由它们初始化的 `var`）：跨包继承不到的包私有成员照样要报。
+    #[test]
+    fn package_private_members_stay_excluded_on_declared_receivers() {
+        let errors = errors_in_all_files(
+            r#"
+//- /p/A.java
+package p;
+public class A {
+    int value;
+    int count() { return value; }
+}
+//- /q/B.java
+package q;
+public class B extends p.A {}
+//- /p/C.java
+package p;
+public class C {
+    q.B field;
+    q.B make() { return null; }
+    int parameter(q.B b) { return b.count(); }
+    int typedLocal(q.B b) { q.B x = b; return x.value; }
+    int cast(A a) { return ((q.B) a).count(); }
+    int castOfConditional(boolean flag, q.B b, q.B c) { return ((q.B) (flag ? b : c)).value; }
+    int created() { return new q.B().count(); }
+    int fieldReceiver() { return field.value + this.field.count(); }
+    int varOfDeclared(q.B b) { var x = b; return x.count(); }
+    int methodResult() { return make().value; }
+    int arrayElement(q.B[] bs) { return bs[0].count(); }
+    int foreachTyped(java.util.List<q.B> bs) {
+        int sum = 0;
+        for (q.B x : bs) { sum += x.value; }
+        return sum;
+    }
+}
+"#,
+        );
+        let expected: Vec<_> = [
+            (DiagnosticCode::UnresolvedMethod, "count"),
+            (DiagnosticCode::UnresolvedField, "value"),
+            (DiagnosticCode::UnresolvedMethod, "count"),
+            (DiagnosticCode::UnresolvedField, "value"),
+            (DiagnosticCode::UnresolvedMethod, "count"),
+            (DiagnosticCode::UnresolvedField, "value"),
+            (DiagnosticCode::UnresolvedMethod, "count"),
+            (DiagnosticCode::UnresolvedMethod, "count"),
+            (DiagnosticCode::UnresolvedField, "value"),
+            (DiagnosticCode::UnresolvedMethod, "count"),
+            (DiagnosticCode::UnresolvedField, "value"),
+        ]
+        .into_iter()
+        .map(|(code, text)| ("/p/C.java".to_owned(), code, text.to_owned()))
+        .collect();
+        assert_eq!(errors, expected, "{errors:#?}");
+    }
+
+    /// 类型变量接收者上报不出"找不到成员"：过滤后一个候选也不剩时按不过滤的结果定型，
+    /// 后面的类型检查（这里是 `int` 当 `String` 返回）不能跟着丢掉。
+    #[test]
+    fn package_private_filter_keeps_later_checks_on_type_variable_receivers() {
+        let errors = errors_in_all_files(
+            r#"
+//- /p/A.java
+package p;
+public class A {
+    int value;
+    int count() { return value; }
+}
+//- /q/B.java
+package q;
+public class B extends p.A {}
+//- /q/D.java
+package q;
+public class D extends p.A {}
+//- /p/C.java
+package p;
+public class C {
+    <T extends q.B> String method(T t) { return t.count(); }
+    <T extends q.B> String field(T t) { return t.value; }
+    <T extends q.B, U extends q.D> String conditional(boolean flag, T b, U d) {
+        return (flag ? b : d).count();
+    }
+}
+"#,
+        );
+        let expected: Vec<_> = ["t.count()", "t.value", "(flag ? b : d).count()"]
+            .into_iter()
+            .map(|text| {
+                (
+                    "/p/C.java".to_owned(),
+                    DiagnosticCode::TypeMismatch,
+                    text.to_owned(),
+                )
+            })
+            .collect();
+        assert_eq!(errors, expected, "{errors:#?}");
     }
 }

@@ -58,10 +58,33 @@ fn inherits_member(
 /// 每条继承路径上第一个声明了 `name` 的类决定这条路径（JLS §8.3）：它的字段继承不到
 /// （跨包的包私有）时，这条路径上更上层的同名字段仍然被它隐藏，只能经由别的路径（父接口）找到。
 pub fn lookup_field(db: &dyn Db, receiver: &Ty, name: &str) -> Option<FieldCandidate> {
+    lookup_field_impl(db, receiver, name, true)
+}
+
+/// 同 [`lookup_field`]，但不按包私有继承过滤：`receiver` 只是推断出来的近似类型、
+/// 不能当作确定的继承起点时用。
+pub(crate) fn lookup_field_unfiltered(
+    db: &dyn Db,
+    receiver: &Ty,
+    name: &str,
+) -> Option<FieldCandidate> {
+    lookup_field_impl(db, receiver, name, false)
+}
+
+fn lookup_field_impl(
+    db: &dyn Db,
+    receiver: &Ty,
+    name: &str,
+    inherited_only: bool,
+) -> Option<FieldCandidate> {
     let supers = super_tys_while(db, &Subst::capture_receiver(db, receiver), |class| {
         field_named(db, class, name).is_none()
     });
-    let heir = supers.iter().find_map(Ty::as_class);
+    // 不过滤时不设继承起点，`inherits_member` 从宽
+    let heir = supers
+        .iter()
+        .find_map(Ty::as_class)
+        .filter(|_| inherited_only);
     for ty in supers {
         let Ty::Class(class, args) = &ty else {
             continue;
@@ -83,11 +106,32 @@ pub fn lookup_field(db: &dyn Db, receiver: &Ty, name: &str) -> Option<FieldCandi
 
 /// 接收者类型上名为 `name` 的全部方法（含继承来的重载）。被子类覆写的版本不重复出现。
 pub fn lookup_methods(db: &dyn Db, receiver: &Ty, name: &str) -> Vec<MethodCandidate> {
+    lookup_methods_impl(db, receiver, name, true)
+}
+
+/// 同 [`lookup_methods`]，但不按包私有继承过滤（见 [`lookup_field_unfiltered`]）。
+pub(crate) fn lookup_methods_unfiltered(
+    db: &dyn Db,
+    receiver: &Ty,
+    name: &str,
+) -> Vec<MethodCandidate> {
+    lookup_methods_impl(db, receiver, name, false)
+}
+
+fn lookup_methods_impl(
+    db: &dyn Db,
+    receiver: &Ty,
+    name: &str,
+    inherited_only: bool,
+) -> Vec<MethodCandidate> {
     let mut res: Vec<MethodCandidate> = Vec::new();
     // 已经收下的签名 → 在 `res` 里的下标
     let mut seen: Vec<(Vec<Ty>, usize)> = Vec::new();
     let supers = all_super_tys(db, &Subst::capture_receiver(db, receiver));
-    let heir = supers.iter().find_map(Ty::as_class);
+    let heir = supers
+        .iter()
+        .find_map(Ty::as_class)
+        .filter(|_| inherited_only);
     for ty in supers {
         let Ty::Class(class, args) = &ty else {
             continue;

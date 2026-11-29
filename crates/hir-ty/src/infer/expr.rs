@@ -14,8 +14,8 @@ use super::{CallInfo, InferCtx, InferDiagnosticKind, LocalKind, Resolution};
 use crate::{
     lower::{class_supertypes, method_sig, this_ty},
     members::{
-        constructors, functional_method, lookup_field, lookup_methods, FieldCandidate,
-        MethodCandidate,
+        constructors, functional_method, lookup_field, lookup_field_unfiltered, lookup_methods,
+        lookup_methods_unfiltered, FieldCandidate, MethodCandidate,
     },
     method_resolution::{certainly_violates_bounds, mentions_type_param, resolve_call, Arg, Call},
     subtype::{binary_numeric_promotion, is_subtype},
@@ -407,11 +407,11 @@ impl InferCtx<'_> {
                 let Some(receiver) = it.receiver() else {
                     return Value::Ty(Ty::Unknown);
                 };
-                let receiver = self.infer_value(&receiver, None);
+                let value = self.infer_value(&receiver, None);
                 let Some(name_ref) = it.name_ref() else {
                     return Value::Ty(Ty::Unknown);
                 };
-                return self.resolve_member(receiver, &name_ref);
+                return self.resolve_member(value, &receiver, &name_ref);
             }
             ast::Expr::MethodCall(it) => self.infer_method_call(it, expected, declared_target),
             ast::Expr::ExplicitConstructorCall(it) => {
@@ -905,7 +905,12 @@ impl InferCtx<'_> {
         Value::Ty(Ty::Unknown)
     }
 
-    fn resolve_member(&mut self, receiver: Value, name_ref: &ast::NameRef) -> Value {
+    fn resolve_member(
+        &mut self,
+        receiver: Value,
+        receiver_expr: &ast::Expr,
+        name_ref: &ast::NameRef,
+    ) -> Value {
         let db = self.db;
         let name = name_ref.text();
         let range = name_ref.syntax().text_range();
@@ -929,7 +934,7 @@ impl InferCtx<'_> {
                     }
                     return Value::Ty(Ty::Unknown);
                 }
-                if let Some(field) = lookup_field(db, &ty, &name) {
+                if let Some(field) = self.receiver_field(Some(receiver_expr), &ty, &name) {
                     self.result
                         .resolutions
                         .insert(range, Resolution::Field(field.id));
@@ -961,7 +966,7 @@ impl InferCtx<'_> {
                 let ty = Ty::class(class);
                 // 字段和成员类型同名时字段优先；但字段在这里不可访问的话，
                 // 名字指的是同名的成员类型（javac 的行为）
-                let field = lookup_field(db, &ty, &name).filter(|field| {
+                let field = self.receiver_field(None, &ty, &name).filter(|field| {
                     member_type(db, class, &name).is_none()
                         || crate::lower::field_flags(db, field.id).is_none_or(|flags| {
                             crate::members::is_accessible(
@@ -1016,6 +1021,48 @@ impl InferCtx<'_> {
                 }
             }
         }
+    }
+
+    /// 接收者 `ty` 上的字段 `name`（`receiver` 是接收者表达式，类型名当接收者时为 `None`）。
+    ///
+    /// 包私有继承过滤（[`lookup_field`] / [`lookup_methods`]）只在"查不到"这个结论站得住时
+    /// 才生效，否则和不过滤一样查：
+    /// - 接收者的静态类型要确定。推断出来的类型（条件表达式、`switch`、泛型方法的返回值、`var`、
+    ///   隐式类型的 lambda 形参）可能是 javac 眼里那个类型的兄弟子类：`flag ? b : d` javac
+    ///   取公共父类 `A`，这里取 `B`，按 `B` 过滤会把 `A` 的包私有成员错当成继承不到；
+    /// - 过滤后一个候选也不剩时，要报得出"找不到成员"（类型变量接收者报不出）：
+    ///   不让本来能定型的表达式静默变成未知类型、吞掉后面的诊断。
+    ///
+    /// 代价是这两种情况下继承不到的成员照旧解析得到、不报错（`(flag ? b : b2).value()`）。
+    fn receiver_field(
+        &self,
+        receiver: Option<&ast::Expr>,
+        ty: &Ty,
+        name: &str,
+    ) -> Option<FieldCandidate> {
+        if receiver.is_none_or(|expr| self.type_is_certain(expr)) {
+            let found = lookup_field(self.db, ty, name);
+            if found.is_some() || self.can_report_missing_member(ty) {
+                return found;
+            }
+        }
+        lookup_field_unfiltered(self.db, ty, name)
+    }
+
+    /// 接收者 `ty` 上名为 `name` 的方法，过滤规则见 [`Self::receiver_field`]。
+    fn receiver_methods(
+        &self,
+        receiver: Option<&ast::Expr>,
+        ty: &Ty,
+        name: &str,
+    ) -> Vec<MethodCandidate> {
+        if receiver.is_none_or(|expr| self.type_is_certain(expr)) {
+            let found = lookup_methods(self.db, ty, name);
+            if !found.is_empty() || self.can_report_missing_member(ty) {
+                return found;
+            }
+        }
+        lookup_methods_unfiltered(self.db, ty, name)
     }
 
     // ---- 诊断的前提条件 ----
@@ -1204,10 +1251,13 @@ impl InferCtx<'_> {
 
         // (候选, 用于诊断的接收者类型)
         let (candidates, receiver_ty) = match receiver {
-            Some(Value::Ty(ty)) => (lookup_methods(db, &ty, &name), Some(ty)),
+            Some(Value::Ty(ty)) => (
+                self.receiver_methods(receiver_expr.as_ref(), &ty, &name),
+                Some(ty),
+            ),
             Some(Value::Type(class)) => {
                 let ty = Ty::class(class);
-                (lookup_methods(db, &ty, &name), Some(ty))
+                (self.receiver_methods(None, &ty, &name), Some(ty))
             }
             Some(Value::Package(_)) => {
                 if let Some(args) = call.arg_list() {
@@ -3222,6 +3272,7 @@ impl InferCtx<'_> {
                 Value::Package(_) => return None,
             }
         };
+        let receiver_expr = method_ref.receiver_expr().filter(|_| !is_type);
         let Ty::Class(class, _) = &receiver else {
             return None;
         };
@@ -3235,7 +3286,11 @@ impl InferCtx<'_> {
             }
             constructors(db, *class, &Subst::empty())
         } else {
-            lookup_methods(db, &receiver, &method_ref.name_ref()?.text())
+            self.receiver_methods(
+                receiver_expr.as_ref(),
+                &receiver,
+                &method_ref.name_ref()?.text(),
+            )
         };
         let mut arities = Vec::new();
         for candidate in &candidates {
@@ -3314,7 +3369,8 @@ impl InferCtx<'_> {
             }
             _ => receiver,
         };
-        let candidates = lookup_methods(db, &receiver, &name_ref.text());
+        let receiver_expr = method_ref.receiver_expr().filter(|_| !is_type);
+        let candidates = self.receiver_methods(receiver_expr.as_ref(), &receiver, &name_ref.text());
 
         // `Type::instanceMethod`：函数类型的第一个形参当接收者
         let takes_receiver =
