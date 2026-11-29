@@ -136,7 +136,7 @@ pub fn lookup_methods(db: &dyn Db, receiver: &Ty, name: &str) -> Vec<MethodCandi
                         .eq(seen_params.iter().cloned())
             };
             if let Some(&(_, at)) = seen.iter().find(same_signature) {
-                if inherited_wins(db, &res[at], &candidate) {
+                if inherited_wins(db, receiver, &res[at], &candidate) {
                     res[at] = candidate;
                 }
                 continue;
@@ -157,15 +157,30 @@ fn inherited_interface_static(db: &dyn Db, class: ClassId, receiver: &Ty) -> boo
 
 /// 同一个签名的方法后找到的 `found` 是否取代先找到的 `existing`。
 ///
-/// 父类的方法压过接口的（见 [`class_method_wins`]）；两个都来自接口时取返回类型更具体的那个
-/// （JLS §9.4.1.3）：AWS SDK 的 `PutObjectRequest.Builder` 从 `S3Request.Builder` 继承
+/// 父类的方法压过接口的（见 [`class_method_wins`]）；继承自接口的非可变参数方法不能压过
+/// 签名相同的可变参数方法（只有声明在接收者自身或父类链上的非可变参数覆写才会遮蔽它，
+/// 见 javac `Resolve.notOverriddenIn` 与 JLS §15.12.2）；两个都来自接口时取返回类型更具体
+/// 的那个（JLS §9.4.1.3）：AWS SDK 的 `PutObjectRequest.Builder` 从 `S3Request.Builder` 继承
 /// `S3Request build()`，又从 `SdkBuilder<Builder, PutObjectRequest>` 继承 `PutObjectRequest build()`，
 /// 调用得到的是后者。
-fn inherited_wins(db: &dyn Db, existing: &MethodCandidate, found: &MethodCandidate) -> bool {
+fn inherited_wins(
+    db: &dyn Db,
+    receiver: &Ty,
+    existing: &MethodCandidate,
+    found: &MethodCandidate,
+) -> bool {
     if class_method_wins(db, existing.id.class, found.id.class) {
         return true;
     }
     let is_interface = |class: ClassId| class_header(db, class).is_some_and(|d| d.is_interface());
+    // 继承自接口的非可变参数方法不遮蔽签名相同的可变参数方法，除非该接口就是接收者自身（JLS §15.12.2 / javac）
+    if is_interface(existing.id.class)
+        && receiver.as_class() != Some(existing.id.class)
+        && method_sig(db, found.id).varargs
+        && !method_sig(db, existing.id).varargs
+    {
+        return true;
+    }
     // 先找到的声明在后者的子接口里：它覆写了后者（`Node.OfPrimitive` 的 `T_SPLITR spliterator()`
     // 覆写 `Node` 的 `Spliterator<T> spliterator()`）
     if !is_interface(existing.id.class)
@@ -260,7 +275,7 @@ pub fn all_methods(db: &dyn Db, receiver: &Ty) -> Vec<MethodCandidate> {
             };
             let key = (method.name.clone(), candidate.param_tys(db));
             if let Some((_, at)) = seen.iter().find(|(k, _)| *k == key) {
-                if inherited_wins(db, &res[*at], &candidate) {
+                if inherited_wins(db, receiver, &res[*at], &candidate) {
                     res[*at] = candidate;
                 }
                 continue;

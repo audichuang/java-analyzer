@@ -3315,4 +3315,58 @@ class Main {
             ],
         );
     }
+
+    /// 继承自多个接口的签名相同的方法，一个形参是数组、一个是可变参数，即使数组版本在
+    /// 广度优先遍历里先找到（含子接口用数组覆写父接口可变参数后再被更下层接口继承），
+    /// 接收者类型上仍能以可变参数形式调用。javac 编译通过。
+    #[test]
+    fn inherited_varargs_method_is_kept_over_interface_array_method() {
+        let diags = check(
+            r#"
+public class Main {
+    static class S {}
+    interface A { void f(S[] a); }
+    interface B { void f(S... a); }
+    interface C extends A, B {}
+    interface V { void f(S... a); }
+    interface W extends V { void f(S[] a); }
+    interface X extends W {}
+    void g(C c, X x) {
+        c.f();
+        c.f(new S(), new S());
+        x.f();
+    }
+}
+"#,
+        );
+        assert!(diags.is_empty(), "{diags:?}");
+    }
+
+    /// 非可变参数覆写声明在接收者接口自身（`W`）或接收者的父类链（`K`）里时，会遮蔽
+    /// 继承自接口的可变参数版本，无参调用仍应报实参不匹配。javac 报错。
+    #[test]
+    fn non_varargs_override_in_receiver_or_superclass_hides_inherited_varargs() {
+        let diags = check(
+            r#"
+public class Main {
+    static class S {}
+    interface V { void f(S... a); }
+    interface W extends V { void f(S[] a); }
+    static abstract class K { public void f(S[] a) {} }
+    static abstract class L extends K implements V {}
+    void g(W w, L l) {
+        w.f();
+        l.f();
+    }
+}
+"#,
+        );
+        assert_eq!(
+            diags,
+            [
+                (DiagnosticCode::ArgumentMismatch, "f".to_owned()),
+                (DiagnosticCode::ArgumentMismatch, "f".to_owned()),
+            ],
+        );
+    }
 }
