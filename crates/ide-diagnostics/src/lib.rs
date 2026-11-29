@@ -3007,6 +3007,157 @@ public class Main {
         );
     }
 
+    /// 没有登记成类的匿名类（限定的 `outer.new Inner() { ... }`、菱形）只有在它是唯一的非 null 结果、
+    /// 且访问的成员可能是类体自己声明的那个时才按未知处理；别处是父类型。javac 编译无错误。
+    #[test]
+    fn no_false_errors_from_unregistered_anonymous_class_branches() {
+        let errors = errors_in_all_files(
+            r#"
+//- /app/Main.java
+package app;
+
+public class Main {
+    static class P { void ok() {} }
+    static class Q {}
+    public class Inner implements AutoCloseable {
+        P field = new P();
+        P foo() { return new P(); }
+        public void close() {}
+    }
+    class Child extends Inner { Q field = new Q(); }
+    static class Box<X> { P field = new P(); }
+    static class BoxChild extends Box<String> { Q field = new Q(); }
+    static class Base {}
+
+    void use(Main outer, boolean b, boolean c, int k) {
+        // 另一个分支不是 null：结果是父类型，`field` 是 Inner 的
+        (b ? outer.new Inner() { Q field; } : new Child()).field.ok();
+        (switch (k) { case 0 -> outer.new Inner() { Q field; }; default -> new Child(); }).field.ok();
+        var x = b ? outer.new Inner() { Q field; } : new Child();
+        x.field.ok();
+        (b ? new BoxChild() : new Box<>() { Q field; }).field.ok();
+        (b ? outer.new Inner() { Q field; } : new Inner() { Q field; }).field.ok();
+        try (var r = b ? outer.new Inner() {} : new Child()) {
+            r.field.ok();
+        }
+        // 类体里的 foo(int) 参数个数对不上，选中继承来的 foo()
+        outer.new Inner() { void foo(int i) {} }.foo().ok();
+        // 其他结果都是 null 类型（或分支不产生结果）：类型是匿名类本身
+        (b ? outer.new Inner() { void extra() {} } : (c ? null : (null))).extra();
+        (switch (k) {
+            case 0 -> null;
+            case 1 -> { if (b) yield null; yield outer.new Inner() { void extra() {} }; }
+            default -> throw new IllegalStateException();
+        }).extra();
+        var v = b ? outer.new Inner() { void extra() {} } : null;
+        v.extra();
+        // 可变参数
+        outer.new Inner() { void extra(Q q, int... rest) {} }.extra(new Q());
+        outer.new Inner() { void extra(Q q, int... rest) {} }.extra(new Q(), 1, 2);
+        // yield 的目标是最内层的 switch 表达式，中间隔着 switch 语句也一样
+        (switch (k) {
+            default -> {
+                switch (k) {
+                    case 1: yield null;
+                    default: yield new Base() { void extra() {} };
+                }
+            }
+        }).extra();
+        (switch (k) {
+            default -> {
+                switch (k) {
+                    case 1: yield null;
+                    default: yield outer.new Inner() { void extra() {} };
+                }
+            }
+        }).extra();
+    }
+}
+"#,
+        );
+        assert!(errors.is_empty(), "{errors:#?}");
+    }
+
+    /// 上面的反面：javac 对每一处都报错（cannot find symbol / cannot be applied），这里也要报。
+    #[test]
+    fn unregistered_anonymous_class_receivers_keep_supertype_errors() {
+        let errors = errors_in_all_files(
+            r#"
+//- /app/Main.java
+package app;
+
+public class Main {
+    static class P { void ok() {} }
+    public class Inner implements AutoCloseable {
+        P foo() { return new P(); }
+        public void close() {}
+    }
+    class Child extends Inner { void m6() {} }
+    static class Base {}
+
+    void use(Main outer, boolean b, int k) {
+        // 字段和方法是两个命名空间
+        outer.new Inner() { int m1; }.m1();
+        int x = outer.new Inner() { void m2() {} }.m2;
+        // 参数个数对不上的方法不是候选
+        outer.new Inner() { void m3(int i) {} }.m3();
+        outer.new Inner() { void m4(P p, int... rest) {} }.m4();
+        // 类体里的 foo(int) 参数个数对不上，选中继承来的 foo()，后面的错误照常报
+        outer.new Inner() { void foo(int i) {} }.foo().missing5();
+        // 另一个分支不是 null：结果是父类型 Inner
+        (b ? outer.new Inner() { void m6() {} } : new Child()).m6();
+        (b ? outer.new Inner() { void m7() {} } : outer.new Inner() { void m7() {} }).m7();
+        (switch (k) {
+            case 0 -> outer.new Inner() { void m8() {} };
+            default -> outer.new Inner() { void m8() {} };
+        }).m8();
+        // 类体没有自己的成员：按父类型
+        var v = b ? outer.new Inner() {} : null;
+        v.missing9();
+        try (var r = outer.new Inner() {}) {
+            r.missing10();
+        }
+        // 嵌套 switch 语句里的箭头分支不是结果
+        (switch (k) {
+            default -> {
+                switch (k) { default -> new Base() { void m11() {} }; }
+                yield new Base() {};
+            }
+        }).m11();
+        // yield 穿过 switch 语句：两个结果，类型是父类型
+        (switch (k) {
+            default -> {
+                switch (k) {
+                    case 1: yield outer.new Inner() { void m12() {} };
+                    default: yield outer.new Inner() { void m12() {} };
+                }
+            }
+        }).m12();
+    }
+}
+"#,
+        );
+        let names: Vec<_> = errors.iter().map(|(_, _, text)| text.as_str()).collect();
+        assert_eq!(
+            names,
+            [
+                "m1",
+                "m2",
+                "m3",
+                "m4",
+                "missing5",
+                "m6",
+                "m7",
+                "m8",
+                "missing9",
+                "missing10",
+                "m11",
+                "m12"
+            ],
+            "{errors:#?}"
+        );
+    }
+
     #[test]
     fn no_false_errors_from_type_name_lookup() {
         let errors = errors_in_all_files(
