@@ -783,30 +783,17 @@ impl InferCtx<'_> {
             .collect()
     }
 
-    /// 不带限定符查找 `receiver` 上的字段或方法时，声明在 `declaring` 里的候选是否被继承且可见：
+    /// 不带限定符查找字段或方法时，声明在 `declaring` 里的候选在当前位置是否可见：
     /// - `Private`：别的顶层类的私有成员不被继承，看不到；
-    /// - `Package`：需要 `receiver` 沿父类链继承了它，且当前类与 `declaring` 同包
-    ///   （后者同时兜住匿名类帧 `this_ty` 退化为父类型本身，或 `this_ty` 不是类类型的情况）；
+    /// - `Package`：需要当前类与 `declaring` 同包（继承链本身的过滤已在 `lookup_field` /
+    ///   `lookup_methods` 里完成，这里兜住匿名类帧 `this_ty` 退化为父类型本身，或 `this_ty` 不是类类型的情况）；
     /// - `Protected` / `Public`：不在这一层按 `is_accessible` 过滤（内部类可以访问外层子类继承来的 protected 成员）。
-    fn is_unqualified_member_visible(
-        &self,
-        receiver: &Ty,
-        flags: hir_def::Modifiers,
-        declaring: ClassId,
-    ) -> bool {
+    fn is_unqualified_member_visible(&self, flags: hir_def::Modifiers, declaring: ClassId) -> bool {
         match flags.visibility() {
             hir_def::Visibility::Private => {
                 crate::members::is_accessible(self.db, flags, declaring, Some(self.class))
             }
-            hir_def::Visibility::Package => {
-                let inherited = match receiver {
-                    Ty::Class(heir, _) => {
-                        hir_def::inherits_package_member(self.db, *heir, declaring)
-                    }
-                    _ => true,
-                };
-                inherited && hir_def::same_package(self.db, self.class, declaring)
-            }
+            hir_def::Visibility::Package => hir_def::same_package(self.db, self.class, declaring),
             hir_def::Visibility::Protected | hir_def::Visibility::Public => true,
         }
     }
@@ -815,9 +802,8 @@ impl InferCtx<'_> {
     fn visible_field(&self, receiver: &Ty, name: &str) -> Option<FieldCandidate> {
         let db = self.db;
         lookup_field(db, receiver, name).filter(|field| {
-            crate::lower::field_flags(db, field.id).is_none_or(|flags| {
-                self.is_unqualified_member_visible(receiver, flags, field.id.class)
-            })
+            crate::lower::field_flags(db, field.id)
+                .is_none_or(|flags| self.is_unqualified_member_visible(flags, field.id.class))
         })
     }
 
@@ -1100,18 +1086,14 @@ impl InferCtx<'_> {
         }
     }
 
-    /// 去掉从 `receiver` 继承不到的方法（别的顶层类的私有方法、跨包的包私有方法都不被继承，
-    /// 也不参与不带限定符的重载决议）。
-    fn visible_unqualified_methods(
-        &self,
-        receiver: &Ty,
-        found: Vec<MethodCandidate>,
-    ) -> Vec<MethodCandidate> {
+    /// 去掉当前位置看不到的不带限定符方法候选（别的顶层类的私有方法、匿名类帧里跨包的包私有方法；
+    /// 父类链本身的包私有继承已在 `lookup_methods` 里过滤）。
+    fn visible_unqualified_methods(&self, found: Vec<MethodCandidate>) -> Vec<MethodCandidate> {
         found
             .into_iter()
             .filter(|candidate| {
                 let flags = method_flags(self, candidate.id);
-                self.is_unqualified_member_visible(receiver, flags, candidate.id.class)
+                self.is_unqualified_member_visible(flags, candidate.id.class)
             })
             .collect()
     }
@@ -1152,19 +1134,15 @@ impl InferCtx<'_> {
     fn unqualified_methods(&self, name: &str) -> Vec<MethodCandidate> {
         let db = self.db;
         for frame in self.frames.iter().rev() {
-            let found = self.visible_unqualified_methods(
-                &frame.this_ty,
-                lookup_methods(db, &frame.this_ty, name),
-            );
+            let found = self.visible_unqualified_methods(lookup_methods(db, &frame.this_ty, name));
             if !found.is_empty() {
                 return found;
             }
         }
         let mut outer = self.outer_class(self.class);
         while let Some(class) = outer {
-            let receiver = this_ty(db, class);
             let found =
-                self.visible_unqualified_methods(&receiver, lookup_methods(db, &receiver, name));
+                self.visible_unqualified_methods(lookup_methods(db, &this_ty(db, class), name));
             if !found.is_empty() {
                 return found;
             }

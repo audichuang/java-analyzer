@@ -3549,4 +3549,243 @@ public class Outer {
         );
         assert!(errors.is_empty(), "{errors:#?}");
     }
+
+    /// 跨包父类的包私有方法不被继承，按签名去重前就应过滤，不能压掉或遮蔽同签名的
+    /// 接口 default 方法（JLS §8.4.8）；匿名类帧里跨包的包私有方法同样不遮蔽外层方法。
+    #[test]
+    fn package_private_superclass_method_does_not_suppress_interface_default() {
+        let errors = errors_in_all_files(
+            r#"
+//- /f1a/p/A.java
+package f1a.p;
+public class A { void f() {} }
+//- /f1a/q/I.java
+package f1a.q;
+public interface I { default void f() {} }
+//- /f1a/q/B.java
+package f1a.q;
+public class B extends f1a.p.A implements I { void g() { f(); } }
+//- /f1c/p/A.java
+package f1c.p;
+public class A { int f() { return 1; } }
+//- /f1c/q/I.java
+package f1c.q;
+public interface I { default String f() { return ""; } }
+//- /f1c/q/B.java
+package f1c.q;
+public class B extends f1c.p.A implements I { int g() { return f().length(); } }
+//- /g7/p/A.java
+package g7.p;
+public class A { void f(int x) {} }
+//- /g7/q/C.java
+package g7.q;
+public class C {
+    void f(String s) {}
+    Object g() {
+        return new g7.p.A() {
+            void h() { f(""); }
+        };
+    }
+}
+"#,
+        );
+        assert!(errors.is_empty(), "{errors:#?}");
+    }
+
+    /// 跨包父类的包私有字段不被继承，只截断父类这一条路径（隐藏更上层祖先的同名字段），
+    /// 不妨碍继续沿父接口路径查找（含静态导入）；更上层祖先字段仍保持被隐藏。
+    #[test]
+    fn package_private_superclass_field_does_not_hide_interface_field() {
+        let errors = errors_in_all_files(
+            r#"
+//- /f2a/p/A.java
+package f2a.p;
+public class A { int x; }
+//- /f2a/q/I.java
+package f2a.q;
+public interface I { String x = ""; }
+//- /f2a/q/B.java
+package f2a.q;
+public class B extends f2a.p.A implements I { int g() { return x.length(); } }
+//- /f2b/p/A.java
+package f2b.p;
+public class A { static int x; }
+//- /f2b/q/I.java
+package f2b.q;
+public interface I { String x = ""; }
+//- /f2b/q/B.java
+package f2b.q;
+public class B extends f2b.p.A implements I {}
+//- /f2b/q/C.java
+package f2b.q;
+import static f2b.q.B.x;
+public class C { int g() { return x.length(); } }
+//- /f2d/p/A.java
+package f2d.p;
+public class A { int x; }
+//- /f2d/q/I.java
+package f2d.q;
+public interface I { int x = 7; }
+//- /f2d/q/B.java
+package f2d.q;
+public class B extends f2d.p.A implements I { int g() { return x; } }
+//- /f2e/p/A.java
+package f2e.p;
+public class A { static int x; }
+//- /f2e/q/I.java
+package f2e.q;
+public interface I { int x = 7; }
+//- /f2e/q/B.java
+package f2e.q;
+public class B extends f2e.p.A implements I {}
+//- /f2e/q/C.java
+package f2e.q;
+import static f2e.q.B.x;
+public class C { int g() { return x; } }
+//- /g2/p/A.java
+package g2.p;
+public class A { public int x; }
+//- /g2/p/B.java
+package g2.p;
+public class B extends A { int x; }
+//- /g2/q/Outer.java
+package g2.q;
+public class Outer {
+    String x;
+    class C extends g2.p.B {
+        String g() { return x; }
+    }
+}
+"#,
+        );
+        assert!(errors.is_empty(), "{errors:#?}");
+    }
+
+    /// 跨包父类的包私有方法不属于子类的成员，因此在显式接收者、`super.` 调用与静态导入里
+    /// 都不参与重载决议（JLS §15.12.1 / §7.5.3）；直接转回父类或同包孙类 `@Override` 不受影响。
+    #[test]
+    fn package_private_superclass_method_excluded_on_explicit_super_and_static_import() {
+        let errors = errors_in_all_files(
+            r#"
+//- /f3/p/A.java
+package f3.p;
+public class A {
+    String f(String s) { return s; }
+    public int f(Object o) { return 1; }
+}
+//- /f3/q/B.java
+package f3.q;
+public class B extends f3.p.A {}
+//- /f3/p/CExplicit.java
+package f3.p;
+public class CExplicit {
+    int g(f3.q.B b) { return b.f(""); }
+    String castBack(f3.q.B b) { return ((A) b).f(""); }
+}
+//- /f3/p/CSuper.java
+package f3.p;
+public class CSuper extends f3.q.B {
+    int g() { return super.f(""); }
+    @Override
+    String f(String s) { return s; }
+}
+//- /f3c/p/A.java
+package f3c.p;
+public class A {
+    static String f(String s) { return s; }
+    public static int f(Object o) { return 1; }
+}
+//- /f3c/q/B.java
+package f3c.q;
+public class B extends f3c.p.A {}
+//- /f3c/p/C.java
+package f3c.p;
+import static f3c.q.B.f;
+public class C { int g() { return f(""); } }
+"#,
+        );
+        assert!(errors.is_empty(), "{errors:#?}");
+    }
+
+    /// 继承到的接口 default 方法、接口字段、以及显式接收者落到的重载都应如实报错；
+    /// 被父类包私有字段隐藏的更上层公有字段不能复活。
+    #[test]
+    fn package_private_inheritance_rejected_shapes_and_hidden_field_guard() {
+        let errors = errors_in_all_files(
+            r#"
+//- /f1b/p/A.java
+package f1b.p;
+public class A { int f() { return 1; } }
+//- /f1b/q/I.java
+package f1b.q;
+public interface I { default int f() { return 1; } }
+//- /f1b/q/Util.java
+package f1b.q;
+public class Util { public static String f() { return ""; } }
+//- /f1b/q/B.java
+package f1b.q;
+import static f1b.q.Util.f;
+public class B extends f1b.p.A implements I { String g() { return f(); } }
+//- /f2c/p/A.java
+package f2c.p;
+public class A { int x; }
+//- /f2c/q/I.java
+package f2c.q;
+public interface I { int x = 7; }
+//- /f2c/q/Outer.java
+package f2c.q;
+public class Outer {
+    String x;
+    class B extends f2c.p.A implements I { String g() { return x; } }
+}
+//- /f3d/p/A.java
+package f3d.p;
+public class A {
+    String f(String s) { return s; }
+    public int f(Object o) { return 1; }
+}
+//- /f3d/q/B.java
+package f3d.q;
+public class B extends f3d.p.A {}
+//- /f3d/p/C.java
+package f3d.p;
+public class C { String g(f3d.q.B b) { return b.f(""); } }
+//- /g1/p/A.java
+package g1.p;
+public class A { public String x; }
+//- /g1/p/B.java
+package g1.p;
+public class B extends A { int x; }
+//- /g1/q/C.java
+package g1.q;
+public class C extends g1.p.B { String g() { return x; } }
+"#,
+        );
+        assert_eq!(
+            errors,
+            [
+                (
+                    "/f1b/q/B.java".to_owned(),
+                    DiagnosticCode::TypeMismatch,
+                    "f()".to_owned(),
+                ),
+                (
+                    "/f2c/q/Outer.java".to_owned(),
+                    DiagnosticCode::TypeMismatch,
+                    "x".to_owned(),
+                ),
+                (
+                    "/f3d/p/C.java".to_owned(),
+                    DiagnosticCode::TypeMismatch,
+                    "b.f(\"\")".to_owned(),
+                ),
+                (
+                    "/g1/q/C.java".to_owned(),
+                    DiagnosticCode::UnresolvedName,
+                    "x".to_owned(),
+                ),
+            ],
+            "{errors:#?}"
+        );
+    }
 }
