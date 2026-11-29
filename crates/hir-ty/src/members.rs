@@ -361,9 +361,9 @@ pub fn is_accessible(
     match flags.visibility() {
         Visibility::Public => true,
         Visibility::Private => outermost_class(db, declaring_class) == outermost_class(db, from),
-        Visibility::Package => same_package(db, declaring_class, from),
+        Visibility::Package => hir_def::same_package(db, declaring_class, from),
         Visibility::Protected => {
-            same_package(db, declaring_class, from)
+            hir_def::same_package(db, declaring_class, from)
                 || hir_def::is_subclass_of(db, from, declaring_class)
                 || hir_def::is_subclass_of(db, outermost_class(db, from), declaring_class)
         }
@@ -388,7 +388,7 @@ pub fn is_accessible_via(
     };
     if flags.visibility() != hir_def::Visibility::Protected
         || flags.is_static()
-        || same_package(db, declaring_class, from)
+        || hir_def::same_package(db, declaring_class, from)
     {
         return true;
     }
@@ -396,12 +396,6 @@ pub fn is_accessible_via(
     [from, outer]
         .into_iter()
         .any(|class| *receiver == class || hir_def::is_subclass_of(db, *receiver, class))
-}
-
-fn same_package(db: &dyn Db, a: ClassId, b: ClassId) -> bool {
-    let a = a.binary_name(db);
-    let b = b.binary_name(db);
-    a.rsplit_once('/').map(|(p, _)| p) == b.rsplit_once('/').map(|(p, _)| p)
 }
 
 fn outermost_class(db: &dyn Db, class: ClassId) -> ClassId {

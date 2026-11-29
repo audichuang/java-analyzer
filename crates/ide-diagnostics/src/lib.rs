@@ -3315,4 +3315,238 @@ class Main {
             ],
         );
     }
+
+    /// 跨包的父类包私有成员（方法、字段、成员类型）不被子类继承（JLS 8.2 / 8.4.8 / 8.5），
+    /// 且继承关系沿父类链逐级传递（`r.Inner extends s.B extends r.A` 也不继承 `r.A` 的包私有成员）；
+    /// 因此它们不会遮蔽外层类成员、静态导入或同包顶层类型。javac 编译无错误。
+    #[test]
+    fn package_private_superclass_members_are_not_inherited_across_packages() {
+        let errors = errors_in_all_files(
+            r#"
+//- /p/Base.java
+package p;
+public class Base {
+    void helper(int x) {}
+    void f(int x) {}
+    Text member;
+    static class Choice {}
+}
+//- /p/Text.java
+package p;
+public class Text { public int length() { return 0; } }
+//- /q/Box.java
+package q;
+public class Box { public void fill() {} }
+//- /q/Choice.java
+package q;
+public class Choice { public void ok() {} }
+//- /q/Util.java
+package q;
+public class Util { public static void f() {} }
+//- /q/Outer.java
+package q;
+public class Outer {
+    void helper(String s) {}
+    Box member;
+    class Inner extends p.Base {
+        void run(Choice c, Object o) {
+            helper("hello");
+            member.fill();
+            c.ok();
+            ((Choice) o).ok();
+        }
+    }
+}
+//- /q/Imported.java
+package q;
+import static q.Util.f;
+class Imported extends p.Base { void g() { f(); } }
+//- /r/A.java
+package r;
+public class A {
+    void helper(int x) {}
+    Text member;
+    static class Choice {}
+}
+//- /r/Text.java
+package r;
+public class Text { public int length() { return 0; } }
+//- /r/Box.java
+package r;
+public class Box { public void fill() {} }
+//- /r/Choice.java
+package r;
+public class Choice { public void ok() {} }
+//- /s/B.java
+package s;
+public class B extends r.A {}
+//- /r/Reentry.java
+package r;
+public class Reentry {
+    void helper(String s) {}
+    Box member;
+    class Inner extends s.B {
+        void run(Choice c) {
+            helper("hello");
+            member.fill();
+            c.ok();
+        }
+    }
+}
+"#,
+        );
+        assert!(errors.is_empty(), "{errors:#?}");
+    }
+
+    /// 跨包的 protected / public 成员和同包的包私有成员仍然正常继承（包括子类内部类里访问
+    /// 外层子类继承来的 protected 成员）。javac 编译无错误。
+    #[test]
+    fn accessible_superclass_members_remain_inherited() {
+        let errors = errors_in_all_files(
+            r#"
+//- /p/Text.java
+package p;
+public class Text { public int length() { return 0; } }
+//- /p/Base.java
+package p;
+public class Base {
+    protected void prot(int x) {}
+    public Text pub;
+    protected static class Nested { public void ok() {} }
+    void pkg() {}
+    Text pkgField;
+    static class PkgNested { public void ok() {} }
+}
+//- /p/Same.java
+package p;
+class Same extends Base {
+    void g(PkgNested n) {
+        pkg();
+        pkgField.length();
+        n.ok();
+    }
+}
+//- /q/Test.java
+package q;
+class Test extends p.Base {
+    void g(Nested n) {
+        prot(1);
+        pub.length();
+        n.ok();
+    }
+    class Inner {
+        void h() {
+            prot(1);
+            pub.length();
+        }
+    }
+}
+"#,
+        );
+        assert!(errors.is_empty(), "{errors:#?}");
+    }
+
+    /// 即使跨包的父类包私有成员不再被继承，javac 拒绝的错误调用仍需照常报错。
+    #[test]
+    fn unresolved_and_mismatched_members_in_subclass_still_reported() {
+        let errors = errors_in_all_files(
+            r#"
+//- /p/Text.java
+package p;
+public class Text { public int length() { return 0; } }
+//- /p/Base.java
+package p;
+public class Base {
+    void helper(int x) {}
+    Text member;
+    static class Choice {}
+}
+//- /q/Box.java
+package q;
+public class Box { public void fill() {} }
+//- /q/Choice.java
+package q;
+public class Choice { public void ok() {} }
+//- /q/Outer.java
+package q;
+public class Outer {
+    void helper(String s) {}
+    Box member;
+    class Inner extends p.Base {
+        void run(Choice c) {
+            helper(1, 2);
+            member.noSuch();
+            c.noSuch();
+        }
+    }
+}
+"#,
+        );
+        assert_eq!(
+            errors,
+            [
+                (
+                    "/q/Outer.java".to_owned(),
+                    DiagnosticCode::ArgumentMismatch,
+                    "helper".to_owned(),
+                ),
+                (
+                    "/q/Outer.java".to_owned(),
+                    DiagnosticCode::UnresolvedMethod,
+                    "noSuch".to_owned(),
+                ),
+                (
+                    "/q/Outer.java".to_owned(),
+                    DiagnosticCode::UnresolvedMethod,
+                    "noSuch".to_owned(),
+                ),
+            ],
+            "{errors:#?}"
+        );
+    }
+
+    /// 更深层嵌套类（经由外层类查找）与菱形匿名类里，跨包父类的包私有成员同样不被继承，
+    /// 不遮蔽外层类成员。javac 编译无错误。
+    #[test]
+    fn package_private_superclass_members_not_inherited_in_nested_or_anonymous_classes() {
+        let errors = errors_in_all_files(
+            r#"
+//- /p/Text.java
+package p;
+public class Text { public int length() { return 0; } }
+//- /p/Base.java
+package p;
+public class Base<T> {
+    void helper(int x) {}
+    Text member;
+}
+//- /q/Box.java
+package q;
+public class Box { public void fill() {} }
+//- /q/Outer.java
+package q;
+public class Outer {
+    void helper(String s) {}
+    Box member;
+    class Mid extends p.Base<String> {
+        class Deep {
+            void run() {
+                helper("hello");
+                member.fill();
+            }
+        }
+    }
+    p.Base<String> anon() {
+        return new p.Base<>() {
+            void run() {
+                helper("hello");
+                member.fill();
+            }
+        };
+    }
+}
+"#,
+        );
+        assert!(errors.is_empty(), "{errors:#?}");
+    }
 }

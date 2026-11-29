@@ -825,3 +825,48 @@ pub fn permitted_subclasses(db: &dyn Db, id: ClassId) -> Option<Vec<ClassId>> {
 pub fn is_subclass_of(db: &dyn Db, sub: ClassId, sup: ClassId) -> bool {
     sub == sup || all_supers(db, sub).contains(&sup)
 }
+
+/// 两个类是否在同一个包里（默认包之间也算同包）。
+pub fn same_package(db: &dyn Db, a: ClassId, b: ClassId) -> bool {
+    classfile::package_of(&a.binary_name(db)) == classfile::package_of(&b.binary_name(db))
+}
+
+/// `class` 的直接父类（跳过接口；缺少头部或无法确定父类时返回 `None`）。
+fn direct_superclass(db: &dyn Db, class: ClassId) -> Option<ClassId> {
+    let header = crate::signatures::class_header(db, class)?;
+    if header.is_interface() {
+        return None;
+    }
+    // `direct_supers` 把父类排在最前、接口在后；遇到缺少头部的父类型时无法判断它是不是父类，
+    // 直接返回 `None` 放宽处理。
+    for &sup in direct_supers(db, class).iter() {
+        let sup_header = crate::signatures::class_header(db, sup)?;
+        if !sup_header.is_interface() {
+            return Some(sup);
+        }
+    }
+    None
+}
+
+/// `heir` 能否继承声明在 `declaring` 里的包私有成员（JLS §8.2 / §8.4.8 / §8.5）：
+/// 当且仅当 `heir` 以及从 `heir` 沿父类链到 `declaring`（不含）之间的每一个类都与 `declaring` 同包。
+/// 父类链无法走通（缺少头部、父类解析不到、存在循环或未到达 `declaring`）时放宽返回 `true`。
+pub fn inherits_package_member(db: &dyn Db, heir: ClassId, declaring: ClassId) -> bool {
+    if heir == declaring {
+        return true;
+    }
+    let mut all_same_pkg = true;
+    let mut seen = FxHashSet::default();
+    let mut current = heir;
+    while current != declaring {
+        if !seen.insert(current) {
+            return true;
+        }
+        all_same_pkg &= same_package(db, current, declaring);
+        let Some(superclass) = direct_superclass(db, current) else {
+            return true;
+        };
+        current = superclass;
+    }
+    all_same_pkg
+}

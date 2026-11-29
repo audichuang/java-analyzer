@@ -17,8 +17,8 @@ use smol_str::SmolStr;
 use crate::{
     data::{ClassId, GenericOwner, MethodId, Name, TypeParamId, TypeRef},
     index::{
-        class_decl_file, class_in_file, class_in_origin, class_origin, direct_supers, item_tree,
-        lookup_class, nested_class, sibling_class,
+        class_decl_file, class_in_file, class_in_origin, class_origin, direct_supers,
+        inherits_package_member, item_tree, lookup_class, nested_class, sibling_class,
     },
     signatures::{class_header, file_scope, method_type_param},
     visibility::lookup_class_from,
@@ -84,15 +84,17 @@ pub fn member_type(db: &dyn Db, class: ClassId, name: &str) -> Option<ClassId> {
     seen.insert(class);
     direct_supers(db, class)
         .iter()
-        .find_map(|sup| inherited_member_type(db, *sup, name, &mut seen))
+        .find_map(|sup| inherited_member_type(db, class, *sup, name, &mut seen))
 }
 
-/// 子类能从 `class` 继承到的成员类型 `name`。
+/// 子类 `heir` 能从父类型 `class` 继承到的成员类型 `name`。
 ///
 /// 父类型自己声明了同名的成员类型时，它隐藏更上层的同名类型：如果这个声明是私有的，
-/// 沿这条路径就什么也继承不到（`WeakHashMap` 的私有 `Entry` 挡住了 `Map.Entry`）。
+/// 或者包私有但沿父类链不被 `heir` 继承，沿这条路径就什么也继承不到
+/// （`WeakHashMap` 的私有 `Entry` 挡住了 `Map.Entry`）。
 fn inherited_member_type(
     db: &dyn Db,
+    heir: ClassId,
     class: ClassId,
     name: &str,
     seen: &mut FxHashSet<ClassId>,
@@ -101,13 +103,17 @@ fn inherited_member_type(
         return None;
     }
     if let Some(found) = nested_class(db, class, name) {
-        let private = class_header(db, found)
-            .is_some_and(|data| data.flags.visibility() == crate::Visibility::Private);
-        return (!private).then_some(found);
+        let not_inherited =
+            class_header(db, found).is_some_and(|data| match data.flags.visibility() {
+                crate::Visibility::Private => true,
+                crate::Visibility::Package => !inherits_package_member(db, heir, class),
+                _ => false,
+            });
+        return (!not_inherited).then_some(found);
     }
     direct_supers(db, class)
         .iter()
-        .find_map(|sup| inherited_member_type(db, *sup, name, seen))
+        .find_map(|sup| inherited_member_type(db, heir, *sup, name, seen))
 }
 
 /// 只在类型参数里找（方法的 → 各层类的）。
