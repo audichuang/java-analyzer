@@ -61,6 +61,7 @@ fn method_ref_target<'a>(
     };
     let shaped: Vec<(&MethodCandidate, Vec<Ty>)> = candidates
         .iter()
+        .filter(|c| !c.varargs_only)
         .filter_map(|c| {
             let formals = c.param_tys(db);
             (formals.len() + usize::from(takes_receiver(c)) == params.len()).then_some((c, formals))
@@ -78,6 +79,30 @@ fn method_ref_target<'a>(
     let more_specific = |a: &[Ty], b: &[Ty]| {
         a.len() == b.len() && a.iter().zip(b).all(|(x, y)| is_subtype(db, x, y))
     };
+    let varargs_match = || {
+        candidates.iter().find(|c| {
+            let sig = method_sig(db, c.id);
+            if !sig.varargs || sig.params.is_empty() {
+                return false;
+            }
+            let offset = usize::from(takes_receiver(c));
+            let fixed = sig.params.len() - 1;
+            if params.len() < offset + fixed {
+                return false;
+            }
+            let formals = c.param_tys(db);
+            let Some(Ty::Array(elem)) = formals.last() else {
+                return false;
+            };
+            params[offset..offset + fixed]
+                .iter()
+                .zip(&formals[..fixed])
+                .all(|(actual, formal)| crate::subtype::is_assignable(db, actual, formal))
+                && params[offset + fixed..]
+                    .iter()
+                    .all(|actual| crate::subtype::is_assignable(db, actual, elem))
+        })
+    };
     applicable
         .iter()
         .find(|(_, formals)| {
@@ -87,6 +112,7 @@ fn method_ref_target<'a>(
         })
         .or(applicable.first())
         .map(|(c, _)| *c)
+        .or_else(varargs_match)
         .or(shaped.first().map(|(c, _)| *c))
         .or(candidates.first())
 }

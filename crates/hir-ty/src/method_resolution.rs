@@ -450,7 +450,7 @@ pub fn resolve_call(
         owners.extend_from_slice(extra_owners);
 
         let n = sig.params.len();
-        let fixed_arity = args.len() == n;
+        let fixed_arity = !candidate.varargs_only && args.len() == n;
         let variable_arity = sig.varargs && n > 0 && args.len() >= n - 1;
 
         let make_call = |varargs_expanded: bool| -> Call {
@@ -623,7 +623,7 @@ fn bound_violation(db: &dyn Db, call: &Call) -> Option<(Ty, Ty)> {
 /// 参数个数固定且对得上，实参都是已知类型，违反上界的绑定和上界里都没有类型变量。
 pub fn certainly_violates_bounds(db: &dyn Db, candidate: &MethodCandidate, args: &[Arg]) -> bool {
     let sig = method_sig(db, candidate.id);
-    if sig.n_type_params == 0 || sig.params.len() != args.len() {
+    if candidate.varargs_only || sig.n_type_params == 0 || sig.params.len() != args.len() {
         return false;
     }
     let mut call = Call {

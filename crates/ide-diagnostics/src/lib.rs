@@ -3369,4 +3369,262 @@ public class Main {
             ],
         );
     }
+
+    /// 固定参数调用沿用非可变参数接口方法的更具体返回类型（f1a）。javac 编译通过。
+    #[test]
+    fn varargs_dedupe_f1a_fixed_arity_covariant_return() {
+        let diags = check(
+            r#"
+interface A { String f(String[] a); }
+interface B { Object f(String... a); }
+interface C extends A, B {}
+class Main {
+    String g(C c) {
+        return c.f(new String[0]);
+    }
+}
+"#,
+        );
+        assert!(diags.is_empty(), "{diags:?}");
+    }
+
+    /// 固定参数调用不带入可变参数接口方法的 throws 子句（f1b）。javac 编译通过。
+    #[test]
+    fn varargs_dedupe_f1b_fixed_arity_no_spurious_throws() {
+        let diags = check(
+            r#"
+import java.io.IOException;
+interface A { void f(String[] a); }
+interface B { void f(String... a) throws IOException; }
+interface C extends A, B {}
+class Main {
+    void g(C c) {
+        c.f(new String[0]);
+    }
+}
+"#,
+        );
+        assert!(diags.is_empty(), "{diags:?}");
+    }
+
+    /// 协变返回在反向继承顺序（`extends B, A`）下，可变参数调用仍可用且返回 `Object`，
+    /// 固定参数调用返回 `String`（f1c）。javac 编译通过；把 `c.f()` 赋给 `String` 应报类型不匹配。
+    #[test]
+    fn varargs_dedupe_f1c_covariant_reverse_order() {
+        let diags = check(
+            r#"
+interface A { String f(String[] a); }
+interface B { Object f(String... a); }
+interface C extends B, A {}
+class Main {
+    String g(C c) { return c.f(new String[0]); }
+    Object h(C c) { return c.f(); }
+}
+"#,
+        );
+        assert!(diags.is_empty(), "{diags:?}");
+
+        let rejected = check(
+            r#"
+interface A { String f(String[] a); }
+interface B { Object f(String... a); }
+interface C extends B, A {}
+class Main {
+    String g(C c) { return c.f(); }
+}
+"#,
+        );
+        assert_eq!(
+            rejected,
+            [(DiagnosticCode::TypeMismatch, "c.f()".to_owned())]
+        );
+    }
+
+    /// 子接口以非可变参数协变覆写父接口可变参数后再被继承：固定参数调用返回 `String`，
+    /// 可变参数调用返回 `Object`（f1f）。javac 编译通过。
+    #[test]
+    fn varargs_dedupe_f1f_override_chain_both_arities() {
+        let diags = check(
+            r#"
+interface V { Object f(String... a); }
+interface W extends V { String f(String[] a); }
+interface X extends W {}
+class Main {
+    String g(X c) { return c.f(new String[0]); }
+    Object h(X c) { return c.f(); }
+}
+"#,
+        );
+        assert!(diags.is_empty(), "{diags:?}");
+    }
+
+    /// 子接口以非可变参数协变覆写父接口可变参数后再被继承：固定参数调用返回 `String`（f1i）。
+    /// javac 编译通过。
+    #[test]
+    fn varargs_dedupe_f1i_override_chain_fixed_arity() {
+        let diags = check(
+            r#"
+interface V { Object f(String... a); }
+interface W extends V { String f(String[] a); }
+interface X extends W {}
+class Main {
+    String g(X c) { return c.f(new String[0]); }
+}
+"#,
+        );
+        assert!(diags.is_empty(), "{diags:?}");
+    }
+
+    /// 可变参数阶段采用可变参数声明的返回类型 `Object`，`extends A, B` 赋给 `Object` 通过、
+    /// 赋给 `String` 报错（f1d + 协变 `c.f()` 钉住守卫）。
+    #[test]
+    fn varargs_dedupe_f1d_covariant_varargs_call_returns_object() {
+        let ok = check(
+            r#"
+interface A { String f(String[] a); }
+interface B { Object f(String... a); }
+interface C extends A, B {}
+class Main {
+    Object h(C c) { return c.f(); }
+}
+"#,
+        );
+        assert!(ok.is_empty(), "{ok:?}");
+
+        let diags = check(
+            r#"
+interface A { String f(String[] a); }
+interface B { Object f(String... a); }
+interface C extends A, B {}
+class Main {
+    String g(C c) { return c.f(); }
+}
+"#,
+        );
+        assert_eq!(diags, [(DiagnosticCode::TypeMismatch, "c.f()".to_owned())]);
+    }
+
+    /// 可变参数调用走可变参数声明，其 throws 子句必须检查（f1e）。javac 报错。
+    #[test]
+    fn varargs_dedupe_f1e_varargs_call_checks_throws() {
+        let diags = check(
+            r#"
+import java.io.IOException;
+interface A { void f(String[] a); }
+interface B { void f(String... a) throws IOException; }
+interface C extends A, B {}
+class Main {
+    void g(C c) { c.f(); }
+}
+"#,
+        );
+        assert_eq!(
+            diags,
+            [(DiagnosticCode::UnhandledException, "f".to_owned())],
+        );
+    }
+
+    /// 覆写链上的可变参数调用返回父接口可变参数声明的 `Object`，不能赋给 `String`（f1g）。
+    /// javac 报错。
+    #[test]
+    fn varargs_dedupe_f1g_override_chain_varargs_returns_object() {
+        let diags = check(
+            r#"
+interface V { Object f(String... a); }
+interface W extends V { String f(String[] a); }
+interface X extends W {}
+class Main {
+    String h(X c) { return c.f(); }
+}
+"#,
+        );
+        assert_eq!(diags, [(DiagnosticCode::TypeMismatch, "c.f()".to_owned())]);
+    }
+
+    /// 接口的私有方法不被子接口继承，不参与去重；在声明它的接口内部仍可正常调用（f2a）。
+    /// javac 编译通过。
+    #[test]
+    fn varargs_dedupe_f2a_private_interface_varargs_not_inherited() {
+        let diags = check(
+            r#"
+interface A { void f(String[] a); }
+interface B {
+    private void f(String... a) { System.out.println(this.hashCode() + a.length); }
+    default void callSelf() {
+        f();
+        this.f("x");
+    }
+}
+interface C extends A, B {}
+class Main {
+    void g(C c) { c.f(new String[0]); }
+}
+"#,
+        );
+        assert!(diags.is_empty(), "{diags:?}");
+    }
+
+    /// 即使在同一个嵌套类里可访问，`B` 的私有可变参数方法也不被 `C` 继承，`c.f()` 仍报错（f2b）。
+    /// javac 报错。
+    #[test]
+    fn varargs_dedupe_f2b_private_interface_varargs_same_nest_rejected() {
+        let diags = check(
+            r#"
+class Main {
+    interface A { void f(String[] a); }
+    interface B {
+        private void f(String... a) { System.out.println(this.hashCode() + a.length); }
+        default void callSelf() { f(); }
+    }
+    interface C extends A, B {}
+    void g(C c) { c.f(); }
+}
+"#,
+        );
+        assert_eq!(diags, [(DiagnosticCode::ArgumentMismatch, "f".to_owned())]);
+    }
+
+    /// 私有接口方法排在公开接口方法前面时，也不得遮蔽继承下来的公开方法（known-private）。
+    /// javac 编译通过。
+    #[test]
+    fn varargs_dedupe_known_private_interface_method_not_inherited() {
+        let diags = check(
+            r#"
+interface A { void f(String[] a); }
+interface B {
+    private void f(String[] a) { System.out.println(this.hashCode() + a.length); }
+    default void callSelf() { f(new String[0]); }
+}
+interface C extends B, A {}
+class Main {
+    void g(C c) { c.f(new String[0]); }
+}
+"#,
+        );
+        assert!(diags.is_empty(), "{diags:?}");
+    }
+
+    /// 泛型接口方法去重后，索引与候选保持一致，不会把第三个同签名方法漏成歧义未知类型（f3a）。
+    /// javac 报错。
+    #[test]
+    fn varargs_dedupe_f3a_generic_dedupe_index_consistent() {
+        let diags = check(
+            r#"
+interface A { <T> T f(T[] a); }
+interface B { <T> T f(T... a); }
+interface C { <T> T f(T[] a); }
+interface D extends A, B, C {}
+class Main {
+    int g(D d) { return d.<String>f(new String[0]); }
+}
+"#,
+        );
+        assert_eq!(
+            diags,
+            [(
+                DiagnosticCode::TypeMismatch,
+                "d.<String>f(new String[0])".to_owned()
+            )],
+        );
+    }
 }

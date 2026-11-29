@@ -3,7 +3,7 @@
 use base_db::Db;
 use hir_def::{
     class_data, class_header, constructor_indices, field_named, methods_named, ClassId, ClassKind,
-    FieldId, GenericOwner, MethodId, Modifiers, Name, TypeParamId,
+    FieldId, GenericOwner, MethodId, Modifiers, Name, TypeParamId, Visibility,
 };
 
 use crate::{
@@ -24,6 +24,9 @@ pub struct MethodCandidate {
     pub id: MethodId,
     /// 声明该方法的类的类型参数 → 接收者处的实参
     pub subst: Subst,
+    /// 只参与可变参数调用阶段（JLS §15.12.2.4）：固定参数阶段仍由同一签名的非可变参数
+    /// 接口方法代表，不让这个可变参数声明进入阶段 1/2 干扰返回类型、throws 或产生歧义。
+    pub varargs_only: bool,
 }
 
 impl MethodCandidate {
@@ -59,11 +62,19 @@ pub fn lookup_field(db: &dyn Db, receiver: &Ty, name: &str) -> Option<FieldCandi
     None
 }
 
-/// 接收者类型上名为 `name` 的全部方法（含继承来的重载）。被子类覆写的版本不重复出现。
+struct MethodSlot {
+    /// 与 `primary.id` 对应的代换后形参类型；`primary` 被取代时同步更新，保持去重索引一致。
+    params: Vec<Ty>,
+    primary: MethodCandidate,
+    /// 同一签名下继承来的可变参数方法，供可变参数调用阶段使用。
+    varargs: Option<MethodCandidate>,
+}
+
+/// 接收者类型上名为 `name` 的全部方法（含继承来的重载）。被子类覆写的版本不重复出现；
+/// 继承自接口的非可变参数方法不遮蔽签名相同的可变参数方法，后者以 `varargs_only` 形态
+/// 留给可变参数调用阶段使用。
 pub fn lookup_methods(db: &dyn Db, receiver: &Ty, name: &str) -> Vec<MethodCandidate> {
-    let mut res: Vec<MethodCandidate> = Vec::new();
-    // 已经收下的签名 → 在 `res` 里的下标
-    let mut seen: Vec<(Vec<Ty>, usize)> = Vec::new();
+    let mut slots: Vec<MethodSlot> = Vec::new();
     for ty in all_super_tys(db, &Subst::capture_receiver(db, receiver)) {
         let Ty::Class(class, args) = &ty else {
             continue;
@@ -78,109 +89,145 @@ pub fn lookup_methods(db: &dyn Db, receiver: &Ty, name: &str) -> Vec<MethodCandi
             let Some(method) = method_data(db, id) else {
                 continue;
             };
-            if method.flags.is_static() && inherited_interface_static(db, *class, receiver) {
+            if non_inherited_interface_method(db, *class, receiver, method.flags) {
                 continue;
             }
             let candidate = MethodCandidate {
                 id,
                 subst: subst.clone(),
+                varargs_only: false,
             };
             let params = candidate.param_tys(db);
-            let n_type_params = method_sig(db, id).n_type_params;
-            let same_signature = |(seen_params, at): &&(Vec<Ty>, usize)| {
-                if *seen_params == params {
-                    return true;
+            let is_varargs = method_sig(db, id).varargs;
+            if let Some(slot) = slots
+                .iter_mut()
+                .find(|slot| same_signature(db, id, &params, slot.primary.id, &slot.params))
+            {
+                if is_varargs {
+                    match &mut slot.varargs {
+                        Some(existing) if inherited_wins(db, existing, &candidate) => {
+                            *existing = candidate.clone();
+                        }
+                        Some(_) => {}
+                        None => slot.varargs = Some(candidate.clone()),
+                    }
                 }
-                // 泛型方法的签名相同要先把类型参数对应起来，上界也相同（JLS §8.4.4）：`Container`
-                // 的 `<S> S getSPI(Class<S>)` 覆写接口里的同一个方法，两边的 `S` 是不同的类型参数。
-                // 同一个类里的是重载，不是覆写
-                let other = res[*at].id;
-                if n_type_params == 0
-                    || other.class == id.class
-                    || method_sig(db, other).n_type_params != n_type_params
-                {
-                    return false;
-                }
-                let mut renamed = Subst::empty();
-                for idx in 0..n_type_params {
-                    renamed.insert(
-                        TypeParamId {
-                            owner: GenericOwner::Method(id),
-                            idx,
-                        },
-                        Ty::TypeParam(TypeParamId {
-                            owner: GenericOwner::Method(other),
-                            idx,
-                        }),
-                    );
-                }
-                // class 文件里没写上界的类型参数记着 `Object`，和源码里的空上界一样
-                let object = Ty::object(db);
-                let bounds = |method: MethodId, idx: u32| -> Vec<Ty> {
-                    let param = TypeParamId {
-                        owner: GenericOwner::Method(method),
-                        idx,
-                    };
-                    type_param_bounds(db, param)
-                        .iter()
-                        .filter(|b| **b != object)
-                        .map(|b| b.subst(&renamed))
-                        .collect()
-                };
-                let bounds_match =
-                    (0..n_type_params).all(|idx| bounds(id, idx) == bounds(other, idx));
-                bounds_match
-                    && params
-                        .iter()
-                        .map(|p| p.subst(&renamed))
-                        .eq(seen_params.iter().cloned())
-            };
-            if let Some(&(_, at)) = seen.iter().find(same_signature) {
-                if inherited_wins(db, receiver, &res[at], &candidate) {
-                    res[at] = candidate;
+                if inherited_wins(db, &slot.primary, &candidate) {
+                    slot.primary = candidate;
+                    slot.params = params;
                 }
                 continue;
             }
-            seen.push((params, res.len()));
-            res.push(candidate);
+            let varargs = is_varargs.then(|| candidate.clone());
+            slots.push(MethodSlot {
+                params,
+                primary: candidate,
+                varargs,
+            });
         }
     }
+    let is_interface = |class: ClassId| class_header(db, class).is_some_and(|d| d.is_interface());
+    let mut res = Vec::with_capacity(slots.len());
+    let mut varargs_extras = Vec::new();
+    for slot in slots {
+        // 继承自接口的非可变参数方法不遮蔽签名相同的可变参数方法，除非该接口就是接收者自身
+        // 或覆写声明在父类链上（JLS §15.12.2 / javac `Resolve.notOverriddenIn`）
+        let keep_varargs = !method_sig(db, slot.primary.id).varargs
+            && is_interface(slot.primary.id.class)
+            && receiver.as_class() != Some(slot.primary.id.class);
+        res.push(slot.primary);
+        if keep_varargs {
+            if let Some(mut varargs) = slot.varargs {
+                varargs.varargs_only = true;
+                varargs_extras.push(varargs);
+            }
+        }
+    }
+    res.extend(varargs_extras);
     res
 }
 
-/// 接口的静态方法不会被实现类或子接口继承（JLS §8.4.8、§9.4.1）：只有接收者就是这个接口
-/// 本身时才能找到（`Map.of()` 可以，`HashMap.of()` / `Headers.of()` 找到的不是它）。
-/// 调用方已经确认方法是静态的。
-fn inherited_interface_static(db: &dyn Db, class: ClassId, receiver: &Ty) -> bool {
-    receiver.as_class() != Some(class) && class_header(db, class).is_some_and(|d| d.is_interface())
+/// 两个方法在代换接收者类型参数后的签名是否覆写等价（JLS §8.4.4）。
+///
+/// 泛型方法需要先把两边的类型参数一一对应起来，并且声明的上界也相同（`Container` 的
+/// `<S> S getSPI(Class<S>)` 覆写接口里的同一个方法，两边的 `S` 是不同的类型参数）。
+/// 同一个类里的是重载，不是覆写。
+fn same_signature(
+    db: &dyn Db,
+    id: MethodId,
+    params: &[Ty],
+    other: MethodId,
+    other_params: &[Ty],
+) -> bool {
+    if other_params == params {
+        return true;
+    }
+    let n_type_params = method_sig(db, id).n_type_params;
+    if n_type_params == 0
+        || other.class == id.class
+        || method_sig(db, other).n_type_params != n_type_params
+    {
+        return false;
+    }
+    let mut renamed = Subst::empty();
+    for idx in 0..n_type_params {
+        renamed.insert(
+            TypeParamId {
+                owner: GenericOwner::Method(id),
+                idx,
+            },
+            Ty::TypeParam(TypeParamId {
+                owner: GenericOwner::Method(other),
+                idx,
+            }),
+        );
+    }
+    // class 文件里没写上界的类型参数记着 `Object`，和源码里的空上界一样
+    let object = Ty::object(db);
+    let bounds = |method: MethodId, idx: u32| -> Vec<Ty> {
+        let param = TypeParamId {
+            owner: GenericOwner::Method(method),
+            idx,
+        };
+        type_param_bounds(db, param)
+            .iter()
+            .filter(|b| **b != object)
+            .map(|b| b.subst(&renamed))
+            .collect()
+    };
+    let bounds_match = (0..n_type_params).all(|idx| bounds(id, idx) == bounds(other, idx));
+    bounds_match
+        && params
+            .iter()
+            .map(|p| p.subst(&renamed))
+            .eq(other_params.iter().cloned())
+}
+
+/// 接口的静态方法与私有方法都不会被实现类或子接口继承（JLS §8.4.8、§9.4.1）：只有接收者
+/// 就是这个接口本身时才算它的成员（`Map.of()` 可以，`HashMap.of()` 不行；接口内私有方法
+/// 也不参与子接口的去重）。
+fn non_inherited_interface_method(
+    db: &dyn Db,
+    class: ClassId,
+    receiver: &Ty,
+    flags: Modifiers,
+) -> bool {
+    (flags.is_static() || flags.visibility() == Visibility::Private)
+        && receiver.as_class() != Some(class)
+        && class_header(db, class).is_some_and(|d| d.is_interface())
 }
 
 /// 同一个签名的方法后找到的 `found` 是否取代先找到的 `existing`。
 ///
-/// 父类的方法压过接口的（见 [`class_method_wins`]）；继承自接口的非可变参数方法不能压过
-/// 签名相同的可变参数方法（只有声明在接收者自身或父类链上的非可变参数覆写才会遮蔽它，
-/// 见 javac `Resolve.notOverriddenIn` 与 JLS §15.12.2）；两个都来自接口时取返回类型更具体
-/// 的那个（JLS §9.4.1.3）：AWS SDK 的 `PutObjectRequest.Builder` 从 `S3Request.Builder` 继承
+/// 父类的方法压过接口的（见 [`class_method_wins`]）；两个都来自接口时取返回类型更具体的那个
+/// （JLS §9.4.1.3）：AWS SDK 的 `PutObjectRequest.Builder` 从 `S3Request.Builder` 继承
 /// `S3Request build()`，又从 `SdkBuilder<Builder, PutObjectRequest>` 继承 `PutObjectRequest build()`，
 /// 调用得到的是后者。
-fn inherited_wins(
-    db: &dyn Db,
-    receiver: &Ty,
-    existing: &MethodCandidate,
-    found: &MethodCandidate,
-) -> bool {
+fn inherited_wins(db: &dyn Db, existing: &MethodCandidate, found: &MethodCandidate) -> bool {
     if class_method_wins(db, existing.id.class, found.id.class) {
         return true;
     }
     let is_interface = |class: ClassId| class_header(db, class).is_some_and(|d| d.is_interface());
-    // 继承自接口的非可变参数方法不遮蔽签名相同的可变参数方法，除非该接口就是接收者自身（JLS §15.12.2 / javac）
-    if is_interface(existing.id.class)
-        && receiver.as_class() != Some(existing.id.class)
-        && method_sig(db, found.id).varargs
-        && !method_sig(db, existing.id).varargs
-    {
-        return true;
-    }
     // 先找到的声明在后者的子接口里：它覆写了后者（`Node.OfPrimitive` 的 `T_SPLITR spliterator()`
     // 覆写 `Node` 的 `Spliterator<T> spliterator()`）
     if !is_interface(existing.id.class)
@@ -212,6 +259,7 @@ pub fn constructors(db: &dyn Db, class: ClassId, subst: &Subst) -> Vec<MethodCan
         .map(|&idx| MethodCandidate {
             id: MethodId { class, idx },
             subst: subst.clone(),
+            varargs_only: false,
         })
         .collect()
 }
@@ -249,7 +297,7 @@ pub fn all_fields(db: &dyn Db, receiver: &Ty) -> Vec<FieldCandidate> {
 /// 接收者类型上所有的方法（不含构造器），覆写关系已去重。
 pub fn all_methods(db: &dyn Db, receiver: &Ty) -> Vec<MethodCandidate> {
     let mut res: Vec<MethodCandidate> = Vec::new();
-    let mut seen: Vec<((Name, Vec<Ty>), usize)> = Vec::new();
+    let mut seen: Vec<(Name, Vec<Ty>, usize)> = Vec::new();
     for ty in all_super_tys(db, &Subst::capture_receiver(db, receiver)) {
         let Ty::Class(class, args) = &ty else {
             continue;
@@ -261,26 +309,35 @@ pub fn all_methods(db: &dyn Db, receiver: &Ty) -> Vec<MethodCandidate> {
         for (idx, method) in data.methods.iter().enumerate() {
             if method.is_constructor
                 || (data.is_interface()
-                    && method.flags.is_static()
+                    && (method.flags.is_static()
+                        || method.flags.visibility() == Visibility::Private)
                     && receiver.as_class() != Some(*class))
             {
                 continue;
             }
-            let candidate = MethodCandidate {
-                id: MethodId {
-                    class: *class,
-                    idx: idx as u32,
-                },
-                subst: subst.clone(),
+            let id = MethodId {
+                class: *class,
+                idx: idx as u32,
             };
-            let key = (method.name.clone(), candidate.param_tys(db));
-            if let Some((_, at)) = seen.iter().find(|(k, _)| *k == key) {
-                if inherited_wins(db, receiver, &res[*at], &candidate) {
+            let candidate = MethodCandidate {
+                id,
+                subst: subst.clone(),
+                varargs_only: false,
+            };
+            let params = candidate.param_tys(db);
+            if let Some((_, seen_params, at)) =
+                seen.iter_mut().find(|(seen_name, seen_params, at)| {
+                    *seen_name == method.name
+                        && same_signature(db, id, &params, res[*at].id, seen_params)
+                })
+            {
+                if inherited_wins(db, &res[*at], &candidate) {
                     res[*at] = candidate;
+                    *seen_params = params;
                 }
                 continue;
             }
-            seen.push((key, res.len()));
+            seen.push((method.name.clone(), params, res.len()));
             res.push(candidate);
         }
     }
@@ -305,6 +362,7 @@ pub fn functional_method(db: &dyn Db, ty: &Ty) -> Option<MethodCandidate> {
     Some(MethodCandidate {
         id,
         subst: Subst::for_class(db, id.class, args),
+        varargs_only: false,
     })
 }
 
