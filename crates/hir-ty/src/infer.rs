@@ -531,6 +531,8 @@ pub(crate) struct InferCtx<'a> {
     frame_scope_base: Vec<usize>,
     /// 下一次重载决议失败时可以报"实参不匹配"的方法名（由调用方在确认候选完整之后设置）
     pub(crate) report_inapplicable: Option<Name>,
+    /// 安全 Lombok 路径下仅按参数个数检查"实参不匹配"的方法名（不触发重载歧义或 lambda 检查）
+    pub(crate) report_arity_mismatch: Option<Name>,
     /// 当前函数体（方法或 lambda）里各 `return` 的类型
     return_tys: Vec<Vec<Ty>>,
     /// 当前函数体期望的返回类型
@@ -548,6 +550,8 @@ pub(crate) struct InferCtx<'a> {
     /// 类型来自推断、可能不准的局部变量（`var`、隐式类型的 lambda 形参、`var` 模式等），
     /// 不拿它们的类型对参数化类型下结论
     uncertain_locals: FxHashSet<LocalId>,
+    /// 声明处显式写明了类型的形参与局部变量（不含 `var` / `val` / `lombok.val`、隐式 lambda 形参等）
+    declared_type_locals: FxHashSet<LocalId>,
     /// 当前检查的目标类型本身可能不准（比如赋值的左边是 `var` 变量）
     pub(crate) target_uncertain: bool,
     /// 下一次 `finish_call` 的接收者（由调用方在推断实参之前设置）
@@ -603,6 +607,7 @@ impl<'a> InferCtx<'a> {
             scopes: vec![FxHashMap::default()],
             frame_scope_base: vec![0],
             report_inapplicable: None,
+            report_arity_mismatch: None,
             return_tys: Vec::new(),
             ret_expected: Vec::new(),
             yield_tys: Vec::new(),
@@ -611,6 +616,7 @@ impl<'a> InferCtx<'a> {
             local_type_names: FxHashSet::default(),
             pattern_scopes: pattern_scope::PatternScopes::default(),
             uncertain_locals: FxHashSet::default(),
+            declared_type_locals: FxHashSet::default(),
             target_uncertain: false,
             call_receiver: CallReceiver::Uncertain,
             lambda_params_certain: false,
@@ -767,6 +773,9 @@ impl<'a> InferCtx<'a> {
         if let Some(scope) = self.scopes.last_mut() {
             scope.insert(key, id);
         }
+        if kind == LocalKind::Param {
+            self.declared_type_locals.insert(id);
+        }
         id
     }
 
@@ -835,6 +844,23 @@ impl<'a> InferCtx<'a> {
         }
         matches!(self.lower_ref(&type_ref), Ty::Class(class, _)
             if matches!(class.binary_name(self.db).as_str(), "lombok/val" | "lombok/var"))
+    }
+
+    /// 局部变量的类型节点是显式声明的类型（不是 `var` / `val` / `lombok.val` / `lombok.var`）。
+    fn is_explicit_local_type(&self, ty: &ast::Type) -> bool {
+        if self.is_inferred_local_type(ty) {
+            return false;
+        }
+        if let hir_def::TypeRef::Path(segments) = lower_type(ty) {
+            if matches!(
+                segments.last().map(|s| s.name.as_str()),
+                Some("val" | "var")
+            ) && (segments.len() == 1 || (segments.len() == 2 && segments[0].name == "lombok"))
+            {
+                return false;
+            }
+        }
+        true
     }
 
     fn lower_ref(&self, type_ref: &hir_def::TypeRef) -> Ty {
@@ -1474,6 +1500,12 @@ impl<'a> InferCtx<'a> {
                 if is_var && !init_certain {
                     self.uncertain_locals.insert(id);
                 }
+                if ty_node
+                    .as_ref()
+                    .is_some_and(|t| self.is_explicit_local_type(t))
+                {
+                    self.declared_type_locals.insert(id);
+                }
             }
         }
     }
@@ -1606,10 +1638,17 @@ impl<'a> InferCtx<'a> {
                         _ => self.iterable_element(&iterable),
                     };
                     let inferred = param.ty().is_none_or(|t| self.is_inferred_local_type(&t));
+                    let explicit = param
+                        .ty()
+                        .as_ref()
+                        .is_some_and(|t| self.is_explicit_local_type(t));
                     if let Some(name) = param.name() {
                         let id = self.declare(&name, ty, LocalKind::ForeachVar);
                         if inferred {
                             self.uncertain_locals.insert(id);
+                        }
+                        if explicit {
+                            self.declared_type_locals.insert(id);
                         }
                     }
                 }
@@ -1755,6 +1794,12 @@ impl<'a> InferCtx<'a> {
                 let id = self.declare(&name, ty, LocalKind::Resource);
                 if is_var {
                     self.uncertain_locals.insert(id);
+                }
+                if ty_node
+                    .as_ref()
+                    .is_some_and(|t| self.is_explicit_local_type(t))
+                {
+                    self.declared_type_locals.insert(id);
                 }
             }
         } else if let Some(expr) = resource.expr() {

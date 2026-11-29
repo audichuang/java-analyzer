@@ -49,9 +49,67 @@ fn has_qualified(annotations: &[SmolStr], name: &str) -> bool {
     })
 }
 
-/// 按 Lombok 文档，该注解不会给类增加新方法（构造器除外，但 `staticName` 会加静态工厂方法）。
+/// Lombok 1.18.48 全部注解的简单名（含嵌套注解如 `Default` / `Exclude` / `Include` / `Read` / `Write`）。
+/// 非 Lombok 注解若与它们同名，会因降级阶段按简单名合成成员或 Lombok 自身的解析差异而产生歧义。
+pub(crate) fn is_lombok_annotation_simple_name(name: &str) -> bool {
+    matches!(
+        name,
+        "AllArgsConstructor"
+            | "Builder"
+            | "Default"
+            | "ObtainVia"
+            | "CheckReturnValue"
+            | "Cleanup"
+            | "CustomLog"
+            | "Data"
+            | "Delegate"
+            | "EqualsAndHashCode"
+            | "Exclude"
+            | "Include"
+            | "Accessors"
+            | "ExtensionMethod"
+            | "FieldDefaults"
+            | "FieldNameConstants"
+            | "Helper"
+            | "NonFinal"
+            | "PackagePrivate"
+            | "StandardException"
+            | "SuperBuilder"
+            | "Tolerate"
+            | "UtilityClass"
+            | "WithBy"
+            | "Wither"
+            | "CommonsLog"
+            | "Flogger"
+            | "Jacksonized"
+            | "Log"
+            | "JBossLog"
+            | "Slf4j"
+            | "XSlf4j"
+            | "Log4j"
+            | "Log4j2"
+            | "Generated"
+            | "Getter"
+            | "Locked"
+            | "Read"
+            | "Write"
+            | "NoArgsConstructor"
+            | "NonNull"
+            | "RequiredArgsConstructor"
+            | "Setter"
+            | "Singular"
+            | "SneakyThrows"
+            | "Synchronized"
+            | "ToString"
+            | "Value"
+            | "With"
+    )
+}
+
+/// 按 Lombok 文档，该注解不会给类增加新方法，也不会生成会遮蔽继承成员的未建模字段
+/// （构造器除外，但 `staticName` 会加静态工厂方法；日志注解带 `access` 会改变字段可见性）。
 /// `name` 是 `lombok/` 之后的二进制名（例如 `extern/slf4j/Slf4j`、`experimental/FieldDefaults`、`ToString$Include`）。
-pub(crate) fn adds_no_methods(name: &str, has_static_name: bool) -> bool {
+pub(crate) fn adds_no_methods(name: &str, has_static_name: bool, has_access: bool) -> bool {
     let rest = if let Some(rest) = name.strip_prefix("experimental/") {
         rest
     } else if let Some(rest) = name.strip_prefix("extern/") {
@@ -64,11 +122,12 @@ pub(crate) fn adds_no_methods(name: &str, has_static_name: bool) -> bool {
     };
     let normalized = rest.replace('$', ".");
     match normalized.as_str() {
-        "Slf4j" | "XSlf4j" | "Log4j2" | "Log4j" | "Log" | "CommonsLog" | "JBossLog" | "Flogger"
-        | "ToString" | "ToString.Include" | "ToString.Exclude" | "NonNull" | "Cleanup"
-        | "SneakyThrows" | "Synchronized" | "Locked" | "Locked.Read" | "Locked.Write"
-        | "Generated" | "Accessors" | "FieldDefaults" | "NonFinal" | "PackagePrivate"
-        | "StandardException" => true,
+        "Slf4j" | "XSlf4j" | "Log4j2" | "Log4j" | "Log" | "CommonsLog" | "JBossLog" | "Flogger" => {
+            !has_access
+        }
+        "ToString" | "ToString.Include" | "ToString.Exclude" | "NonNull" | "Cleanup"
+        | "SneakyThrows" | "Generated" | "Accessors" | "FieldDefaults" | "NonFinal"
+        | "PackagePrivate" | "StandardException" => true,
         "NoArgsConstructor" | "RequiredArgsConstructor" | "AllArgsConstructor" => !has_static_name,
         _ => false,
     }
@@ -426,6 +485,8 @@ pub struct LombokConfig {
     pub no_is_prefix: bool,
     /// `lombok.log.fieldName`
     pub log_field_name: Option<String>,
+    /// 出现了未完整建模的配置（`import …` 或 `lombok.fieldDefaults.*`）
+    pub has_unmodeled_config: bool,
 }
 
 impl LombokConfig {
@@ -441,13 +502,32 @@ impl LombokConfig {
 
     /// 按顺序叠加一个 `lombok.config` 文件的内容。
     pub fn apply_file(&mut self, text: &str) {
+        let is_field_defaults = |key: &str| {
+            key.get(.."lombok.fieldDefaults.".len())
+                .is_some_and(|prefix| prefix.eq_ignore_ascii_case("lombok.fieldDefaults."))
+        };
         for line in text.lines() {
             let line = line.trim();
             if line.is_empty() || line.starts_with('#') {
                 continue;
             }
-            if let Some(key) = line.strip_prefix("clear ") {
-                match key.trim() {
+            if line
+                .strip_prefix("import")
+                .is_some_and(|rest| rest.starts_with(char::is_whitespace))
+            {
+                self.has_unmodeled_config = true;
+                continue;
+            }
+            if let Some(rest) = line
+                .strip_prefix("clear")
+                .filter(|rest| rest.starts_with(char::is_whitespace))
+            {
+                let key = rest.trim();
+                if is_field_defaults(key) {
+                    self.has_unmodeled_config = true;
+                    continue;
+                }
+                match key {
                     "lombok.accessors.chain" => self.chain = None,
                     "lombok.accessors.fluent" => self.fluent = None,
                     "lombok.accessors.prefix" => self.prefixes.clear(),
@@ -466,6 +546,10 @@ impl LombokConfig {
             } else {
                 continue;
             };
+            if is_field_defaults(key) {
+                self.has_unmodeled_config = true;
+                continue;
+            }
             let value = value.trim_matches('"');
             let flag = value.eq_ignore_ascii_case("true");
             match (key, op) {
@@ -1675,6 +1759,15 @@ mod tests {
         assert_eq!(config.prefixes, vec!["m".to_owned()]);
         assert!(config.no_is_prefix);
         assert_eq!(config.log_field_name.as_deref(), Some("LOG"));
+        assert!(!config.has_unmodeled_config);
+
+        let mut with_import = super::LombokConfig::default();
+        with_import.apply_file("import ../parent.config\n");
+        assert!(with_import.has_unmodeled_config);
+
+        let mut with_field_defaults = super::LombokConfig::default();
+        with_field_defaults.apply_file("lombok.fieldDefaults.defaultPrivate = true\n");
+        assert!(with_field_defaults.has_unmodeled_config);
     }
 
     use syntax::ast::CompilationUnit;

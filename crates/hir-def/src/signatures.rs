@@ -390,9 +390,9 @@ fn derived_lombok_name(segments: &[SmolStr]) -> String {
     out
 }
 
-/// 文件里是否使用了可能凭空生成方法的 Lombok 特性（注解或 `val`）。
-/// 只 import 而不使用，或只用 `@Slf4j`、`@RequiredArgsConstructor`（不带 `staticName`）等
-/// 不生成方法的注解时返回 `false`。
+/// 文件里是否使用了可能凭空生成方法（或影响成员/可见性）的 Lombok 特性。
+/// 只 import 而不使用，或只用 `@Slf4j`（不带 `access`）、`@RequiredArgsConstructor`
+/// （不带 `staticName`）等安全注解时返回 `false`。
 #[salsa::tracked]
 pub fn lombok_may_add_methods(db: &dyn Db, file: SourceFile) -> bool {
     let scope = file_scope(db, file);
@@ -400,23 +400,8 @@ pub fn lombok_may_add_methods(db: &dyn Db, file: SourceFile) -> bool {
     if !scope.imports_lombok() && !text.contains("lombok") {
         return false;
     }
-    let imports_val = scope.imports().iter().any(|i| {
-        !i.is_static
-            && !i.is_on_demand
-            && i.segments.len() == 2
-            && i.segments[0] == "lombok"
-            && i.segments[1] == "val"
-    });
-    let has_lombok_root_star = scope.imports().iter().any(|i| {
-        !i.is_static && i.is_on_demand && i.segments.len() == 1 && i.segments[0] == "lombok"
-    });
-    if imports_val
-        || (has_lombok_root_star && text.contains("val "))
-        || text.contains("lombok.val ")
-    {
-        return true;
-    }
 
+    let config_unsafe = crate::index::lombok_config(db, file.dir(db).clone()).has_unmodeled_config;
     let has_lombok_on_demand = scope
         .imports()
         .iter()
@@ -436,20 +421,36 @@ pub fn lombok_may_add_methods(db: &dyn Db, file: SourceFile) -> bool {
         if segments.is_empty() || (segments.len() == 1 && segments[0] == "__") {
             continue;
         }
+        let homonym = segments
+            .first()
+            .is_some_and(|s| crate::lombok::is_lombok_annotation_simple_name(s))
+            || segments
+                .last()
+                .is_some_and(|s| crate::lombok::is_lombok_annotation_simple_name(s));
         let lombok_name = match crate::resolver::resolve_type_path(db, &type_scope, &segments) {
             Some(crate::resolver::TypeNs::Class(class)) => {
                 let binary = class.binary_name(db);
                 let Some(rest) = binary.strip_prefix("lombok/") else {
+                    if homonym {
+                        return true;
+                    }
                     continue;
                 };
                 rest.to_owned()
             }
-            Some(crate::resolver::TypeNs::TypeParam(_)) => continue,
+            Some(crate::resolver::TypeNs::TypeParam(_)) => {
+                if homonym {
+                    return true;
+                }
+                continue;
+            }
             None => {
                 let derived_segments: Vec<SmolStr> = if segments[0] == "lombok" {
                     segments[1..].to_vec()
                 } else if let Some(import) = scope.imports().iter().find(|i| {
-                    !i.is_on_demand && i.segments.last().is_some_and(|last| last == &segments[0])
+                    !i.is_static
+                        && !i.is_on_demand
+                        && i.segments.last().is_some_and(|last| last == &segments[0])
                 }) {
                     if import.segments.first().is_some_and(|s| s == "lombok") {
                         import.segments[1..]
@@ -457,22 +458,50 @@ pub fn lombok_may_add_methods(db: &dyn Db, file: SourceFile) -> bool {
                             .chain(segments[1..].iter())
                             .cloned()
                             .collect()
+                    } else if homonym {
+                        return true;
                     } else {
                         continue;
                     }
+                } else if let Some(import) = scope.imports().iter().find(|i| {
+                    i.is_static
+                        && !i.is_on_demand
+                        && i.segments.first().is_some_and(|s| s == "lombok")
+                        && i.segments.last().is_some_and(|last| last == &segments[0])
+                }) {
+                    import.segments[1..]
+                        .iter()
+                        .chain(segments[1..].iter())
+                        .cloned()
+                        .collect()
                 } else if has_lombok_on_demand {
                     segments
+                } else if homonym {
+                    return true;
                 } else {
                     continue;
                 };
                 derived_lombok_name(&derived_segments)
             }
         };
-        let has_static_name = annotation.arg_list().is_some_and(|list| {
-            list.args()
-                .any(|arg| arg.name_ref().is_some_and(|n| n.text() == "staticName"))
-        });
-        if !crate::lombok::adds_no_methods(&lombok_name, has_static_name) {
+        if config_unsafe {
+            return true;
+        }
+        let mut has_static_name = false;
+        let mut has_access = false;
+        if let Some(list) = annotation.arg_list() {
+            for arg in list.args() {
+                if let Some(name) = arg.name_ref() {
+                    let text = name.text();
+                    if text == "staticName" {
+                        has_static_name = true;
+                    } else if text == "access" {
+                        has_access = true;
+                    }
+                }
+            }
+        }
+        if !crate::lombok::adds_no_methods(&lombok_name, has_static_name, has_access) {
             return true;
         }
     }

@@ -2846,18 +2846,30 @@ class Main {
 import lombok.extern.slf4j.Slf4j;
 import lombok.RequiredArgsConstructor;
 
+class Other {}
+
 @Slf4j
 @RequiredArgsConstructor
 class Main {
     private final String s;
     String helper(int x) { return s; }
-    void f() {
+    Other getOther() { return new Other(); }
+    void f(Other param) {
+        String local = "a";
+        var v = new Other();
         log.info("x");
+        log.noSuchLog();
         helper(1);
+        helper("x");
+        v.noSuchVar();
+        getOther().noSuchChain();
         undefinedFoo();
         "abc".noSuchMethod();
-        helper(1, 2);
+        new Other().noSuch2();
         this.alsoMissing();
+        helper(1, 2);
+        param.noSuchParam();
+        local.noSuchLocal();
     }
 }
 "#,
@@ -2880,8 +2892,11 @@ class Main {
             [
                 (DiagnosticCode::UnresolvedMethod, "undefinedFoo"),
                 (DiagnosticCode::UnresolvedMethod, "noSuchMethod"),
-                (DiagnosticCode::ArgumentMismatch, "helper"),
+                (DiagnosticCode::UnresolvedMethod, "noSuch2"),
                 (DiagnosticCode::UnresolvedMethod, "alsoMissing"),
+                (DiagnosticCode::ArgumentMismatch, "helper"),
+                (DiagnosticCode::UnresolvedMethod, "noSuchParam"),
+                (DiagnosticCode::UnresolvedMethod, "noSuchLocal"),
             ],
             "{diags:?}"
         );
@@ -2921,6 +2936,9 @@ class Main {
     fn lombok_unsafe_annotations_suppress_method_diagnostics() {
         let errors = errors_in_all_files(
             r#"
+//- /lombok/AccessLevel.java
+package lombok;
+public enum AccessLevel { PUBLIC, PROTECTED, PACKAGE, PRIVATE, NONE }
 //- /lombok/Data.java
 package lombok;
 public @interface Data {}
@@ -2938,6 +2956,15 @@ public @interface Builder {}
 //- /lombok/EqualsAndHashCode.java
 package lombok;
 public @interface EqualsAndHashCode {}
+//- /lombok/Locked.java
+package lombok;
+public @interface Locked {
+    @interface Read {}
+    @interface Write {}
+}
+//- /lombok/Synchronized.java
+package lombok;
+public @interface Synchronized {}
 //- /lombok/experimental/Delegate.java
 package lombok.experimental;
 public @interface Delegate {}
@@ -2946,15 +2973,28 @@ package lombok.experimental;
 public @interface ExtensionMethod {
     Class<?>[] value();
 }
+//- /org/slf4j/Logger.java
+package org.slf4j;
+public interface Logger {
+    void info(String msg);
+}
 //- /lombok/extern/slf4j/Slf4j.java
 package lombok.extern.slf4j;
-public @interface Slf4j {}
+public @interface Slf4j {
+    lombok.AccessLevel access() default lombok.AccessLevel.PRIVATE;
+}
 //- /lombok/val.java
 package lombok;
 public @interface val {}
 //- /other/Service.java
 package other;
 public @interface Service {}
+//- /other/Log.java
+package other;
+public @interface Log {}
+//- /samepkg/ExtensionMethod.java
+package samepkg;
+public @interface ExtensionMethod {}
 //- /app/WithData.java
 package app;
 import lombok.Data;
@@ -3005,6 +3045,49 @@ class WithEquals {
         "abc".noSuch();
     }
 }
+//- /app/WithLocked.java
+package app;
+import lombok.Locked;
+class WithLocked {
+    @Locked
+    void f() {
+        missing();
+        "abc".noSuch();
+    }
+}
+//- /app/WithSlf4jAccess.java
+package app;
+import lombok.AccessLevel;
+import lombok.extern.slf4j.Slf4j;
+@Slf4j(access = AccessLevel.PROTECTED)
+class WithSlf4jAccess {
+    void f() {
+        missing();
+        "abc".noSuch();
+    }
+}
+//- /app/WithCustomLog.java
+package app;
+import lombok.RequiredArgsConstructor;
+import other.Log;
+@Log
+@RequiredArgsConstructor
+class WithCustomLog {
+    void f() {
+        missing();
+        "abc".noSuch();
+    }
+}
+//- /samepkg/WithSamePkgExtension.java
+package samepkg;
+import lombok.experimental.*;
+@ExtensionMethod
+class WithSamePkgExtension {
+    void f() {
+        missing();
+        "abc".noSuch();
+    }
+}
 //- /app/WithMethodDelegate.java
 package app;
 import lombok.experimental.Delegate;
@@ -3036,24 +3119,13 @@ class WithUnknownStar {
         "abc".noSuch();
     }
 }
-//- /app/WithVal.java
+//- /app/WithValReceiver.java
 package app;
 import lombok.val;
-class WithVal {
+class WithValReceiver {
     void f() {
         val x = "a";
-        missing();
-        "abc".noSuch();
-    }
-}
-//- /app/WithValStar.java
-package app;
-import lombok.*;
-class WithValStar {
-    void f() {
-        val x = "a";
-        missing();
-        "abc".noSuch();
+        x.noSuchVal();
     }
 }
 //- /app/WithServiceAndSlf4j.java
@@ -3065,6 +3137,7 @@ import other.Service;
 @Slf4j
 class WithServiceAndSlf4j {
     void f() {
+        log.noSuchLog();
         reportMe();
         "abc".reportQual();
     }
@@ -3078,10 +3151,30 @@ class SubOfData extends WithData {
 }
 //- /app/StaticImportBuilder.java
 package app;
+import lombok.extern.slf4j.Slf4j;
 import static app.WithBuilder.*;
+@Slf4j
 class StaticImportBuilder {
     void g() {
         missing();
+    }
+}
+//- /pkg1/PkgPrivateBase.java
+package pkg1;
+public class PkgPrivateBase {
+    void helper(int x) {}
+}
+//- /pkg2/OuterShadowedByPkgPrivate.java
+package pkg2;
+import lombok.extern.slf4j.Slf4j;
+import pkg1.PkgPrivateBase;
+@Slf4j
+class OuterShadowedByPkgPrivate {
+    void helper(String a, String b) {}
+    class Inner extends PkgPrivateBase {
+        void run() {
+            helper("a", "b");
+        }
     }
 }
 //- /app/SafeService.java
@@ -3121,13 +3214,94 @@ class CallerOfSafeService {
                     DiagnosticCode::UnresolvedMethod,
                     "reportQual"
                 ),
-                (
-                    "/app/CallerOfSafeService.java",
-                    DiagnosticCode::UnresolvedMethod,
-                    "noSuch"
-                ),
             ],
             "{errors:?}"
+        );
+    }
+
+    #[test]
+    fn lombok_config_unmodeled_keys_suppress_method_diagnostics() {
+        use base_db::salsa::Setter;
+        let mut fx = fixture(
+            r#"
+//- /org/slf4j/Logger.java
+package org.slf4j;
+public interface Logger {
+    void info(String msg);
+}
+//- /lombok/extern/slf4j/Slf4j.java
+package lombok.extern.slf4j;
+public @interface Slf4j {}
+//- /cfg_import/WithImportConfig.java
+package cfg_import;
+import lombok.extern.slf4j.Slf4j;
+@Slf4j
+class WithImportConfig {
+    void f() {
+        missing();
+        "abc".noSuch();
+    }
+}
+//- /cfg_fd/WithFieldDefaultsConfig.java
+package cfg_fd;
+import lombok.extern.slf4j.Slf4j;
+@Slf4j
+class WithFieldDefaultsConfig {
+    void f() {
+        missing();
+        "abc".noSuch();
+    }
+}
+//- /cfg_clean/CleanFile.java
+package cfg_clean;
+import lombok.extern.slf4j.Slf4j;
+@Slf4j
+class CleanFile {
+    void f() {
+        reportMe();
+    }
+}
+"#,
+        );
+        base_db::workspace(&fx.db)
+            .set_resources(&mut fx.db)
+            .to(std::sync::Arc::new(vec![
+                base_db::ResourceFile {
+                    file_id: base_db::FileId(10_000),
+                    name: "lombok.config".into(),
+                    dir: "/cfg_import".into(),
+                    module: None,
+                    text: std::sync::Arc::from("import ../shared.config\n"),
+                },
+                base_db::ResourceFile {
+                    file_id: base_db::FileId(10_001),
+                    name: "lombok.config".into(),
+                    dir: "/cfg_fd".into(),
+                    module: None,
+                    text: std::sync::Arc::from("lombok.fieldDefaults.defaultPrivate = true\n"),
+                },
+            ]));
+        let mut method_errors = Vec::new();
+        for file in &fx.files {
+            let source: &str = file.source.text(&fx.db);
+            let diags = diagnostics(&fx.db, file.source, &DiagnosticsConfig::default());
+            for d in diags {
+                if matches!(
+                    d.code,
+                    DiagnosticCode::UnresolvedMethod | DiagnosticCode::ArgumentMismatch
+                ) {
+                    let range = usize::from(d.range.start())..usize::from(d.range.end());
+                    method_errors.push((file.path.clone(), d.code, source[range].to_owned()));
+                }
+            }
+        }
+        assert_eq!(
+            method_errors,
+            [(
+                "/cfg_clean/CleanFile.java".to_owned(),
+                DiagnosticCode::UnresolvedMethod,
+                "reportMe".to_owned(),
+            )],
         );
     }
 

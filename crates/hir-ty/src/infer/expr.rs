@@ -1056,6 +1056,64 @@ impl InferCtx<'_> {
                 .is_some_and(|frame| frame.anonymous && frame.this_ty == *ty)
     }
 
+    /// 安全 Lombok 路径下，接收者表达式的类型是否完全来自源码声明，而不依赖推断或合成成员。
+    /// 仅接受：字面量、`this`、强转、类型名接收者、无限定符/菱形/类体的 `new T(...)`、
+    /// 形参、显式写出类型的局部变量，以及非 `SYNTHETIC` 的字段（且当前各层类的方法集合可靠）。
+    fn receiver_type_is_declared(&self, expr: &ast::Expr) -> bool {
+        match expr {
+            ast::Expr::Literal(_) | ast::Expr::ThisExpr(_) | ast::Expr::CastExpr(_) => true,
+            ast::Expr::NewExpr(new) => {
+                new.qualifier().is_none()
+                    && new.body().is_none()
+                    && new.ty().is_some_and(|ty| !has_diamond_type(&ty))
+            }
+            ast::Expr::NameExpr(it) => {
+                let Some(name) = it.name_ref() else {
+                    return false;
+                };
+                match self.result.resolution(name.syntax().text_range()) {
+                    Some(Resolution::Class(_)) => true,
+                    Some(Resolution::Local(local)) => self.declared_type_locals.contains(local),
+                    Some(Resolution::Field(field)) => {
+                        crate::lower::field_flags(self.db, *field)
+                            .is_some_and(|flags| !flags.contains(hir_def::Modifiers::SYNTHETIC))
+                            && self.frames.iter().all(|frame| match &frame.this_ty {
+                                Ty::Class(class, _) => self.methods_are_reliable(*class),
+                                _ => false,
+                            })
+                    }
+                    _ => false,
+                }
+            }
+            ast::Expr::FieldAccess(it) => it
+                .name_ref()
+                .and_then(|name| self.result.resolution(name.syntax().text_range()))
+                .is_some_and(|res| matches!(res, Resolution::Class(_))),
+            _ => false,
+        }
+    }
+
+    /// 当前类之外的外围类（或外层帧）里有没有同名方法。
+    /// 安全 Lombok 路径做无限定调用的实参个数检查时用来避开跨包 package-private 方法遮蔽外层方法。
+    fn enclosing_has_method(&self, name: &str) -> bool {
+        let db = self.db;
+        if self.frames.len() > 1
+            && self.frames[..self.frames.len() - 1]
+                .iter()
+                .any(|frame| !lookup_methods(db, &frame.this_ty, name).is_empty())
+        {
+            return true;
+        }
+        let mut outer = self.outer_class(self.class);
+        while let Some(class) = outer {
+            if !lookup_methods(db, &this_ty(db, class), name).is_empty() {
+                return true;
+            }
+            outer = self.outer_class(class);
+        }
+        false
+    }
+
     fn can_report_missing_member(
         &self,
         receiver: &Ty,
@@ -1065,21 +1123,22 @@ impl InferCtx<'_> {
         if receiver.contains_unknown() {
             return false;
         }
-        if self.suppress_unresolved
-            && (!method
+        if self.suppress_unresolved {
+            if !method
                 || !self.lombok_adds_no_methods
-                || !receiver_expr.is_none_or(|expr| self.type_is_certain(expr)))
-        {
-            return false;
+                || !receiver_expr.is_none_or(|expr| self.receiver_type_is_declared(expr))
+            {
+                return false;
+            }
+            return match receiver {
+                Ty::Class(class, _) => self.methods_are_reliable(*class),
+                // 数组的成员是确定的：`length`、`clone()` 和 `Object` 的方法
+                Ty::Array(_) => true,
+                _ => false,
+            };
         }
         match receiver {
-            Ty::Class(class, _) => {
-                if method {
-                    self.methods_are_reliable(*class)
-                } else {
-                    self.hierarchy_is_reliable(*class)
-                }
-            }
+            Ty::Class(class, _) => self.hierarchy_is_reliable(*class),
             // 数组的成员是确定的：`length`、`clone()` 和 `Object` 的方法
             Ty::Array(_) => true,
             _ => false,
@@ -1088,18 +1147,36 @@ impl InferCtx<'_> {
 
     /// 不带限定符的名字找不到时能否报错：所有可能提供它的地方都必须是确定的。
     fn can_report_unqualified(&self, method: bool) -> bool {
-        if self.suppress_unresolved && !(method && self.lombok_adds_no_methods) {
-            return false;
-        }
-        let reliable = |class| {
-            if method {
-                self.methods_are_reliable(class)
-            } else {
-                self.hierarchy_is_reliable(class)
+        if self.suppress_unresolved {
+            if !(method && self.lombok_adds_no_methods) {
+                return false;
             }
-        };
+            let frames_ok = self.frames.iter().all(|frame| match &frame.this_ty {
+                Ty::Class(class, _) => self.methods_are_reliable(*class),
+                _ => false,
+            });
+            if !frames_ok {
+                return false;
+            }
+            let mut outer = self.outer_class(self.class);
+            while let Some(class) = outer {
+                if !self.methods_are_reliable(class) {
+                    return false;
+                }
+                outer = self.outer_class(class);
+            }
+            return self.file_scope.static_imports().all(|import| {
+                let class_path = if import.is_on_demand {
+                    &import.segments[..]
+                } else {
+                    &import.segments[..import.segments.len().saturating_sub(1)]
+                };
+                resolve_qualified_class_from(self.db, self.scope.file, class_path)
+                    .is_some_and(|class| self.methods_are_reliable(class))
+            });
+        }
         let frames_ok = self.frames.iter().all(|frame| match &frame.this_ty {
-            Ty::Class(class, _) => reliable(*class),
+            Ty::Class(class, _) => self.hierarchy_is_reliable(*class),
             _ => false,
         });
         if !frames_ok {
@@ -1107,20 +1184,19 @@ impl InferCtx<'_> {
         }
         let mut outer = self.outer_class(self.class);
         while let Some(class) = outer {
-            if !reliable(class) {
+            if !self.hierarchy_is_reliable(class) {
                 return false;
             }
             outer = self.outer_class(class);
         }
-        // 有解析不了的 static import 时，名字可能就来自它；方法调用还要求对应类的方法集合完整
+        // 有解析不了的 static import 时，名字可能就来自它
         self.file_scope.static_imports().all(|import| {
             let class_path = if import.is_on_demand {
                 &import.segments[..]
             } else {
                 &import.segments[..import.segments.len().saturating_sub(1)]
             };
-            resolve_qualified_class_from(self.db, self.scope.file, class_path)
-                .is_some_and(|class| !method || self.methods_are_reliable(class))
+            resolve_qualified_class_from(self.db, self.scope.file, class_path).is_some()
         })
     }
 
@@ -1331,12 +1407,24 @@ impl InferCtx<'_> {
             return Ty::Unknown;
         }
 
-        let candidates_complete = match &receiver_ty {
-            Some(ty) if self.in_local_class_with_this(ty) => false,
-            Some(ty) => self.can_report_missing_member(ty, receiver_value_expr, true),
-            None => self.can_report_unqualified(true),
-        };
-        self.report_inapplicable = candidates_complete.then(|| name.clone());
+        if self.suppress_unresolved {
+            self.report_inapplicable = None;
+            let arity_check = self.lombok_adds_no_methods
+                && match &receiver_ty {
+                    Some(ty) if self.in_local_class_with_this(ty) => false,
+                    Some(ty) => self.can_report_missing_member(ty, receiver_value_expr, true),
+                    None => self.can_report_unqualified(true) && !self.enclosing_has_method(&name),
+                };
+            self.report_arity_mismatch = arity_check.then(|| name.clone());
+        } else {
+            let candidates_complete = match &receiver_ty {
+                Some(ty) if self.in_local_class_with_this(ty) => false,
+                Some(ty) => self.can_report_missing_member(ty, receiver_value_expr, true),
+                None => self.can_report_unqualified(true),
+            };
+            self.report_inapplicable = candidates_complete.then(|| name.clone());
+            self.report_arity_mismatch = None;
+        }
         let call_receiver = match (&receiver_expr, &receiver_ty) {
             (None, _) => super::CallReceiver::Implicit,
             (Some(expr), Some(ty)) if self.type_is_certain(expr) => {
@@ -1754,8 +1842,9 @@ impl InferCtx<'_> {
         expected: Option<&Ty>,
     ) -> Option<Call> {
         let db = self.db;
-        // 先取走：推断实参时里面嵌套的调用会改写这两个字段
+        // 先取走：推断实参时里面嵌套的调用会改写这些字段
         let report_inapplicable = self.report_inapplicable.take();
+        let report_arity_mismatch = self.report_arity_mismatch.take();
         let call_receiver = std::mem::take(&mut self.call_receiver);
         let arg_exprs: Vec<ast::Expr> = arg_list.args().collect();
         let args: Vec<Arg> = arg_exprs
@@ -1835,6 +1924,34 @@ impl InferCtx<'_> {
             if resolved.as_ref().is_some_and(|call| !call.applicable)
                 && self.inapplicable_is_certain(&candidates, &args, &arg_exprs, &call_receiver)
             {
+                let shown: Vec<String> = args
+                    .iter()
+                    .map(|arg| match arg {
+                        Arg::Ty(ty) => ty.display(db),
+                        Arg::Lambda { .. } => "lambda".to_owned(),
+                        Arg::MethodRef { .. } => base_db::tr!("方法引用", "method reference"),
+                    })
+                    .collect();
+                self.diagnostic(
+                    key.unwrap_or_else(|| arg_list.syntax().text_range()),
+                    InferDiagnosticKind::ArgumentMismatch {
+                        name,
+                        args: shown.join(", "),
+                    },
+                );
+            }
+        } else if let Some(name) = report_arity_mismatch {
+            // 安全 Lombok 路径：只检查参数个数，不看实参类型
+            let arity = args.len();
+            let any_accepts = candidates.iter().any(|candidate| {
+                let sig = method_sig(db, candidate.id);
+                if sig.varargs {
+                    arity + 1 >= sig.params.len()
+                } else {
+                    sig.params.len() == arity
+                }
+            });
+            if !any_accepts {
                 let shown: Vec<String> = args
                     .iter()
                     .map(|arg| match arg {
@@ -3546,6 +3663,14 @@ impl InferCtx<'_> {
             }
         }
     }
+}
+
+/// 类型语法里是否含菱形 `<>`（空的类型实参列表）。
+fn has_diamond_type(ty: &ast::Type) -> bool {
+    ty.syntax()
+        .descendants()
+        .filter_map(ast::TypeArgList::cast)
+        .any(|list| list.args().next().is_none())
 }
 
 /// 表达式的类型直接来自声明，不依赖推断：变量、字段、`this`、强制转换、显式写出类型实参
