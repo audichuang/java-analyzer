@@ -2839,6 +2839,298 @@ class Main {
         );
     }
 
+    #[test]
+    fn lombok_safe_annotations_report_unresolved_methods() {
+        let diags = check(
+            r#"
+import lombok.extern.slf4j.Slf4j;
+import lombok.RequiredArgsConstructor;
+
+@Slf4j
+@RequiredArgsConstructor
+class Main {
+    private final String s;
+    String helper(int x) { return s; }
+    void f() {
+        log.info("x");
+        helper(1);
+        undefinedFoo();
+        "abc".noSuchMethod();
+        helper(1, 2);
+        this.alsoMissing();
+    }
+}
+"#,
+        );
+        let method_diags: Vec<(DiagnosticCode, &str)> = diags
+            .iter()
+            .filter(|(code, _)| {
+                matches!(
+                    code,
+                    DiagnosticCode::UnresolvedName
+                        | DiagnosticCode::UnresolvedField
+                        | DiagnosticCode::UnresolvedMethod
+                        | DiagnosticCode::ArgumentMismatch
+                )
+            })
+            .map(|(code, text)| (*code, text.as_str()))
+            .collect();
+        assert_eq!(
+            method_diags,
+            [
+                (DiagnosticCode::UnresolvedMethod, "undefinedFoo"),
+                (DiagnosticCode::UnresolvedMethod, "noSuchMethod"),
+                (DiagnosticCode::ArgumentMismatch, "helper"),
+                (DiagnosticCode::UnresolvedMethod, "alsoMissing"),
+            ],
+            "{diags:?}"
+        );
+    }
+
+    #[test]
+    fn lombok_import_without_annotations_reports_unresolved_methods() {
+        let diags = check(
+            r#"
+import lombok.Getter;
+
+class Main {
+    void f() {
+        missing();
+    }
+}
+"#,
+        );
+        let method_diags: Vec<(DiagnosticCode, &str)> = diags
+            .iter()
+            .filter(|(code, _)| {
+                matches!(
+                    code,
+                    DiagnosticCode::UnresolvedMethod | DiagnosticCode::ArgumentMismatch
+                )
+            })
+            .map(|(code, text)| (*code, text.as_str()))
+            .collect();
+        assert_eq!(
+            method_diags,
+            [(DiagnosticCode::UnresolvedMethod, "missing")],
+            "{diags:?}"
+        );
+    }
+
+    #[test]
+    fn lombok_unsafe_annotations_suppress_method_diagnostics() {
+        let errors = errors_in_all_files(
+            r#"
+//- /lombok/Data.java
+package lombok;
+public @interface Data {}
+//- /lombok/Getter.java
+package lombok;
+public @interface Getter {}
+//- /lombok/RequiredArgsConstructor.java
+package lombok;
+public @interface RequiredArgsConstructor {
+    String staticName() default "";
+}
+//- /lombok/Builder.java
+package lombok;
+public @interface Builder {}
+//- /lombok/EqualsAndHashCode.java
+package lombok;
+public @interface EqualsAndHashCode {}
+//- /lombok/experimental/Delegate.java
+package lombok.experimental;
+public @interface Delegate {}
+//- /lombok/experimental/ExtensionMethod.java
+package lombok.experimental;
+public @interface ExtensionMethod {
+    Class<?>[] value();
+}
+//- /lombok/extern/slf4j/Slf4j.java
+package lombok.extern.slf4j;
+public @interface Slf4j {}
+//- /lombok/val.java
+package lombok;
+public @interface val {}
+//- /other/Service.java
+package other;
+public @interface Service {}
+//- /app/WithData.java
+package app;
+import lombok.Data;
+@Data
+class WithData {
+    void f() {
+        missing();
+        "abc".noSuch();
+    }
+}
+//- /app/WithFieldGetter.java
+package app;
+import lombok.Getter;
+class WithFieldGetter {
+    @Getter int x;
+    void f() {
+        missing();
+        "abc".noSuch();
+    }
+}
+//- /app/WithStaticName.java
+package app;
+import lombok.RequiredArgsConstructor;
+@RequiredArgsConstructor(staticName = "of")
+class WithStaticName {
+    void f() {
+        missing();
+        "abc".noSuch();
+    }
+}
+//- /app/WithBuilder.java
+package app;
+import lombok.Builder;
+@Builder
+class WithBuilder {
+    void f() {
+        missing();
+        "abc".noSuch();
+    }
+}
+//- /app/WithEquals.java
+package app;
+import lombok.EqualsAndHashCode;
+@EqualsAndHashCode
+class WithEquals {
+    void f() {
+        missing();
+        "abc".noSuch();
+    }
+}
+//- /app/WithMethodDelegate.java
+package app;
+import lombok.experimental.Delegate;
+class WithMethodDelegate {
+    @Delegate
+    String helper() { return ""; }
+    void f() {
+        missing();
+        "abc".noSuch();
+    }
+}
+//- /app/WithExtension.java
+package app;
+import lombok.experimental.ExtensionMethod;
+@ExtensionMethod(String.class)
+class WithExtension {
+    void f() {
+        missing();
+        "abc".noSuch();
+    }
+}
+//- /app/WithUnknownStar.java
+package app;
+import lombok.*;
+@NotYetKnown
+class WithUnknownStar {
+    void f() {
+        missing();
+        "abc".noSuch();
+    }
+}
+//- /app/WithVal.java
+package app;
+import lombok.val;
+class WithVal {
+    void f() {
+        val x = "a";
+        missing();
+        "abc".noSuch();
+    }
+}
+//- /app/WithValStar.java
+package app;
+import lombok.*;
+class WithValStar {
+    void f() {
+        val x = "a";
+        missing();
+        "abc".noSuch();
+    }
+}
+//- /app/WithServiceAndSlf4j.java
+package app;
+import lombok.*;
+import lombok.extern.slf4j.Slf4j;
+import other.Service;
+@Service
+@Slf4j
+class WithServiceAndSlf4j {
+    void f() {
+        reportMe();
+        "abc".reportQual();
+    }
+}
+//- /app/SubOfData.java
+package app;
+class SubOfData extends WithData {
+    void g() {
+        missing();
+    }
+}
+//- /app/StaticImportBuilder.java
+package app;
+import static app.WithBuilder.*;
+class StaticImportBuilder {
+    void g() {
+        missing();
+    }
+}
+//- /app/SafeService.java
+package app;
+import lombok.extern.slf4j.Slf4j;
+@Slf4j
+class SafeService {}
+//- /app/CallerOfSafeService.java
+package app;
+class CallerOfSafeService {
+    void g(SafeService svc) {
+        svc.noSuch();
+    }
+}
+"#,
+        );
+        let method_errors: Vec<(&str, DiagnosticCode, &str)> = errors
+            .iter()
+            .filter(|(_, code, _)| {
+                matches!(
+                    code,
+                    DiagnosticCode::UnresolvedMethod | DiagnosticCode::ArgumentMismatch
+                )
+            })
+            .map(|(path, code, text)| (path.as_str(), *code, text.as_str()))
+            .collect();
+        assert_eq!(
+            method_errors,
+            [
+                (
+                    "/app/WithServiceAndSlf4j.java",
+                    DiagnosticCode::UnresolvedMethod,
+                    "reportMe"
+                ),
+                (
+                    "/app/WithServiceAndSlf4j.java",
+                    DiagnosticCode::UnresolvedMethod,
+                    "reportQual"
+                ),
+                (
+                    "/app/CallerOfSafeService.java",
+                    DiagnosticCode::UnresolvedMethod,
+                    "noSuch"
+                ),
+            ],
+            "{errors:?}"
+        );
+    }
+
     /// 每个文件里错误级的诊断（提示和警告不算）。
     fn errors_in_all_files(text: &str) -> Vec<(String, DiagnosticCode, String)> {
         let fx = fixture(text);

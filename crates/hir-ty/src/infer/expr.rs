@@ -344,6 +344,28 @@ fn hierarchy_reliable(db: &dyn base_db::Db, _ws: base_db::Workspace, class: Clas
         })
 }
 
+/// 类及其所有祖先的方法集合是否完整：祖先都解析成功，且都不依赖可能凭空生成方法的 Lombok 特性。
+/// 与 [`hierarchy_reliable`] 不同：源码类只看文件里有没有会新增方法的 Lombok 注解或 `val`，
+/// 二进制类沿用注解名检查。
+#[salsa::tracked]
+fn methods_reliable(db: &dyn base_db::Db, _ws: base_db::Workspace, class: ClassId) -> bool {
+    std::iter::once(class)
+        .chain(all_supers(db, class).iter().copied())
+        .all(|c| {
+            let Some(data) = class_header(db, c) else {
+                return false;
+            };
+            let declared = data.superclass.iter().count() + data.interfaces.len();
+            if class_supertypes(db, c).len() != declared {
+                return false;
+            }
+            match class_source_file(db, c) {
+                Some(file) => !hir_def::lombok_may_add_methods(db, file),
+                None => !data.annotations.iter().any(|a| a.contains("lombok")),
+            }
+        })
+}
+
 impl InferCtx<'_> {
     pub(super) fn infer_expr(&mut self, expr: &ast::Expr, expected: Option<&Ty>) -> Ty {
         match self.infer_value(expr, expected) {
@@ -892,7 +914,7 @@ impl InferCtx<'_> {
         if self.local_type_names.contains(&name) {
             return Value::Ty(Ty::Unknown);
         }
-        if self.can_report_unqualified() {
+        if self.can_report_unqualified(false) {
             self.diagnostic(range, InferDiagnosticKind::UnresolvedName { name });
         }
         Value::Ty(Ty::Unknown)
@@ -941,7 +963,7 @@ impl InferCtx<'_> {
                     }
                     return Value::Ty(Ty::Unknown);
                 }
-                if self.can_report_missing_member(&ty) {
+                if self.can_report_missing_member(&ty, None, false) {
                     let receiver = ty.display(db);
                     self.diagnostic(
                         range,
@@ -977,7 +999,7 @@ impl InferCtx<'_> {
                         .insert(range, Resolution::Class(nested));
                     return Value::Type(nested);
                 }
-                if self.can_report_missing_member(&ty) {
+                if self.can_report_missing_member(&ty, None, false) {
                     let receiver = ty.display(db);
                     self.diagnostic(
                         range,
@@ -1019,6 +1041,11 @@ impl InferCtx<'_> {
         hierarchy_reliable(self.db, base_db::workspace(self.db), class)
     }
 
+    /// 类及其所有祖先的方法集合是否完整（只看可能新增方法的 Lombok 用法）。
+    pub(super) fn methods_are_reliable(&self, class: ClassId) -> bool {
+        methods_reliable(self.db, base_db::workspace(self.db), class)
+    }
+
     /// 当前在匿名类 / 局部类的类体里，并且 `ty` 就是这一层 `this` 的类型。
     /// 这种类自己声明的成员不在父类型上，按类型查不到是正常的。
     fn in_local_class_with_this(&self, ty: &Ty) -> bool {
@@ -1029,12 +1056,30 @@ impl InferCtx<'_> {
                 .is_some_and(|frame| frame.anonymous && frame.this_ty == *ty)
     }
 
-    fn can_report_missing_member(&self, receiver: &Ty) -> bool {
-        if self.suppress_unresolved || receiver.contains_unknown() {
+    fn can_report_missing_member(
+        &self,
+        receiver: &Ty,
+        receiver_expr: Option<&ast::Expr>,
+        method: bool,
+    ) -> bool {
+        if receiver.contains_unknown() {
+            return false;
+        }
+        if self.suppress_unresolved
+            && (!method
+                || !self.lombok_adds_no_methods
+                || !receiver_expr.is_none_or(|expr| self.type_is_certain(expr)))
+        {
             return false;
         }
         match receiver {
-            Ty::Class(class, _) => self.hierarchy_is_reliable(*class),
+            Ty::Class(class, _) => {
+                if method {
+                    self.methods_are_reliable(*class)
+                } else {
+                    self.hierarchy_is_reliable(*class)
+                }
+            }
             // 数组的成员是确定的：`length`、`clone()` 和 `Object` 的方法
             Ty::Array(_) => true,
             _ => false,
@@ -1042,12 +1087,19 @@ impl InferCtx<'_> {
     }
 
     /// 不带限定符的名字找不到时能否报错：所有可能提供它的地方都必须是确定的。
-    fn can_report_unqualified(&self) -> bool {
-        if self.suppress_unresolved {
+    fn can_report_unqualified(&self, method: bool) -> bool {
+        if self.suppress_unresolved && !(method && self.lombok_adds_no_methods) {
             return false;
         }
+        let reliable = |class| {
+            if method {
+                self.methods_are_reliable(class)
+            } else {
+                self.hierarchy_is_reliable(class)
+            }
+        };
         let frames_ok = self.frames.iter().all(|frame| match &frame.this_ty {
-            Ty::Class(class, _) => self.hierarchy_is_reliable(*class),
+            Ty::Class(class, _) => reliable(*class),
             _ => false,
         });
         if !frames_ok {
@@ -1055,19 +1107,20 @@ impl InferCtx<'_> {
         }
         let mut outer = self.outer_class(self.class);
         while let Some(class) = outer {
-            if !self.hierarchy_is_reliable(class) {
+            if !reliable(class) {
                 return false;
             }
             outer = self.outer_class(class);
         }
-        // 有解析不了的 static import 时，名字可能就来自它
+        // 有解析不了的 static import 时，名字可能就来自它；方法调用还要求对应类的方法集合完整
         self.file_scope.static_imports().all(|import| {
             let class_path = if import.is_on_demand {
                 &import.segments[..]
             } else {
                 &import.segments[..import.segments.len().saturating_sub(1)]
             };
-            resolve_qualified_class_from(self.db, self.scope.file, class_path).is_some()
+            resolve_qualified_class_from(self.db, self.scope.file, class_path)
+                .is_some_and(|class| !method || self.methods_are_reliable(class))
         })
     }
 
@@ -1200,6 +1253,11 @@ impl InferCtx<'_> {
             .map(|list| list.args().map(|t| self.lower_ty(&t)).collect())
             .unwrap_or_default();
 
+        let receiver_value_expr = match &receiver {
+            Some(Value::Ty(_)) => receiver_expr.as_ref(),
+            _ => None,
+        };
+
         // (候选, 用于诊断的接收者类型)
         let (candidates, receiver_ty) = match receiver {
             Some(Value::Ty(ty)) => (lookup_methods(db, &ty, &name), Some(ty)),
@@ -1260,8 +1318,8 @@ impl InferCtx<'_> {
             self.infer_args_untargeted(&args);
             let can_report = match &receiver_ty {
                 Some(ty) if self.in_local_class_with_this(ty) => false,
-                Some(ty) => self.can_report_missing_member(ty),
-                None => self.can_report_unqualified(),
+                Some(ty) => self.can_report_missing_member(ty, receiver_value_expr, true),
+                None => self.can_report_unqualified(true),
             };
             if can_report {
                 let receiver = receiver_ty.map(|ty| ty.display(db));
@@ -1275,8 +1333,8 @@ impl InferCtx<'_> {
 
         let candidates_complete = match &receiver_ty {
             Some(ty) if self.in_local_class_with_this(ty) => false,
-            Some(ty) => self.can_report_missing_member(ty),
-            None => self.can_report_unqualified(),
+            Some(ty) => self.can_report_missing_member(ty, receiver_value_expr, true),
+            None => self.can_report_unqualified(true),
         };
         self.report_inapplicable = candidates_complete.then(|| name.clone());
         let call_receiver = match (&receiver_expr, &receiver_ty) {

@@ -49,6 +49,31 @@ fn has_qualified(annotations: &[SmolStr], name: &str) -> bool {
     })
 }
 
+/// 按 Lombok 文档，该注解不会给类增加新方法（构造器除外，但 `staticName` 会加静态工厂方法）。
+/// `name` 是 `lombok/` 之后的二进制名（例如 `extern/slf4j/Slf4j`、`experimental/FieldDefaults`、`ToString$Include`）。
+pub(crate) fn adds_no_methods(name: &str, has_static_name: bool) -> bool {
+    let rest = if let Some(rest) = name.strip_prefix("experimental/") {
+        rest
+    } else if let Some(rest) = name.strip_prefix("extern/") {
+        let Some((_, tail)) = rest.split_once('/') else {
+            return false;
+        };
+        tail
+    } else {
+        name
+    };
+    let normalized = rest.replace('$', ".");
+    match normalized.as_str() {
+        "Slf4j" | "XSlf4j" | "Log4j2" | "Log4j" | "Log" | "CommonsLog" | "JBossLog" | "Flogger"
+        | "ToString" | "ToString.Include" | "ToString.Exclude" | "NonNull" | "Cleanup"
+        | "SneakyThrows" | "Synchronized" | "Locked" | "Locked.Read" | "Locked.Write"
+        | "Generated" | "Accessors" | "FieldDefaults" | "NonFinal" | "PackagePrivate"
+        | "StandardException" => true,
+        "NoArgsConstructor" | "RequiredArgsConstructor" | "AllArgsConstructor" => !has_static_name,
+        _ => false,
+    }
+}
+
 /// 会解读参数的 Lombok 注解（简单名）。
 const WITH_OPTIONS: &[&str] = &[
     "Getter",

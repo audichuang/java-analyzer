@@ -20,6 +20,7 @@ use std::{
 
 use base_db::{Db, SourceFile};
 use smol_str::SmolStr;
+use syntax::ast::{self, AstNode};
 
 use crate::{
     data::{
@@ -371,6 +372,111 @@ impl std::fmt::Debug for FileScope {
 #[salsa::tracked]
 pub fn file_scope(db: &dyn Db, file: SourceFile) -> FileScope {
     FileScope(item_tree(db, file))
+}
+
+/// 把 `lombok/` 之后的路径拆成包段（小写开头）与类型段，类型段用 `$` 连接。
+fn derived_lombok_name(segments: &[SmolStr]) -> String {
+    let pkg_end = segments
+        .iter()
+        .take_while(|s| s.chars().next().is_some_and(char::is_lowercase))
+        .count();
+    let mut out = segments[..pkg_end].join("/");
+    if pkg_end < segments.len() {
+        if !out.is_empty() {
+            out.push('/');
+        }
+        out.push_str(&segments[pkg_end..].join("$"));
+    }
+    out
+}
+
+/// 文件里是否使用了可能凭空生成方法的 Lombok 特性（注解或 `val`）。
+/// 只 import 而不使用，或只用 `@Slf4j`、`@RequiredArgsConstructor`（不带 `staticName`）等
+/// 不生成方法的注解时返回 `false`。
+#[salsa::tracked]
+pub fn lombok_may_add_methods(db: &dyn Db, file: SourceFile) -> bool {
+    let scope = file_scope(db, file);
+    let text = file.text(db);
+    if !scope.imports_lombok() && !text.contains("lombok") {
+        return false;
+    }
+    let imports_val = scope.imports().iter().any(|i| {
+        !i.is_static
+            && !i.is_on_demand
+            && i.segments.len() == 2
+            && i.segments[0] == "lombok"
+            && i.segments[1] == "val"
+    });
+    let has_lombok_root_star = scope.imports().iter().any(|i| {
+        !i.is_static && i.is_on_demand && i.segments.len() == 1 && i.segments[0] == "lombok"
+    });
+    if imports_val
+        || (has_lombok_root_star && text.contains("val "))
+        || text.contains("lombok.val ")
+    {
+        return true;
+    }
+
+    let has_lombok_on_demand = scope
+        .imports()
+        .iter()
+        .any(|i| i.is_on_demand && i.segments.first().is_some_and(|s| s == "lombok"));
+    let type_scope = crate::resolver::TypeScope::file(file);
+    let parse = base_db::parse(db, file);
+    for annotation in parse
+        .tree()
+        .syntax()
+        .descendants()
+        .filter_map(ast::Annotation::cast)
+    {
+        let Some(name_node) = annotation.name() else {
+            continue;
+        };
+        let segments = name_node.segments();
+        if segments.is_empty() || (segments.len() == 1 && segments[0] == "__") {
+            continue;
+        }
+        let lombok_name = match crate::resolver::resolve_type_path(db, &type_scope, &segments) {
+            Some(crate::resolver::TypeNs::Class(class)) => {
+                let binary = class.binary_name(db);
+                let Some(rest) = binary.strip_prefix("lombok/") else {
+                    continue;
+                };
+                rest.to_owned()
+            }
+            Some(crate::resolver::TypeNs::TypeParam(_)) => continue,
+            None => {
+                let derived_segments: Vec<SmolStr> = if segments[0] == "lombok" {
+                    segments[1..].to_vec()
+                } else if let Some(import) = scope.imports().iter().find(|i| {
+                    !i.is_on_demand && i.segments.last().is_some_and(|last| last == &segments[0])
+                }) {
+                    if import.segments.first().is_some_and(|s| s == "lombok") {
+                        import.segments[1..]
+                            .iter()
+                            .chain(segments[1..].iter())
+                            .cloned()
+                            .collect()
+                    } else {
+                        continue;
+                    }
+                } else if has_lombok_on_demand {
+                    segments
+                } else {
+                    continue;
+                };
+                derived_lombok_name(&derived_segments)
+            }
+        };
+        let has_static_name = annotation.arg_list().is_some_and(|list| {
+            list.args()
+                .any(|arg| arg.name_ref().is_some_and(|n| n.text() == "staticName"))
+        });
+        if !crate::lombok::adds_no_methods(&lombok_name, has_static_name) {
+            return true;
+        }
+    }
+    false
 }
 
 /// 文件里各个类（含局部类、匿名类）的声明下标和二进制名，按声明下标排序。

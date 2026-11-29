@@ -539,6 +539,8 @@ pub(crate) struct InferCtx<'a> {
     yield_tys: Vec<Vec<Ty>>,
     /// 是否抑制"无法解析"类诊断（没有 JDK、文件用了 Lombok 等会凭空生成成员的工具）
     suppress_unresolved: bool,
+    /// `suppress_unresolved` 仅因文件 import 了 Lombok 而启用，但文件里的 Lombok 用法不会新增方法
+    lombok_adds_no_methods: bool,
     /// 体里声明的局部类 / 记录 / 接口 / 枚举的名字
     local_type_names: FxHashSet<Name>,
     /// `instanceof` 模式变量的作用域
@@ -585,6 +587,8 @@ impl<'a> InferCtx<'a> {
         let no_jdk = Ty::object(db).is_unknown();
         let file_scope = file_scope(db, source.file);
         let generated_members = file_scope.imports_lombok();
+        let lombok_adds_no_methods =
+            !no_jdk && generated_members && !hir_def::lombok_may_add_methods(db, source.file);
         InferCtx {
             db,
             source,
@@ -603,6 +607,7 @@ impl<'a> InferCtx<'a> {
             ret_expected: Vec::new(),
             yield_tys: Vec::new(),
             suppress_unresolved: no_jdk || generated_members,
+            lombok_adds_no_methods,
             local_type_names: FxHashSet::default(),
             pattern_scopes: pattern_scope::PatternScopes::default(),
             uncertain_locals: FxHashSet::default(),
