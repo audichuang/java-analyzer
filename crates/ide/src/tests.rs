@@ -41,6 +41,28 @@ class Main {
     assert!(slice(&fx, &nav.file, nav.full_range).starts_with("int next()"));
 }
 
+/// 父类型靠推断得来的匿名类（限定的 `outer.new Inner() { ... }`）自己声明的方法，通过 `var` 变量调用。
+#[test]
+fn goto_definition_of_inferred_super_anonymous_method() {
+    let fx = fixture(
+        r#"
+class Main {
+    class Inner { String foo(Object o) { return ""; } }
+    void f(Main outer) {
+        var v = outer.new Inner() { int extra(int i) { return i; } };
+        v.ex$0tra(1);
+    }
+}
+"#,
+    );
+    let result = navigation::goto_definition(&fx.db, position(&fx)).unwrap();
+    assert_eq!(result.info.len(), 1);
+    let nav = &result.info[0];
+    assert_eq!(nav.kind, SymbolKind::Method);
+    assert_eq!(slice(&fx, &nav.file, nav.focus_range), "extra");
+    assert!(slice(&fx, &nav.file, nav.full_range).starts_with("int extra(int i)"));
+}
+
 #[test]
 fn goto_definition_across_files() {
     let fx = fixture(

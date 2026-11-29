@@ -504,6 +504,9 @@ impl Ctx<'_> {
                 if let Some(superclass) = anonymous_superclass(&node, outer) {
                     walk.skip_subtree();
                     self.lower_anonymous(&node, superclass, outer, owner);
+                } else {
+                    // 不跳过子树：类体里的局部类型照旧归外层类
+                    self.lower_inferred_anonymous(&node, outer, owner);
                 }
                 continue;
             }
@@ -594,6 +597,96 @@ impl Ctx<'_> {
         self.classes[slot] = Some(data);
     }
 
+    /// 父类型要靠推断才知道的匿名类（限定的 `outer.new Inner() { ... }`、菱形）：只登记它自己
+    /// 声明的字段和方法的签名，供类体外面通过它的值访问这些成员时查找（JLS §15.9.5）。
+    /// 类体本身照旧由外层就地处理：里面的局部类型仍归外层类，成员在推断时按局部符号处理。
+    fn lower_inferred_anonymous(&mut self, body: &SyntaxNode, outer: &str, owner: Option<u32>) {
+        if !body
+            .parent()
+            .is_some_and(|p| p.kind() == SyntaxKind::NEW_EXPR)
+        {
+            return;
+        }
+        let Some(class_body) = ast::ClassBody::cast(body.clone()) else {
+            return;
+        };
+        let count = self
+            .anonymous_counts
+            .entry(SmolStr::new(outer))
+            .or_insert(0);
+        *count += 1;
+        let binary_name: SmolStr = format!("{outer}${count}").into();
+        let decl_idx = self.alloc_decl(body);
+        self.local_classes.push(LocalClass {
+            name: Name::default(),
+            binary_name: binary_name.clone(),
+            outer: SmolStr::new(outer),
+            owner,
+            decl: decl_idx,
+        });
+        let mut data = ClassData {
+            name: Name::default(),
+            binary_name,
+            kind: ClassKind::Class,
+            flags: Modifiers(
+                Modifiers::LOCAL_CLASS | Modifiers::ANONYMOUS | Modifiers::INFERRED_SUPER,
+            ),
+            type_params: Vec::new(),
+            // 父类型在签名层解析不出来：凡是只看这个类本身的判断都按"层次结构不可靠"从宽
+            superclass: Some(TypeRef::Error),
+            interfaces: Vec::new(),
+            permits: Vec::new(),
+            fields: Vec::new(),
+            methods: Vec::new(),
+            nested: Vec::new(),
+            outer: Some(SmolStr::new(outer)),
+            annotations: Vec::new(),
+            targets: None,
+            decl: Some(decl_idx),
+            is_source: true,
+        };
+        // 类体里声明的成员类型没有登记：签名里提到它们的名字时，按外层作用域解析会找到别的
+        // 同名类型（JLS §6.4.1），这样的类型一律记成解析不了
+        let member_types: Vec<Name> = body
+            .children()
+            .filter_map(ast::TypeDecl::cast)
+            .filter_map(|decl| decl.name())
+            .map(|name| name.text())
+            .collect();
+        let scrub = |ty: &mut TypeRef| {
+            let mut hidden = false;
+            ty.for_each_path_head(&mut |head| hidden |= member_types.contains(head));
+            if hidden {
+                *ty = TypeRef::Error;
+            }
+        };
+        let mut lombok = crate::lombok::LombokInput::default();
+        for member in class_body.members() {
+            match member {
+                ast::Member::FieldDecl(field) => {
+                    let first = data.fields.len();
+                    self.lower_field(&field, false, &mut data, &mut lombok);
+                    data.fields[first..]
+                        .iter_mut()
+                        .for_each(|f| scrub(&mut f.ty));
+                }
+                ast::Member::MethodDecl(method) => {
+                    let idx = self.alloc_decl(method.syntax());
+                    let mut method = lower_method(&method, ClassKind::Class, idx);
+                    scrub(&mut method.ret);
+                    method.params.iter_mut().for_each(|p| scrub(&mut p.ty));
+                    method.throws.iter_mut().for_each(&scrub);
+                    for param in &mut method.type_params {
+                        param.bounds.iter_mut().for_each(&scrub);
+                    }
+                    data.methods.push(method);
+                }
+                _ => {}
+            }
+        }
+        self.classes.push(Some(data));
+    }
+
     fn lower_nested(&mut self, decl: ast::TypeDecl, outer: &Outer<'_>, data: &mut ClassData) {
         if let Some(name) = self.lower_type_decl(&decl, Some(outer)) {
             data.nested.push(name);
@@ -645,7 +738,7 @@ impl Ctx<'_> {
 
 /// 匿名类的类体（`new T(..) { ... }`、枚举常量的类体）的父类型。枚举常量的类体在
 /// `enum_binary_name` 的类里。限定的 `outer.new Inner() { ... }` 和菱形 `new T<>() { ... }`
-/// 的父类型要靠推断才知道，不登记成类（它们的成员在体里按局部符号处理）。
+/// 的父类型要靠推断才知道，这里给不出来（见 `lower_inferred_anonymous`）。
 fn anonymous_superclass(body: &SyntaxNode, enum_binary_name: &str) -> Option<TypeRef> {
     let parent = body.parent()?;
     match parent.kind() {
@@ -1235,11 +1328,13 @@ mod tests {
             .iter()
             .map(|c| c.binary_name.as_str())
             .collect();
-        // 菱形的匿名类不登记
+        // 菱形的匿名类也登记，但只带它自己声明的成员，父类型留给推断
         assert_eq!(
             names,
-            ["A", "A$1", "A$2", "A$2$1L", "A$2$1", "A$E", "A$E$1"]
+            ["A", "A$1", "A$2", "A$2$1L", "A$2$1", "A$3", "A$E", "A$E$1"]
         );
+        assert!(tree.classes[5].flags.contains(Modifiers::INFERRED_SUPER));
+        assert_eq!(tree.classes[5].superclass, Some(TypeRef::Error));
         let anon = &tree.classes[1];
         assert!(anon
             .flags
@@ -1252,7 +1347,7 @@ mod tests {
             matches!(&tree.classes[2].superclass, Some(TypeRef::Path(p)) if p[0].name == "Runnable")
         );
         // 枚举常量的类体继承枚举本身
-        assert_eq!(tree.classes[6].superclass, Some(TypeRef::class("A$E")));
+        assert_eq!(tree.classes[7].superclass, Some(TypeRef::class("A$E")));
         // 匿名类里方法体中的局部类属于匿名类的那个方法
         let local = tree
             .local_classes

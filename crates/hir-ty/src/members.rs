@@ -59,6 +59,47 @@ pub fn lookup_field(db: &dyn Db, receiver: &Ty, name: &str) -> Option<FieldCandi
     None
 }
 
+/// 在"父类型靠推断得来的匿名类"的实例（`anonymous` 是 `匿名类 & 父类型`）上找名为 `name` 的字段
+/// （`field`）或方法时用来查找的类型。类体没有声明这个名字的成员时是 `None`：照表达式本来的类型找。
+///
+/// 匿名类自己的成员的签名是按外层作用域解析的；类体里还看得见从父类型继承来的成员类型，
+/// 它们遮蔽外层的同名类型（JLS §6.4.1、§8.5）。签名里用到这样的名字时解析结果不可信，按未知处理。
+pub fn anonymous_member_receiver(
+    db: &dyn Db,
+    anonymous: &Ty,
+    name: &str,
+    field: bool,
+) -> Option<Ty> {
+    let Ty::Intersection(parts) = anonymous else {
+        return None;
+    };
+    let [Ty::Class(class, _), Ty::Class(sup, _)] = &parts[..] else {
+        return None;
+    };
+    let data = class_data(db, *class)?;
+    let types: Vec<&hir_def::TypeRef> = if field {
+        let fields = data.fields.iter().filter(|f| f.name == name);
+        fields.map(|f| &f.ty).collect()
+    } else {
+        let methods = data.methods.iter().filter(|m| m.name == name);
+        methods.flat_map(|m| m.signature_types()).collect()
+    };
+    if types.is_empty() {
+        return None;
+    }
+    let mut shadowed = false;
+    for type_ref in types {
+        type_ref.for_each_path_head(&mut |head| {
+            shadowed |= hir_def::member_type(db, *sup, head).is_some();
+        });
+    }
+    Some(if shadowed {
+        Ty::Unknown
+    } else {
+        anonymous.clone()
+    })
+}
+
 /// 接收者类型上名为 `name` 的全部方法（含继承来的重载）。被子类覆写的版本不重复出现。
 pub fn lookup_methods(db: &dyn Db, receiver: &Ty, name: &str) -> Vec<MethodCandidate> {
     let mut res: Vec<MethodCandidate> = Vec::new();

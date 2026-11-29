@@ -255,6 +255,9 @@ pub(crate) struct BodyInference {
     local_decls: FxHashMap<TextRange, LocalId>,
     /// 实参列表（`ARG_LIST`）范围 → 调用信息
     calls: FxHashMap<TextRange, CallInfo>,
+    /// 用父类型靠推断得来的匿名类（限定的 `outer.new Inner() { ... }`、菱形）初始化的 `var`：
+    /// 变量 → `匿名类 & 父类型`。变量自己的类型不变，只在通过它访问类体声明的成员时用
+    anonymous_locals: FxHashMap<LocalId, Ty>,
     diagnostics: Vec<InferDiagnostic>,
 }
 
@@ -334,6 +337,12 @@ impl InferenceResult {
             .local_decls
             .get(&self.relative(name_range)?)
             .copied()
+    }
+
+    /// 局部变量是用"父类型靠推断得来的匿名类"的实例初始化的 `var` 时，查它的成员用的
+    /// `匿名类 & 父类型`（见 [`crate::anonymous_member_receiver`]）。
+    pub fn anonymous_local(&self, id: LocalId) -> Option<&Ty> {
+        self.data.anonymous_locals.get(&id)
     }
 
     pub fn call_info(&self, arg_list_range: TextRange) -> Option<&CallInfo> {
@@ -1430,8 +1439,8 @@ impl<'a> InferCtx<'a> {
                 let actual = self.infer_expr(&init, expected);
                 if is_var {
                     init_certain = self.type_is_certain(&init);
-                    // `var x = new T() { ... }`：变量的类型是匿名类本身；没有登记成类的匿名类
-                    // 表示不出来，按未知处理，避免把 `x.ownMember` 报成找不到
+                    // `var x = new T() { ... }`：变量的类型是匿名类本身；父类型靠推断得来的匿名类
+                    // 表示不出来，按未知处理（它自己声明的成员另由 `anonymous_locals` 补上）
                     let anonymous = match &init {
                         ast::Expr::NewExpr(new) => new.body().map(|body| self.class_of_body(&body)),
                         _ => None,
@@ -1468,6 +1477,9 @@ impl<'a> InferCtx<'a> {
                 let id = self.declare(&name, ty, kind);
                 if is_var && !init_certain {
                     self.uncertain_locals.insert(id);
+                }
+                if is_var {
+                    self.note_anonymous_local(id, declarator.initializer());
                 }
             }
         }
@@ -1750,6 +1762,7 @@ impl<'a> InferCtx<'a> {
                 let id = self.declare(&name, ty, LocalKind::Resource);
                 if is_var {
                     self.uncertain_locals.insert(id);
+                    self.note_anonymous_local(id, declarator.initializer());
                 }
             }
         } else if let Some(expr) = resource.expr() {
@@ -1897,14 +1910,22 @@ impl<'a> InferCtx<'a> {
         Some(hir_def::class_in_file(self.db, file, &binary_name))
     }
 
-    /// 类体所属的类：类型声明的类体，或者登记成类的匿名类的类体。
+    /// 类体所属的类：类型声明的类体，或者登记成类的匿名类的类体。父类型要靠推断的匿名类
+    /// （[`Self::has_inferred_super`]）不算：它的类体仍按"没有登记成类"的办法就地推断。
     pub(crate) fn class_of_body(&self, body: &ast::ClassBody) -> Option<ClassId> {
         let parent = body.syntax().parent()?;
         if ast::TypeDecl::can_cast(parent.kind()) {
             self.declared_class(&parent)
         } else {
             self.declared_class(body.syntax())
+                .filter(|class| !self.has_inferred_super(*class))
         }
+    }
+
+    /// 父类型要靠推断才知道的匿名类（限定的 `outer.new Inner() { ... }`、菱形）。
+    pub(crate) fn has_inferred_super(&self, class: ClassId) -> bool {
+        hir_def::class_header(self.db, class)
+            .is_some_and(|data| data.flags.contains(hir_def::Modifiers::INFERRED_SUPER))
     }
 
     /// 局部类 / 匿名类里声明的方法或构造器。

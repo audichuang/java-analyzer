@@ -185,8 +185,8 @@ impl<'db> Semantics<'db> {
         Some(hir_def::class_in_file(self.db, file, &binary_name))
     }
 
-    /// 匿名类（`new T() { ... }`、枚举常量的类体）的类体对应的类。菱形等没有登记成类的
-    /// 匿名类返回 `None`。
+    /// 匿名类（`new T() { ... }`、枚举常量的类体）的类体对应的类。菱形等父类型要靠推断的
+    /// 匿名类（只登记了自己声明的成员，见 `Modifiers::INFERRED_SUPER`）返回 `None`。
     pub fn anonymous_class_of_body(&self, file: SourceFile, body: &SyntaxNode) -> Option<ClassId> {
         if body.kind() != SyntaxKind::CLASS_BODY
             || !body.parent().is_some_and(|p| {
@@ -195,7 +195,10 @@ impl<'db> Semantics<'db> {
         {
             return None;
         }
-        self.class_of_decl_node(file, body)
+        self.class_of_decl_node(file, body).filter(|class| {
+            !hir_def::class_header(self.db, *class)
+                .is_some_and(|data| data.flags.contains(hir_def::Modifiers::INFERRED_SUPER))
+        })
     }
 
     /// 类体（`CLASS_BODY`）所属的局部类或匿名类。

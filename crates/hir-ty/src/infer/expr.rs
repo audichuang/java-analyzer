@@ -10,16 +10,16 @@ use syntax::{
     SyntaxKind, SyntaxNode, TextRange,
 };
 
-use super::{CallInfo, InferCtx, InferDiagnosticKind, LocalKind, Resolution};
+use super::{CallInfo, InferCtx, InferDiagnosticKind, LocalId, LocalKind, Resolution};
 use crate::{
     lower::{class_supertypes, method_sig, this_ty},
     members::{
-        constructors, functional_method, lookup_field, lookup_methods, FieldCandidate,
-        MethodCandidate,
+        anonymous_member_receiver, constructors, functional_method, lookup_field, lookup_methods,
+        FieldCandidate, MethodCandidate,
     },
     method_resolution::{certainly_violates_bounds, mentions_type_param, resolve_call, Arg, Call},
     subtype::{binary_numeric_promotion, is_subtype},
-    ty::{is_anonymous, Subst, Ty},
+    ty::{inferred_anonymous_super, is_anonymous, Subst, Ty},
 };
 
 /// 表达式位置上的一个名字可能是值，也可能只是类型名或包名（作为限定符）。
@@ -404,12 +404,18 @@ impl InferCtx<'_> {
                 self.infer_expr(&e, expected)
             }),
             ast::Expr::FieldAccess(it) => {
-                let Some(receiver) = it.receiver() else {
+                let Some(receiver_expr) = it.receiver() else {
                     return Value::Ty(Ty::Unknown);
                 };
-                let receiver = self.infer_value(&receiver, None);
+                let receiver = self.infer_value(&receiver_expr, None);
                 let Some(name_ref) = it.name_ref() else {
                     return Value::Ty(Ty::Unknown);
+                };
+                let receiver = match receiver {
+                    Value::Ty(ty) => {
+                        Value::Ty(self.member_lookup_ty(&receiver_expr, ty, &name_ref.text(), true))
+                    }
+                    other => other,
                 };
                 return self.resolve_member(receiver, &name_ref);
             }
@@ -663,34 +669,25 @@ impl InferCtx<'_> {
     // 它的栈帧要尽量小
 
     /// `new T(..) { ... }` 的类型。值只经过括号、条件表达式的分支、switch 表达式的分支结果，
-    /// 最后用作接收者或 `var` 的初始值时，已登记的匿名类按匿名类本身处理（javac 也这样）；
+    /// 最后用作接收者或 `var` 的初始值时，登记成类的匿名类按匿名类本身处理（javac 也这样）；
     /// 别处仍按父类型 `result`，避免泛型推断把匿名类型传播出去。
-    /// 没有登记成类的匿名类（限定的 `outer.new Inner() { ... }`、菱形）只有在同时满足两个条件时
-    /// 才按未知处理，否则返回父类型 `result`：
-    /// 1. 沿路经过的每个条件表达式与 switch 表达式中，其余所有结果表达式都是 null 类型；
-    /// 2. 消费点可能选中类体自己声明的成员：字段访问看同名字段，方法调用看同名且形参个数能对上的方法，
-    ///    `var` 初始值要求类体至少声明了一个字段或方法。
+    ///
+    /// 父类型靠推断得来的匿名类（限定的 `outer.new Inner() { ... }`、菱形）一律按父类型，
+    /// 它自己声明的成员在访问处补上（见 [`Self::anonymous_value`]）。
     #[inline(never)]
     fn anonymous_new_ty(&self, it: &ast::NewExpr, body: &ast::ClassBody, result: Ty) -> Ty {
+        let Some(class) = self.class_of_body(body) else {
+            return result;
+        };
         let mut outer = it.syntax().clone();
-        let mut sole = true;
         while let Some(parent) = outer.parent() {
             outer = match parent.kind() {
                 SyntaxKind::PAREN_EXPR => parent,
-                SyntaxKind::CONDITIONAL_EXPR => {
-                    let Some(cond) = ast::ConditionalExpr::cast(parent.clone()) else {
-                        break;
-                    };
-                    let other = if cond.then_expr().is_some_and(|e| e.syntax() == &outer) {
-                        cond.else_expr()
-                    } else if cond.else_expr().is_some_and(|e| e.syntax() == &outer) {
-                        cond.then_expr()
-                    } else {
-                        break;
-                    };
-                    if sole {
-                        sole = other.is_some_and(|e| is_null_typed(&e));
-                    }
+                SyntaxKind::CONDITIONAL_EXPR
+                    if ast::ConditionalExpr::cast(parent.clone())
+                        .and_then(|c| c.condition())
+                        .is_none_or(|c| c.syntax() != &outer) =>
+                {
                     parent
                 }
                 // `case X -> expr;` 和 `yield expr;`：值是所在 switch 表达式的结果
@@ -698,48 +695,97 @@ impl InferCtx<'_> {
                     let Some(switch) = result_switch(&parent) else {
                         break;
                     };
-                    if sole {
-                        sole = switch_result_stmts(&switch)
-                            .filter(|stmt| stmt != &parent)
-                            .all(|stmt| result_stmt_expr(&stmt).is_some_and(|e| is_null_typed(&e)));
-                    }
                     switch
                 }
                 _ => break,
             };
         }
-        let target = outer.parent().and_then(|p| match p.kind() {
-            SyntaxKind::FIELD_ACCESS => {
-                let access = ast::FieldAccess::cast(p)?;
-                (access.receiver()?.syntax() == &outer)
-                    .then(|| access.name_ref().map(AnonUse::Field))?
+        let keeps_anonymous = outer.parent().is_some_and(|p| match p.kind() {
+            SyntaxKind::FIELD_ACCESS | SyntaxKind::METHOD_CALL => {
+                p.first_child().is_some_and(|first| first == outer)
             }
-            SyntaxKind::METHOD_CALL => {
-                let call = ast::MethodCall::cast(p)?;
-                if call.receiver()?.syntax() != &outer {
-                    return None;
-                }
-                let name = call.name_ref()?;
-                let arg_count = call.arg_list().map_or(0, |a| a.args().count());
-                Some(AnonUse::Method(name, arg_count))
-            }
-            SyntaxKind::VARIABLE_DECLARATOR => {
-                let is_var = p
-                    .parent()
-                    .and_then(|decl| match decl.kind() {
-                        SyntaxKind::LOCAL_VAR_DECL => ast::LocalVarDecl::cast(decl)?.ty(),
-                        SyntaxKind::RESOURCE => ast::Resource::cast(decl)?.ty(),
-                        _ => None,
-                    })
-                    .is_some_and(|t| self.is_inferred_local_type(&t));
-                is_var.then_some(AnonUse::VarInit)
-            }
-            _ => None,
+            SyntaxKind::VARIABLE_DECLARATOR => p
+                .parent()
+                .and_then(|decl| match decl.kind() {
+                    SyntaxKind::LOCAL_VAR_DECL => ast::LocalVarDecl::cast(decl)?.ty(),
+                    SyntaxKind::RESOURCE => ast::Resource::cast(decl)?.ty(),
+                    _ => None,
+                })
+                .is_some_and(|t| self.is_inferred_local_type(&t)),
+            _ => false,
         });
-        match (self.class_of_body(body), target) {
-            (Some(class), Some(_)) => this_ty(self.db, class),
-            (None, Some(ref target)) if sole && body_matches_use(body, target) => Ty::Unknown,
-            _ => result,
+        if keeps_anonymous {
+            this_ty(self.db, class)
+        } else {
+            result
+        }
+    }
+
+    /// `expr` 的值是不是某个"父类型靠推断得来的匿名类"的实例（JLS §15.9.5）：是的话返回
+    /// `匿名类 & 父类型`，成员查找先看匿名类自己声明的，再看父类型的。
+    ///
+    /// 匿名类没有名字，值的类型要保持是它，只能一路经过括号、`var` 变量，以及其余结果都是
+    /// null 类型的条件表达式（§15.25.3）和 switch 表达式（§15.28.1）：别的结果一掺进来，
+    /// 类型就是它们的 lub，也就是父类型那一侧的类型了。
+    #[inline(never)]
+    pub(crate) fn anonymous_value(&self, expr: &ast::Expr) -> Option<Ty> {
+        match expr {
+            ast::Expr::ParenExpr(it) => self.anonymous_value(&it.expr()?),
+            ast::Expr::NewExpr(it) => {
+                let class = self
+                    .declared_class(it.body()?.syntax())
+                    .filter(|class| self.has_inferred_super(*class))?;
+                let sup = self.result.type_of(it.syntax().text_range())?;
+                matches!(sup, Ty::Class(..))
+                    .then(|| Ty::Intersection([Ty::class(class), sup.clone()].into()))
+            }
+            ast::Expr::NameExpr(it) => {
+                let name = it.name_ref()?;
+                match self.result.resolution(name.syntax().text_range()) {
+                    Some(Resolution::Local(local)) => {
+                        self.result.anonymous_locals.get(local).cloned()
+                    }
+                    _ => None,
+                }
+            }
+            ast::Expr::ConditionalExpr(it) => {
+                self.sole_anonymous_value([it.then_expr(), it.else_expr()].into_iter())
+            }
+            ast::Expr::SwitchExpr(it) => self.sole_anonymous_value(
+                switch_result_stmts(it.syntax()).map(|stmt| result_stmt_expr(&stmt)),
+            ),
+            _ => None,
+        }
+    }
+
+    /// 各个结果表达式里除了 null 类型的，都是同一个匿名类的实例。
+    fn sole_anonymous_value(&self, results: impl Iterator<Item = Option<ast::Expr>>) -> Option<Ty> {
+        let mut found: Option<Ty> = None;
+        for result in results {
+            let result = result?;
+            match self.anonymous_value(&result) {
+                Some(ty) if found.as_ref().is_none_or(|seen| *seen == ty) => found = Some(ty),
+                Some(_) => return None,
+                None if self.result.type_of(result.syntax().text_range()) == Some(&Ty::Null) => {}
+                None => return None,
+            }
+        }
+        found
+    }
+
+    /// 通过 `receiver` 访问名为 `name` 的字段（`field`）或方法时用来查找的类型：`receiver` 是匿名类
+    /// 的实例、并且类体自己声明了这个名字的成员时是 `匿名类 & 父类型`，否则就是表达式本来的类型 `ty`。
+    #[inline(never)]
+    fn member_lookup_ty(&self, receiver: &ast::Expr, ty: Ty, name: &str, field: bool) -> Ty {
+        self.anonymous_value(receiver)
+            .and_then(|anonymous| anonymous_member_receiver(self.db, &anonymous, name, field))
+            .unwrap_or(ty)
+    }
+
+    /// 记下用匿名类的实例初始化的 `var` 变量。
+    pub(crate) fn note_anonymous_local(&mut self, local: LocalId, init: Option<ast::Expr>) {
+        if let Some(anonymous) = init.and_then(|init| self.anonymous_value(&init)) {
+            self.result.anonymous_locals.insert(local, anonymous);
         }
     }
 
@@ -1102,6 +1148,9 @@ impl InferCtx<'_> {
             Ty::Class(class, _) => self.hierarchy_is_reliable(*class),
             // 数组的成员是确定的：`length`、`clone()` 和 `Object` 的方法
             Ty::Array(_) => true,
+            // 匿名类自己声明的成员都已登记，剩下的看它的父类型
+            Ty::Intersection(_) => inferred_anonymous_super(self.db, receiver)
+                .is_some_and(|sup| self.can_report_missing_member(sup)),
             _ => false,
         }
     }
@@ -1267,7 +1316,13 @@ impl InferCtx<'_> {
 
         // (候选, 用于诊断的接收者类型)
         let (candidates, receiver_ty) = match receiver {
-            Some(Value::Ty(ty)) => (lookup_methods(db, &ty, &name), Some(ty)),
+            Some(Value::Ty(ty)) => {
+                let ty = match &receiver_expr {
+                    Some(receiver) => self.member_lookup_ty(receiver, ty, &name, false),
+                    None => ty,
+                };
+                (lookup_methods(db, &ty, &name), Some(ty))
+            }
             Some(Value::Type(class)) => {
                 let ty = Ty::class(class);
                 (lookup_methods(db, &ty, &name), Some(ty))
@@ -1301,6 +1356,8 @@ impl InferCtx<'_> {
         // 这个接收者访问的 protected）不参与决议（JLS 15.12.2.1）
         let candidates = if let Some(receiver) = &receiver_ty {
             let via_super = matches!(receiver_expr, Some(ast::Expr::SuperExpr(_)));
+            // protected 对接收者类型的要求按匿名类的父类型看
+            let receiver = inferred_anonymous_super(db, receiver).unwrap_or(receiver);
             let accessible =
                 self.without_inaccessible(candidates.clone(), (!via_super).then_some(receiver));
             if accessible.is_empty() {
@@ -3589,35 +3646,6 @@ pub(crate) fn has_declared_type(expr: &ast::Expr) -> bool {
     }
 }
 
-/// 匿名类实例最终流向的消费点。
-enum AnonUse {
-    Field(ast::NameRef),
-    Method(ast::NameRef, usize),
-    VarInit,
-}
-
-/// 表达式在语法上是否为 null 类型（JLS §4.1 / §15.8.1）：仅 `null` 字面量及由它经括号、
-/// 条件表达式、switch 表达式组合而成的结果。
-fn is_null_typed(expr: &ast::Expr) -> bool {
-    match expr {
-        ast::Expr::Literal(lit) => lit.kind() == Some(SyntaxKind::NULL_KW),
-        ast::Expr::ParenExpr(paren) => paren.expr().is_some_and(|e| is_null_typed(&e)),
-        ast::Expr::ConditionalExpr(cond) => {
-            cond.then_expr().is_some_and(|e| is_null_typed(&e))
-                && cond.else_expr().is_some_and(|e| is_null_typed(&e))
-        }
-        ast::Expr::SwitchExpr(sw) => {
-            let mut has_result = false;
-            let all_null = switch_result_stmts(sw.syntax()).all(|stmt| {
-                has_result = true;
-                result_stmt_expr(&stmt).is_some_and(|e| is_null_typed(&e))
-            });
-            has_result && all_null
-        }
-        _ => false,
-    }
-}
-
 /// `stmt`（`EXPR_STMT` 或 `YIELD_STMT`）作为结果归属的 `SWITCH_EXPR`：
 /// - `yield` 穿过内层 switch 语句，但不能越过 lambda 或类体（JLS §14.21）；
 /// - 箭头分支 `case X -> expr;` 只有在它所属的 switch 本身是 switch 表达式时才是结果。
@@ -3664,50 +3692,4 @@ fn result_stmt_expr(stmt: &SyntaxNode) -> Option<ast::Expr> {
         SyntaxKind::YIELD_STMT => ast::YieldStmt::cast(stmt.clone())?.expr(),
         _ => None,
     }
-}
-
-/// 匿名类的类体里是否有能被 `target` 选中的成员（字段/方法分命名空间，方法按形参个数初筛）。
-fn body_matches_use(body: &ast::ClassBody, target: &AnonUse) -> bool {
-    match target {
-        AnonUse::Field(name) => {
-            let name = name.text();
-            body.members().any(|member| {
-                matches!(
-                    member,
-                    ast::Member::FieldDecl(f)
-                        if f.declarators().any(|d| d.name().is_some_and(|n| n.text() == name))
-                )
-            })
-        }
-        AnonUse::Method(name, arg_count) => {
-            let name = name.text();
-            body.members().any(|member| {
-                matches!(
-                    member,
-                    ast::Member::MethodDecl(m)
-                        if m.name().is_some_and(|n| n.text() == name)
-                            && method_matches_arity(&m, *arg_count)
-                )
-            })
-        }
-        AnonUse::VarInit => body.members().any(|member| {
-            matches!(
-                member,
-                ast::Member::FieldDecl(_) | ast::Member::MethodDecl(_)
-            )
-        }),
-    }
-}
-
-/// 方法在形参个数上是否可能匹配给定实参个数（JLS §15.12.2.1）。
-fn method_matches_arity(method: &ast::MethodDecl, arg_count: usize) -> bool {
-    let mut param_count = 0usize;
-    let mut last_varargs = false;
-    if let Some(list) = method.param_list() {
-        for p in list.params().filter(|p| p.name().is_some()) {
-            param_count += 1;
-            last_varargs = p.is_varargs();
-        }
-    }
-    arg_count == param_count || (last_varargs && arg_count + 1 >= param_count)
 }

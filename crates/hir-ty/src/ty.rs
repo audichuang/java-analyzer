@@ -308,6 +308,12 @@ impl Ty {
                 bound.render(db, qualified, out);
             }
             Ty::Intersection(parts) => {
+                if let Some(sup) = inferred_anonymous_super(db, self) {
+                    out.push_str("<anonymous ");
+                    sup.render(db, qualified, out);
+                    out.push('>');
+                    return;
+                }
                 for (i, part) in parts.iter().enumerate() {
                     if i > 0 {
                         out.push_str(" & ");
@@ -316,6 +322,25 @@ impl Ty {
                 }
             }
         }
+    }
+}
+
+/// 父类型靠推断得来的匿名类（限定的 `outer.new Inner() { ... }`、菱形）的值的类型是
+/// `匿名类 & 父类型`：匿名类只登记了它自己声明的成员，父类型由 `new` 表达式的推断结果给出。
+/// 是这种类型时返回其中的父类型。
+pub(crate) fn inferred_anonymous_super<'a>(db: &dyn Db, ty: &'a Ty) -> Option<&'a Ty> {
+    match ty {
+        Ty::Intersection(parts) => match &parts[..] {
+            [Ty::Class(class, _), sup]
+                if class_header(db, *class).is_some_and(|data| {
+                    data.flags.contains(hir_def::Modifiers::INFERRED_SUPER)
+                }) =>
+            {
+                Some(sup)
+            }
+            _ => None,
+        },
+        _ => None,
     }
 }
 

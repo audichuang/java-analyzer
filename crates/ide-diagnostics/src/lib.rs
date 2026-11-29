@@ -2922,8 +2922,8 @@ class Main {
     }
 
     /// 匿名类实例经过括号、条件表达式、switch 表达式的分支、`try (var ...)` 用作接收者时，
-    /// 类型是匿名类本身；限定的 `outer.new Inner() { ... }` 没有登记成类，访问它自己声明的成员时
-    /// 不报错。javac 编译无错误。
+    /// 类型是匿名类本身；限定的 `outer.new Inner() { ... }` 自己声明的成员也找得到。
+    /// javac 编译无错误。
     #[test]
     fn no_false_errors_from_anonymous_class_receivers() {
         let errors = errors_in_all_files(
@@ -3007,8 +3007,8 @@ public class Main {
         );
     }
 
-    /// 没有登记成类的匿名类（限定的 `outer.new Inner() { ... }`、菱形）只有在它是唯一的非 null 结果、
-    /// 且访问的成员可能是类体自己声明的那个时才按未知处理；别处是父类型。javac 编译无错误。
+    /// 父类型靠推断得来的匿名类（限定的 `outer.new Inner() { ... }`、菱形）只有在它是唯一的非 null
+    /// 结果时，才能通过这个值找到类体自己声明的成员；别处是父类型。javac 编译无错误。
     #[test]
     fn no_false_errors_from_unregistered_anonymous_class_branches() {
         let errors = errors_in_all_files(
@@ -3153,6 +3153,237 @@ public class Main {
                 "missing10",
                 "m11",
                 "m12"
+            ],
+            "{errors:#?}"
+        );
+    }
+
+    /// 父类型靠推断得来的匿名类（限定的 `outer.new Inner() { ... }`、菱形）：类体自己声明的成员
+    /// 通过它的值、`var` 变量、资源变量、其余结果都是 null 的条件 / switch 表达式都找得到，
+    /// 重载决议把类体的方法和继承来的方法放在一起选。javac 编译无错误。
+    #[test]
+    fn no_false_errors_from_inferred_super_anonymous_members() {
+        let errors = errors_in_all_files(
+            r#"
+//- /app/Main.java
+package app;
+
+import java.util.List;
+
+public class Main {
+    static class Box<E> {
+        E e;
+        Box(E e) { this.e = e; }
+        E get() { return e; }
+        Object obj() { return e; }
+    }
+    static class Q { class Inner { String qOnly() { return ""; } } }
+    public class Inner implements AutoCloseable {
+        int x;
+        Object make() { return null; }
+        String foo(Object o) { return ""; }
+        void varargs(String... s) {}
+        public void close() {}
+    }
+    static class Node { String s = ""; }
+    class Base { class Node { int a; } }
+    class Scoped extends Base {}
+    class Io implements AutoCloseable {
+        void io() throws java.io.IOException {}
+        public void close() throws java.io.IOException {}
+    }
+    static void take(Inner i) {}
+
+    int scoping(Main outer) {
+        // 签名里的 Node 是从父类型继承来的成员类型 / 类体自己声明的成员类型，不是外层的 Main.Node
+        int n = outer.new Scoped() { Node make() { return new Node(); } }.make().a;
+        n += outer.new Inner() { class Node { int b; } Node own() { return new Node(); } }.own().b;
+        return n;
+    }
+
+    void narrowed(Main outer) {
+        // 覆写时收窄了 throws：调用和资源的隐式 close() 都看类体里的声明
+        outer.new Io() { @Override void io() {} }.io();
+        try (var r = outer.new Io() { @Override public void close() {} }) {
+            r.hashCode();
+        }
+        try {
+            outer.new Inner() { void boom() throws java.io.IOException {} }.boom();
+        } catch (java.io.IOException e) {
+        }
+    }
+
+    <X> int use(Main outer, Q q, boolean b, int k, X px) throws Exception {
+        class L { int v; }
+        // 覆写后的返回类型、遮蔽父类字段的字段、泛型方法、私有方法
+        int a = outer.new Inner() { String make() { return ""; } }.make().length();
+        a += outer.new Inner() { String x = ""; }.x.length();
+        a += outer.new Inner() { <Y> Y id(Y y) { return y; } }.id("s").length();
+        outer.new Inner() { private void p() {} }.p();
+        // 类体的方法和继承来的方法一起参与重载决议
+        a += outer.new Inner() { void foo(int i) {} }.foo("x").length();
+        outer.new Inner() { void foo(int i) {} }.foo(1);
+        outer.new Inner() { int varargs(int first, String... s) { return first; } }.varargs("a", "b");
+        a += outer.new Inner() { int varargs(int first, String... s) { return first; } }.varargs(1, "b");
+        // 签名里用到外层方法的类型参数和局部类
+        var sig = outer.new Inner() { X get() { return px; } L l() { return new L(); } };
+        X got = sig.get();
+        a += sig.l().v + got.hashCode();
+        // 父类型是限定符的类型的成员，不是这里按名字找到的 Inner
+        a += q.new Inner() { int extra; }.qOnly().length();
+        // 菱形：字段、私有方法、覆写后的返回类型；继承来的成员带着推断出的类型实参
+        var box = new Box<>("s") {
+            int extra = 1;
+            private void more() {}
+            @Override String obj() { return e; }
+        };
+        box.more();
+        box.extra++;
+        a += box.get().length() + box.e.length() + box.obj().length();
+        a += new Box<>("s") { private int extra() { return 1; } }.extra();
+        // var 变量、它的拷贝、条件 / switch 表达式、资源变量
+        var v = outer.new Inner() { int extra; void more() {} };
+        v.extra = 2;
+        v.extra += 1;
+        v.more();
+        var copy = (v);
+        copy.more();
+        (b ? v : v).more();
+        var c = b ? outer.new Inner() { void more() {} } : null;
+        c.more();
+        var s = switch (k) { case 0 -> outer.new Inner() { void more() {} }; default -> null; };
+        s.more();
+        try (var r = outer.new Inner() { void more() {} }) {
+            r.more();
+            r.close();
+        }
+        Runnable run = () -> v.more();
+        Runnable nested = new Runnable() { public void run() { v.more(); copy.extra++; } };
+        // 别的位置上变量照旧是原来的类型
+        Inner plain = v;
+        take(v);
+        List.of(v).get(0).more();
+        return a + v.extra + plain.x;
+    }
+}
+"#,
+        );
+        assert!(errors.is_empty(), "{errors:#?}");
+    }
+
+    /// 上面的反面：javac 对每一处都报错，这里也要报。
+    #[test]
+    fn inferred_super_anonymous_members_keep_errors() {
+        let errors = errors_in_all_files(
+            r#"
+//- /app/Main.java
+package app;
+
+public class Main {
+    static class Box<E> {
+        E e;
+        Box(E e) { this.e = e; }
+        Object obj() { return e; }
+    }
+    public class Inner implements AutoCloseable {
+        Object make() { return null; }
+        String foo(Object o) { return ""; }
+        public void close() {}
+    }
+    class Child extends Inner {}
+
+    void use(Main outer, boolean b, int k) {
+        // 选中的是类体的方法，实参类型对不上
+        outer.new Inner() { void m1(int i) {} }.m1("e1");
+        // 类体的方法的返回类型上找不到成员
+        outer.new Inner() { String m2() { return ""; } }.m2().missing2();
+        // 类体的 foo(int) 不适用，选中继承来的 foo(Object)
+        outer.new Inner() { void foo(int i) {} }.foo("x").missing3();
+        // 覆写后的返回类型
+        outer.new Inner() { String make() { return ""; } }.make().missing4();
+        // 类体有自己的成员时，别的成员照常报
+        try (var r = outer.new Inner() { void extra() {} }) {
+            r.extra();
+            r.missing5();
+        }
+        var c = b ? outer.new Inner() { void extra() {} } : null;
+        c.extra();
+        c.missing6();
+        var s = switch (k) { case 0 -> outer.new Inner() { void extra() {} }; default -> null; };
+        s.extra();
+        s.missing7();
+        // 菱形
+        new Box<>("s") { private void m8(int i) {} }.m8("e8");
+        new Box<>("s") { @Override String obj() { return e; } }.obj().missing9();
+        // 结果不止一个：类型是父类型，看不到类体的成员
+        var two = b ? outer.new Inner() { void m10() {} } : new Child();
+        two.m10();
+        // 强制转换成父类型、声明成父类型的变量也看不到
+        var v = b ? outer.new Inner() { void m11() {} } : null;
+        ((Inner) v).m11();
+        Inner named = outer.new Inner() { void m12() {} };
+        named.m12();
+    }
+}
+"#,
+        );
+        let found: Vec<_> = errors
+            .iter()
+            .map(|(_, code, text)| (*code, text.as_str()))
+            .collect();
+        use DiagnosticCode::{ArgumentMismatch, UnresolvedMethod};
+        assert_eq!(
+            found,
+            [
+                (ArgumentMismatch, "m1"),
+                (UnresolvedMethod, "missing2"),
+                (UnresolvedMethod, "missing3"),
+                (UnresolvedMethod, "missing4"),
+                (UnresolvedMethod, "missing5"),
+                (UnresolvedMethod, "missing6"),
+                (UnresolvedMethod, "missing7"),
+                (ArgumentMismatch, "m8"),
+                (UnresolvedMethod, "missing9"),
+                (UnresolvedMethod, "m10"),
+                (UnresolvedMethod, "m11"),
+                (UnresolvedMethod, "m12"),
+            ],
+            "{errors:#?}"
+        );
+    }
+
+    /// 受检异常按类体里的声明算（javac 在前面的错误都没有时才报这两处，所以单独一组）。
+    #[test]
+    fn inferred_super_anonymous_methods_keep_exception_errors() {
+        let errors = errors_in_all_files(
+            r#"
+//- /app/Main.java
+package app;
+
+public class Main {
+    public class Inner {}
+
+    void use(Main outer) {
+        // 类体的方法声明了受检异常
+        outer.new Inner() { void m1() throws java.io.IOException {} }.m1();
+        // 类体的方法不抛 IOException
+        try {
+            outer.new Inner() { void quiet() {} }.quiet();
+        } catch (java.io.IOException e2) {
+        }
+    }
+}
+"#,
+        );
+        let found: Vec<_> = errors
+            .iter()
+            .map(|(_, code, text)| (*code, text.as_str()))
+            .collect();
+        assert_eq!(
+            found,
+            [
+                (DiagnosticCode::UnhandledException, "m1"),
+                (DiagnosticCode::ExceptionNeverThrown, "java.io.IOException"),
             ],
             "{errors:#?}"
         );

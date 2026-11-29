@@ -179,6 +179,9 @@ impl Modifiers {
     pub const NOT_NULL: u32 = 1 << 22;
     /// 匿名类（`new T() { ... }`、枚举常量的类体）；同时带 `LOCAL_CLASS`
     pub const ANONYMOUS: u32 = 1 << 23;
+    /// 父类型要靠推断才知道的匿名类（限定的 `outer.new Inner() { ... }`、菱形）；同时带
+    /// `ANONYMOUS`。只登记了它自己声明的字段和方法，父类型在签名层解析不出来
+    pub const INFERRED_SUPER: u32 = 1 << 24;
 
     /// `flags` 里的所有位是否都已置位。
     pub fn contains(self, flags: u32) -> bool {
@@ -389,6 +392,29 @@ impl TypeRef {
         ty
     }
 
+    /// 类型里每条源码路径的第一段名字（`Map.Entry<K, V>` 的 `Map`、`K`、`V`）：按作用域解析时
+    /// 先找的是它们。
+    pub fn for_each_path_head(&self, f: &mut dyn FnMut(&Name)) {
+        match self {
+            TypeRef::Path(segments) => {
+                if let Some(first) = segments.first() {
+                    f(&first.name);
+                }
+                for arg in segments.iter().flat_map(|segment| &segment.args) {
+                    arg.for_each_path_head(f);
+                }
+            }
+            TypeRef::Class { args, .. } | TypeRef::Intersection(args) => {
+                args.iter().for_each(|arg| arg.for_each_path_head(f));
+            }
+            TypeRef::Array(element) => element.for_each_path_head(f),
+            TypeRef::Wildcard(WildcardBound::Extends(bound) | WildcardBound::Super(bound)) => {
+                bound.for_each_path_head(f);
+            }
+            _ => {}
+        }
+    }
+
     /// 是否是源码里写的 `var`
     pub fn is_var(&self) -> bool {
         matches!(self, TypeRef::Path(segments)
@@ -488,6 +514,14 @@ pub struct MethodData {
 }
 
 impl MethodData {
+    /// 签名里写的所有类型：返回类型、形参类型、`throws`、类型参数的上界。
+    pub fn signature_types(&self) -> impl Iterator<Item = &TypeRef> {
+        std::iter::once(&self.ret)
+            .chain(self.params.iter().map(|param| &param.ty))
+            .chain(&self.throws)
+            .chain(self.type_params.iter().flat_map(|param| &param.bounds))
+    }
+
     pub fn is_varargs(&self) -> bool {
         self.flags.contains(Modifiers::VARARGS)
     }

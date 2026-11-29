@@ -333,10 +333,12 @@ impl Checker<'_> {
     /// try-with-resources 的资源在退出时隐含调用的 `close()` 声明的异常。
     /// 资源的类型或 `close()` 确定不了时为 `None`。
     fn close_throws(&self, resource: &ast::Resource, result: &InferenceResult) -> Option<Vec<Ty>> {
-        let ty = match resource.declarator().and_then(|d| d.name()) {
-            Some(name) => result
-                .local_at_decl(name.syntax().text_range())
-                .map(|id| result.local(id).ty.clone()),
+        let local = resource
+            .declarator()
+            .and_then(|d| d.name())
+            .and_then(|name| result.local_at_decl(name.syntax().text_range()));
+        let ty = match local {
+            Some(id) => Some(result.local(id).ty.clone()),
             None => resource
                 .expr()
                 .and_then(|e| result.type_of(e.syntax().text_range()).cloned()),
@@ -344,6 +346,16 @@ impl Checker<'_> {
         let ty @ Ty::Class(..) = ty? else {
             return None;
         };
+        if ty.contains_unknown() {
+            return None;
+        }
+        // 资源是匿名类的实例、类体自己声明了 `close`：调用的是它
+        let ty = local
+            .and_then(|id| result.anonymous_local(id))
+            .and_then(|anonymous| {
+                hir::anonymous_member_receiver(self.db, anonymous, "close", false)
+            })
+            .unwrap_or(ty);
         if ty.contains_unknown() {
             return None;
         }
@@ -446,7 +458,10 @@ impl Checker<'_> {
                 else {
                     return (out, false);
                 };
-                if !hierarchy_is_resolved(self.db, method.class) {
+                // 父类型靠推断得来的匿名类自己声明的方法：重载选得对不对要看接收者的类型（见下）
+                let own_of_anonymous = hir::class_header(self.db, method.class)
+                    .is_some_and(|data| data.flags.contains(hir::Modifiers::INFERRED_SUPER));
+                if !own_of_anonymous && !hierarchy_is_resolved(self.db, method.class) {
                     complete = false;
                 }
                 let range = match node.kind() {
@@ -470,10 +485,14 @@ impl Checker<'_> {
                         return (out, true);
                     }
                     // 接收者的继承链不全时，真正调用的可能是没解析出来的父类型里的重载
-                    if let Some(Ty::Class(class, _)) = receiver_ty {
-                        if !hierarchy_is_resolved(self.db, *class) {
-                            complete = false;
+                    match receiver_ty {
+                        Some(Ty::Class(class, _)) => {
+                            if !hierarchy_is_resolved(self.db, *class) {
+                                complete = false;
+                            }
                         }
+                        _ if own_of_anonymous => complete = false,
+                        _ => {}
                     }
                     if self.unreliable_local_call(&call) {
                         return (out, false);
