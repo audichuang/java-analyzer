@@ -7,8 +7,8 @@ use hir_def::{
 };
 
 use crate::{
-    lower::{field_ty, method_data, method_sig, type_param_bounds},
-    subtype::all_super_tys,
+    lower::{field_ty, method_data, method_sig, this_ty, type_param_bounds},
+    subtype::{all_super_tys, find_super, Incompatibility},
     ty::{Subst, Ty},
 };
 
@@ -80,7 +80,7 @@ pub fn lookup_methods(db: &dyn Db, receiver: &Ty, name: &str) -> Vec<MethodCandi
     // site 自身及各级父类；算不出 site 时为空，不产生 `varargs_only` 候选
     let chain =
         lookup_site(db, receiver, 0).map_or_else(Vec::new, |site| superclass_chain(db, site));
-    // `chain` 上每个同名声明代换后的形参：规则 (b) 比较它们的擦除
+    // `chain` 上每个同名声明在接收者上代换后的形参：规则 (b) 最后在接收者上比签名用
     let mut chain_decls: Vec<(MethodId, Vec<Ty>)> = Vec::new();
     for ty in all_super_tys(db, &Subst::capture_receiver(db, receiver)) {
         let Ty::Class(class, args) = &ty else {
@@ -147,6 +147,8 @@ pub fn lookup_methods(db: &dyn Db, receiver: &Ty, name: &str) -> Vec<MethodCandi
     }
     let mut res = Vec::with_capacity(slots.len());
     let mut varargs_extras = Vec::new();
+    // 规则 (b) 有拿不准的候选：整次查找都不追加 `varargs_only` 候选
+    let mut unsettled = false;
     for slot in slots {
         let primary_is_varargs = method_sig(db, slot.primary.id).varargs;
         res.push(slot.primary);
@@ -157,8 +159,12 @@ pub fn lookup_methods(db: &dyn Db, receiver: &Ty, name: &str) -> Vec<MethodCandi
         // 折叠出最具体的那个（如协变返回类型）。
         let mut best: Option<MethodCandidate> = None;
         for (candidate, is_static) in slot.varargs {
-            if !is_static && overridden_in_chain(db, &candidate, &chain, &chain_decls) {
-                continue;
+            if !is_static {
+                match overridden_in_chain(db, &candidate, &chain, &chain_decls) {
+                    Some(true) => continue,
+                    Some(false) => {}
+                    None => unsettled = true,
+                }
             }
             match &mut best {
                 Some(existing) if inherited_wins(db, existing, &candidate) => *existing = candidate,
@@ -171,7 +177,9 @@ pub fn lookup_methods(db: &dyn Db, receiver: &Ty, name: &str) -> Vec<MethodCandi
             varargs_extras.push(varargs);
         }
     }
-    res.extend(varargs_extras);
+    if !unsettled {
+        res.extend(varargs_extras);
+    }
     res
 }
 
@@ -207,7 +215,7 @@ fn superclass_chain(db: &dyn Db, site: ClassId) -> Vec<ClassId> {
     chain
 }
 
-/// 规则 (a) 的包边界（JLS §8.4.8，javac `Symbol.isAccessibleIn`）：包私有方法要成为 site 的成员，
+/// 规则 (a) 的包边界（JLS §8.4.8，javac `Symbol.isInheritedIn`）：包私有方法要成为 site 的成员，
 /// 从 site 沿父类链走到声明类之前的每个类都得和声明类在同一个包里（不只是两头）。
 fn inherited_within_package(db: &dyn Db, declaring: ClassId, chain: &[ClassId]) -> bool {
     chain.contains(&declaring)
@@ -217,31 +225,128 @@ fn inherited_within_package(db: &dyn Db, declaring: ClassId, chain: &[ClassId]) 
             .all(|class| same_package(db, *class, declaring))
 }
 
-/// 规则 (b)（JLS §8.4.8.1，javac `Resolve.notOverriddenIn` → `MethodSymbol.implementation`）：
-/// 从 site 沿父类链往上、到 `candidate` 自己的声明类为止，某个类里有擦除后形参相同的方法 `m`
-/// （子签名包含"等于对方签名的擦除"，JLS §8.4.2），并且 `m` 所在的类是 `candidate` 声明类的子类型
-/// （直接覆写，抽象的也算），或者 `m` 不是抽象的（继承来的实现），`candidate` 就不是 site 的成员。
-/// 和声明类无关的抽象重新声明不算，要继续往上找。宁可多判遮蔽：不产生候选只是退回原来的行为。
+/// 规则 (b)（JLS §8.4.8.1，javac `Resolve.notOverriddenIn`）：`candidate` 在 site 上被覆写了，
+/// 就不是 site 的成员。照 `MethodSymbol.implementation` 从 site 沿父类链往上、到 `candidate` 自己的
+/// 声明类为止，第一个含覆写者 `m` 的类说了算（同一个类里先取非抽象的），再往上的类不看。
+/// `m` 覆写 `candidate` 有两种（`MethodSymbol.overrides`）：
+/// - 直接覆写：`m` 所在的类是 `candidate` 声明类的子类型（抽象的也算），签名在 `m` 所在类的声明处比；
+/// - 继承来的实现：`m` 不是抽象的，而且是 site 的成员（父类里的私有方法、跨了包的包私有方法不是），
+///   签名在 site 类的声明处比：`L<T> extends P<T>` 里 `P.f(T[])` 不覆写 `B.f(Box<String>...)`，
+///   接收者是 `L<Box<String>>` 也一样。
+///
+/// 找到的 `m` 还要在实际接收者上再比一次签名才算遮蔽：`L<T> extends G implements B<T>` 里
+/// `G.f(Object[])` 覆写 `B.f(T...)`，但在 `L<String>` 上 `f(Object[])` 不是 `f(String[])` 的子签名。
+/// 和声明类无关的抽象重新声明不算覆写，继续往上找。
+///
+/// 继承来的实现还要求返回类型对得上（`Types.resultSubtype`）。按擦除实现泛型方法是合法的，但
+/// `Box f(Box[])` 不覆写 `<T extends Box> T f(T...)`，后者在 site 上仍然可见；选中它以后调用对不对
+/// 要看类型推断（把结果当 `Integer` 用是推断冲突），这里报不出来。这种情况返回 `None`，调用方整次
+/// 查找都不追加 `varargs_only` 候选，和没有这个机制时一样。
+///
+/// javac 另外两个条件这里不看：直接覆写的返回类型要兼容，继承来的实现只能覆写抽象方法或默认方法。
+/// 签名对上而不满足它们的代码本身编译不过（JLS §8.4.8.3、§8.4.8.4），照旧判成遮蔽。
+///
+/// 多判遮蔽并不保守：这个候选没了，同一次调用里别的 `varargs_only` 候选可能胜出、换掉返回类型，
+/// 所以每一步都要和 javac 一致，对不上的就用上面的 `None`。
 fn overridden_in_chain(
     db: &dyn Db,
     candidate: &MethodCandidate,
     chain: &[ClassId],
     chain_decls: &[(MethodId, Vec<Ty>)],
-) -> bool {
+) -> Option<bool> {
     let owner = candidate.id.class;
-    let erased = |params: &[Ty]| params.iter().map(|p| p.erasure(db)).collect::<Vec<_>>();
-    let target = erased(&candidate.param_tys(db));
-    chain
-        .iter()
-        .take_while(|class| **class != owner)
-        .any(|&class| {
-            chain_decls.iter().any(|(m, params)| {
-                m.class == class
-                    && erased(params) == target
-                    && (hir_def::is_subclass_of(db, class, owner)
-                        || method_data(db, *m).is_some_and(|m| !m.flags.is_abstract()))
-            })
-        })
+    let &site = chain.first()?;
+    let overrides = |m: MethodId, flags: Modifiers| -> Option<bool> {
+        // 从 `view` 看，`m` 是 `candidate` 的子签名时给出两边的返回类型
+        let subsignature_at = |view: Ty| -> Option<(Ty, Ty)> {
+            let seen = seen_from(db, &view, m)?;
+            let overridden = seen_from(db, &view, candidate.id)?;
+            let params = overridden.param_tys(db);
+            is_subsignature(db, m, &seen.param_tys(db), candidate.id, &params)
+                .then(|| (seen.ret_ty(db), overridden.ret_ty(db)))
+        };
+        if hir_def::is_subclass_of(db, m.class, owner)
+            && subsignature_at(this_ty(db, m.class)).is_some()
+        {
+            return Some(true);
+        }
+        let member_of_site = match flags.visibility() {
+            Visibility::Private => m.class == site,
+            Visibility::Package => inherited_within_package(db, m.class, chain),
+            _ => true,
+        };
+        if flags.is_abstract() || !member_of_site {
+            return Some(false);
+        }
+        let Some((ret, overridden)) = subsignature_at(this_ty(db, site)) else {
+            return Some(false);
+        };
+        // 两边都是泛型方法时类型参数不同名，编译器已经保证返回类型兼容，不比
+        if method_sig(db, m).n_type_params == 0
+            && result_certainly_not_subtype(db, &ret, &overridden)
+        {
+            return None;
+        }
+        Some(true)
+    };
+    for &class in chain.iter().take_while(|class| **class != owner) {
+        let mut overriders = Vec::new();
+        for decl in chain_decls.iter().filter(|(m, _)| m.class == class) {
+            let Some(method) = method_data(db, decl.0) else {
+                continue;
+            };
+            if overrides(decl.0, method.flags)? {
+                overriders.push((decl, method.flags.is_abstract()));
+            }
+        }
+        let found = overriders
+            .iter()
+            .find(|(_, is_abstract)| !is_abstract)
+            .or(overriders.first());
+        if let Some(((m, params), _)) = found {
+            let site_params = candidate.param_tys(db);
+            return Some(is_subsignature(db, *m, params, candidate.id, &site_params));
+        }
+    }
+    Some(false)
+}
+
+/// 从类型 `view` 看到的 `method`（javac `Types.memberType`）；`view` 不是声明类的子类型时没有。
+fn seen_from(db: &dyn Db, view: &Ty, method: MethodId) -> Option<MethodCandidate> {
+    let subst = Subst::for_receiver(db, &find_super(db, view, method.class)?);
+    Some(MethodCandidate {
+        id: method,
+        subst,
+        varargs_only: false,
+    })
+}
+
+/// `ret` 类型的值不能当 `overridden` 类型返回（javac `Types.resultSubtype` 不成立；未经检查的转换算
+/// 成立，所以原始类型不下结论）。不查类的层次结构是否可靠：误判成不能，调用方只是不追加候选。
+fn result_certainly_not_subtype(db: &dyn Db, ret: &Ty, overridden: &Ty) -> bool {
+    // 具体类型不是任何类型变量的子类型。原始类型也一样，而下面的判断对原始类型不下结论，所以先看
+    matches!(
+        (ret, overridden),
+        (Ty::Class(..) | Ty::Array(_), Ty::TypeParam(_))
+    ) || Incompatibility::new(db, &|_| true, &|_| true).not_assignable(ret, overridden)
+}
+
+/// `m` 的签名是不是 `other` 的子签名（JLS §8.4.2，javac `Types.isSubSignature`）：两边相同，或者
+/// `m` 的形参等于 `other` 形参的擦除。擦除只有这一个方向，`m` 自己不擦除：`f(Box<Integer>[])`
+/// 不是 `f(Box<String>[])` 的子签名。
+fn is_subsignature(
+    db: &dyn Db,
+    m: MethodId,
+    params: &[Ty],
+    other: MethodId,
+    other_params: &[Ty],
+) -> bool {
+    same_signature(db, m, params, other, other_params)
+        || (method_sig(db, m).n_type_params == 0
+            && params
+                .iter()
+                .cloned()
+                .eq(other_params.iter().map(|p| p.erasure(db))))
 }
 
 /// 接口自身是否声明了任意默认方法（非抽象、非静态、非私有）。

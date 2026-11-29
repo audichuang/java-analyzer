@@ -3370,9 +3370,9 @@ public class Main {
         );
     }
 
-    /// 固定参数调用沿用非可变参数接口方法的更具体返回类型（f1a）。javac 编译通过。
+    /// 固定参数调用沿用非可变参数接口方法的更具体返回类型。javac 编译通过。
     #[test]
-    fn varargs_dedupe_f1a_fixed_arity_covariant_return() {
+    fn varargs_dedupe_fixed_arity_covariant_return() {
         let diags = check(
             r#"
 interface A { String f(String[] a); }
@@ -3388,9 +3388,9 @@ class Main {
         assert!(diags.is_empty(), "{diags:?}");
     }
 
-    /// 固定参数调用不带入可变参数接口方法的 throws 子句（f1b）。javac 编译通过。
+    /// 固定参数调用不带入可变参数接口方法的 throws 子句。javac 编译通过。
     #[test]
-    fn varargs_dedupe_f1b_fixed_arity_no_spurious_throws() {
+    fn varargs_dedupe_fixed_arity_no_spurious_throws() {
         let diags = check(
             r#"
 import java.io.IOException;
@@ -3408,9 +3408,9 @@ class Main {
     }
 
     /// 协变返回在反向继承顺序（`extends B, A`）下，可变参数调用仍可用且返回 `Object`，
-    /// 固定参数调用返回 `String`（f1c）。javac 编译通过；把 `c.f()` 赋给 `String` 应报类型不匹配。
+    /// 固定参数调用返回 `String`。javac 编译通过；把 `c.f()` 赋给 `String` 应报类型不匹配。
     #[test]
-    fn varargs_dedupe_f1c_covariant_reverse_order() {
+    fn varargs_dedupe_covariant_reverse_order() {
         let diags = check(
             r#"
 interface A { String f(String[] a); }
@@ -3441,9 +3441,9 @@ class Main {
     }
 
     /// 子接口以非可变参数协变覆写父接口可变参数后再被继承：固定参数调用返回 `String`，
-    /// 可变参数调用返回 `Object`（f1f）。javac 编译通过。
+    /// 可变参数调用返回 `Object`。javac 编译通过。
     #[test]
-    fn varargs_dedupe_f1f_override_chain_both_arities() {
+    fn varargs_dedupe_override_chain_both_arities() {
         let diags = check(
             r#"
 interface V { Object f(String... a); }
@@ -3458,10 +3458,10 @@ class Main {
         assert!(diags.is_empty(), "{diags:?}");
     }
 
-    /// 子接口以非可变参数协变覆写父接口可变参数后再被继承：固定参数调用返回 `String`（f1i）。
+    /// 子接口以非可变参数协变覆写父接口可变参数后再被继承：固定参数调用返回 `String`。
     /// javac 编译通过。
     #[test]
-    fn varargs_dedupe_f1i_override_chain_fixed_arity() {
+    fn varargs_dedupe_override_chain_fixed_arity() {
         let diags = check(
             r#"
 interface V { Object f(String... a); }
@@ -3476,9 +3476,9 @@ class Main {
     }
 
     /// 可变参数阶段采用可变参数声明的返回类型 `Object`，`extends A, B` 赋给 `Object` 通过、
-    /// 赋给 `String` 报错（f1d + 协变 `c.f()` 钉住守卫）。
+    /// 赋给 `String` 报错。
     #[test]
-    fn varargs_dedupe_f1d_covariant_varargs_call_returns_object() {
+    fn varargs_dedupe_covariant_varargs_call_returns_object() {
         let ok = check(
             r#"
 interface A { String f(String[] a); }
@@ -3504,9 +3504,9 @@ class Main {
         assert_eq!(diags, [(DiagnosticCode::TypeMismatch, "c.f()".to_owned())]);
     }
 
-    /// 可变参数调用走可变参数声明，其 throws 子句必须检查（f1e）。javac 报错。
+    /// 可变参数调用走可变参数声明，其 throws 子句必须检查。javac 报错。
     #[test]
-    fn varargs_dedupe_f1e_varargs_call_checks_throws() {
+    fn varargs_dedupe_varargs_call_checks_throws() {
         let diags = check(
             r#"
 import java.io.IOException;
@@ -3524,10 +3524,10 @@ class Main {
         );
     }
 
-    /// 覆写链上的可变参数调用返回父接口可变参数声明的 `Object`，不能赋给 `String`（f1g）。
+    /// 覆写链上的可变参数调用返回父接口可变参数声明的 `Object`，不能赋给 `String`。
     /// javac 报错。
     #[test]
-    fn varargs_dedupe_f1g_override_chain_varargs_returns_object() {
+    fn varargs_dedupe_override_chain_varargs_returns_object() {
         let diags = check(
             r#"
 interface V { Object f(String... a); }
@@ -3541,10 +3541,10 @@ class Main {
         assert_eq!(diags, [(DiagnosticCode::TypeMismatch, "c.f()".to_owned())]);
     }
 
-    /// 接口的私有方法不被子接口继承，不参与去重；在声明它的接口内部仍可正常调用（f2a）。
+    /// 接口的私有方法不被子接口继承，不参与去重；在声明它的接口内部仍可正常调用。
     /// javac 编译通过。
     #[test]
-    fn varargs_dedupe_f2a_private_interface_varargs_not_inherited() {
+    fn varargs_dedupe_private_interface_varargs_not_inherited() {
         let diags = check(
             r#"
 interface A { void f(String[] a); }
@@ -3564,10 +3564,10 @@ class Main {
         assert!(diags.is_empty(), "{diags:?}");
     }
 
-    /// 即使在同一个嵌套类里可访问，`B` 的私有可变参数方法也不被 `C` 继承，`c.f()` 仍报错（f2b）。
+    /// 即使在同一个嵌套类里可访问，`B` 的私有可变参数方法也不被 `C` 继承，`c.f()` 仍报错。
     /// javac 报错。
     #[test]
-    fn varargs_dedupe_f2b_private_interface_varargs_same_nest_rejected() {
+    fn varargs_dedupe_private_interface_varargs_same_nest_rejected() {
         let diags = check(
             r#"
 class Main {
@@ -3604,10 +3604,10 @@ class Main {
         assert!(diags.is_empty(), "{diags:?}");
     }
 
-    /// 泛型接口方法去重后，索引与候选保持一致，不会把第三个同签名方法漏成歧义未知类型（f3a）。
+    /// 泛型接口方法去重后，索引与候选保持一致，不会把第三个同签名方法漏成歧义未知类型。
     /// javac 报错。
     #[test]
-    fn varargs_dedupe_f3a_generic_dedupe_index_consistent() {
+    fn varargs_dedupe_generic_dedupe_index_consistent() {
         let diags = check(
             r#"
 interface A { <T> T f(T[] a); }
@@ -3628,11 +3628,11 @@ class Main {
         );
     }
 
-    // --- round 2 pass 2: N1（具体类 / 规则 c 不再放行 javac 看不见的接口可变参数声明） ---
+    // --- 具体类 / 规则 c 不再放行 javac 看不见的接口可变参数声明 ---
 
-    /// 具体类实现带 `default f(S[])` 的接口时，无默认方法的父接口 `A` 上的 `f(S...)` 不可见（p7）。
+    /// 具体类实现带 `default f(S[])` 的接口时，无默认方法的父接口 `A` 上的 `f(S...)` 不可见。
     #[test]
-    fn varargs_dedupe_r2_p7_concrete_class_hides_no_default_iface_varargs() {
+    fn varargs_dedupe_concrete_class_hides_no_default_iface_varargs() {
         let diags = check(
             r#"
 class S {}
@@ -3657,9 +3657,9 @@ class Main implements B {
         );
     }
 
-    /// 具体子类继承实现了 `B` 的具体类时，`A.f(S...)` 仍不可见（q16）。
+    /// 具体子类继承实现了 `B` 的具体类时，`A.f(S...)` 仍不可见。
     #[test]
-    fn varargs_dedupe_r2_q16_concrete_subclass_hides_no_default_iface_varargs() {
+    fn varargs_dedupe_concrete_subclass_hides_no_default_iface_varargs() {
         let diags = check(
             r#"
 class S {}
@@ -3675,9 +3675,9 @@ class Main {
         assert_eq!(diags, [(DiagnosticCode::ArgumentMismatch, "f".to_owned())]);
     }
 
-    /// 抽象类继承具体类 `K`（`K` 实现 `B`）时，抽象前缀在 `K` 之前终止，`A` 不可达（q24）。
+    /// 抽象类继承具体类 `K`（`K` 实现 `B`）时，抽象前缀在 `K` 之前终止，`A` 不可达。
     #[test]
-    fn varargs_dedupe_r2_q24_abstract_extending_concrete_hides_no_default_iface_varargs() {
+    fn varargs_dedupe_abstract_extending_concrete_hides_no_default_iface_varargs() {
         let diags = check(
             r#"
 class S {}
@@ -3693,9 +3693,9 @@ class Main {
         assert_eq!(diags, [(DiagnosticCode::ArgumentMismatch, "f".to_owned())]);
     }
 
-    /// 接口里的 `static` 方法不算默认方法，不能让无默认方法的 `A` 在具体类上可见（q25）。
+    /// 接口里的 `static` 方法不算默认方法，不能让无默认方法的 `A` 在具体类上可见。
     #[test]
-    fn varargs_dedupe_r2_q25_iface_static_method_not_default() {
+    fn varargs_dedupe_iface_static_method_not_default() {
         let diags = check(
             r#"
 class S {}
@@ -3713,9 +3713,9 @@ class Main {
         assert_eq!(diags, [(DiagnosticCode::ArgumentMismatch, "f".to_owned())]);
     }
 
-    /// 接口里的 `private` 方法不算默认方法，不能让无默认方法的 `A` 在具体类上可见（q26）。
+    /// 接口里的 `private` 方法不算默认方法，不能让无默认方法的 `A` 在具体类上可见。
     #[test]
-    fn varargs_dedupe_r2_q26_iface_private_method_not_default() {
+    fn varargs_dedupe_iface_private_method_not_default() {
         let diags = check(
             r#"
 class S {}
@@ -3733,9 +3733,9 @@ class Main {
         assert_eq!(diags, [(DiagnosticCode::ArgumentMismatch, "f".to_owned())]);
     }
 
-    /// `record` 是具体类，`A.f(S...)` 不可见（q27b）。
+    /// `record` 是具体类，`A.f(S...)` 不可见。
     #[test]
-    fn varargs_dedupe_r2_q27b_record_concrete_hides_no_default_iface_varargs() {
+    fn varargs_dedupe_record_concrete_hides_no_default_iface_varargs() {
         let diags = check(
             r#"
 class S {}
@@ -3750,9 +3750,9 @@ class Main {
         assert_eq!(diags, [(DiagnosticCode::ArgumentMismatch, "f".to_owned())]);
     }
 
-    /// 匿名类是具体类，`new B() {}.f()` 看不到无默认方法的 `A.f(S...)`（q27c）。
+    /// 匿名类是具体类，`new B() {}.f()` 看不到无默认方法的 `A.f(S...)`。
     #[test]
-    fn varargs_dedupe_r2_q27c_anonymous_class_concrete_hides_no_default_iface_varargs() {
+    fn varargs_dedupe_anonymous_class_concrete_hides_no_default_iface_varargs() {
         let diags = check(
             r#"
 class S {}
@@ -3766,9 +3766,9 @@ class Main {
         assert_eq!(diags, [(DiagnosticCode::ArgumentMismatch, "f".to_owned())]);
     }
 
-    /// 多个父接口均无默认方法时，全部被接口查找阶段过滤（s3r）。
+    /// 多个父接口均无默认方法时，全部被接口查找阶段过滤。
     #[test]
-    fn varargs_dedupe_r2_s3r_multiple_no_default_ifaces_all_hidden() {
+    fn varargs_dedupe_multiple_no_default_ifaces_all_hidden() {
         let diags = check(
             r#"
 class S {}
@@ -3784,9 +3784,9 @@ class Main {
         assert_eq!(diags, [(DiagnosticCode::ArgumentMismatch, "f".to_owned())]);
     }
 
-    /// 具体类实现以 `default f(S[])` 覆写 `A`/`B` 的子接口 `E` 时，`B.f(S...)` 不可见（s6r）。
+    /// 具体类实现以 `default f(S[])` 覆写 `A`/`B` 的子接口 `E` 时，`B.f(S...)` 不可见。
     #[test]
-    fn varargs_dedupe_r2_s6r_concrete_class_default_override_hides_no_default_varargs() {
+    fn varargs_dedupe_concrete_class_default_override_hides_no_default_varargs() {
         let diags = check(
             r#"
 class S {}
@@ -3802,11 +3802,11 @@ class Main {
         assert_eq!(diags, [(DiagnosticCode::ArgumentMismatch, "f".to_owned())]);
     }
 
-    // --- round 2 pass 2: N2（javac 看得见的可变参数声明不再误报） ---
+    // --- javac 看得见的可变参数声明不再误报 ---
 
-    /// 抽象父类声明抽象 `f(S[])` 但本身不是接口 `V` 的子类型时，不遮蔽 `L` 实现的 `V.f(S...)`（p1）。
+    /// 抽象父类声明抽象 `f(S[])` 但本身不是接口 `V` 的子类型时，不遮蔽 `L` 实现的 `V.f(S...)`。
     #[test]
-    fn varargs_dedupe_r2_p1_unrelated_abstract_superclass_keeps_iface_varargs() {
+    fn varargs_dedupe_unrelated_abstract_superclass_keeps_iface_varargs() {
         let diags = check(
             r#"
 class S {}
@@ -3821,9 +3821,9 @@ class Main {
         assert!(diags.is_empty(), "{diags:?}");
     }
 
-    /// 隔代抽象父类声明抽象 `f(S[])` 且与 `I` 无子类型关系时，不遮蔽 `L` 实现的 `I.f(S...)`（p18）。
+    /// 隔代抽象父类声明抽象 `f(S[])` 且与 `I` 无子类型关系时，不遮蔽 `L` 实现的 `I.f(S...)`。
     #[test]
-    fn varargs_dedupe_r2_p18_indirect_unrelated_abstract_superclass_keeps_iface_varargs() {
+    fn varargs_dedupe_indirect_unrelated_abstract_superclass_keeps_iface_varargs() {
         let diags = check(
             r#"
 class S {}
@@ -3839,9 +3839,9 @@ class Main {
         assert!(diags.is_empty(), "{diags:?}");
     }
 
-    /// 父类里的静态可变参数方法在子类以同签名静态数组方法隐藏后，仍参与 phase 3（p4）。
+    /// 父类里的静态可变参数方法在子类以同签名静态数组方法隐藏后，仍参与 phase 3。
     #[test]
-    fn varargs_dedupe_r2_p4_hidden_static_varargs_visible() {
+    fn varargs_dedupe_hidden_static_varargs_visible() {
         let diags = check(
             r#"
 class S {}
@@ -3855,9 +3855,9 @@ class Main {
         assert!(diags.is_empty(), "{diags:?}");
     }
 
-    /// 隐藏的静态可变参数方法在非限定、类型限定、实例限定调用下都可用（s1）。
+    /// 隐藏的静态可变参数方法在非限定、类型限定、实例限定调用下都可用。
     #[test]
-    fn varargs_dedupe_r2_s1_hidden_static_varargs_all_call_forms() {
+    fn varargs_dedupe_hidden_static_varargs_all_call_forms() {
         let diags = check(
             r#"
 class S {}
@@ -3877,9 +3877,9 @@ class Main {
         assert!(diags.is_empty(), "{diags:?}");
     }
 
-    /// 静态可变参数覆写数组方法与隔代子类调用被隐藏的静态可变参数方法均通过（q20）。
+    /// 静态可变参数覆写数组方法与隔代子类调用被隐藏的静态可变参数方法均通过。
     #[test]
-    fn varargs_dedupe_r2_q20_static_varargs_override_and_grandchild() {
+    fn varargs_dedupe_static_varargs_override_and_grandchild() {
         let diags = check(
             r#"
 class S {}
@@ -3900,9 +3900,9 @@ class Main {
         assert!(diags.is_empty(), "{diags:?}");
     }
 
-    /// 逐候选评估规则 (b)：`K` 遮蔽了 `V1`（返回 `String`），未遮蔽 `V2`（返回 `Object`），`l.f()` 返回 `Object`（s4）。
+    /// 逐候选评估规则 (b)：`K` 遮蔽了 `V1`（返回 `String`），未遮蔽 `V2`（返回 `Object`），`l.f()` 返回 `Object`。
     #[test]
-    fn varargs_dedupe_r2_s4_per_candidate_b_keeps_unrelated_iface_varargs() {
+    fn varargs_dedupe_per_candidate_b_keeps_unrelated_iface_varargs() {
         let diags = check(
             r#"
 class S {}
@@ -3918,9 +3918,9 @@ class Main {
         assert!(diags.is_empty(), "{diags:?}");
     }
 
-    /// 与 s4 相同的类型层次下，`V1` 被 `K` 遮蔽，仅剩 `V2.f` 返回 `Object`，赋给 `String` 报类型不匹配（s4r）。
+    /// 与上一个测试相同的类型层次下，`V1` 被 `K` 遮蔽，仅剩 `V2.f` 返回 `Object`，赋给 `String` 报类型不匹配。
     #[test]
-    fn varargs_dedupe_r2_s4r_per_candidate_b_uses_surviving_return_type() {
+    fn varargs_dedupe_per_candidate_b_uses_surviving_return_type() {
         let diags = check(
             r#"
 class S {}
@@ -3936,11 +3936,11 @@ class Main {
         assert_eq!(diags, [(DiagnosticCode::TypeMismatch, "l.f()".to_owned())]);
     }
 
-    // --- round 2 pass 2: N3（有 `varargs_only` 候选时不适用调用仍须报错） ---
+    // --- 有 `varargs_only` 候选时不适用调用仍须报错 ---
 
-    /// 候选列表含 `varargs_only` 时，实参个数与类型均不适用仍报实参不匹配（q31）。
+    /// 候选列表含 `varargs_only` 时，实参个数与类型均不适用仍报实参不匹配。
     #[test]
-    fn varargs_dedupe_r2_q31_inapplicable_arity_with_varargs_only() {
+    fn varargs_dedupe_inapplicable_arity_with_varargs_only() {
         let diags = check(
             r#"
 class S {}
@@ -3955,9 +3955,9 @@ class Main {
         assert_eq!(diags, [(DiagnosticCode::ArgumentMismatch, "f".to_owned())]);
     }
 
-    /// 候选列表含 `varargs_only` 时，混合实参与单实参类型不匹配都必须报错（q33）。
+    /// 候选列表含 `varargs_only` 时，混合实参与单实参类型不匹配都必须报错。
     #[test]
-    fn varargs_dedupe_r2_q33_inapplicable_type_with_varargs_only() {
+    fn varargs_dedupe_inapplicable_type_with_varargs_only() {
         let diags = check(
             r#"
 class S {}
@@ -3981,11 +3981,11 @@ class Main {
         );
     }
 
-    // --- round 2 pass 2: 钉住守卫（f7dfb4d 上已绿，修改后必须继续绿） ---
+    // --- 守卫：下面这些形状本来就对，不能改坏 ---
 
-    /// 抽象类实现 `B` 时，`A` 从抽象前缀可达（q1）。
+    /// 抽象类实现 `B` 时，`A` 从抽象前缀可达。
     #[test]
-    fn varargs_dedupe_r2_pin_q1_abstract_class_reaches_iface_varargs() {
+    fn varargs_dedupe_abstract_class_reaches_iface_varargs() {
         let diags = check(
             r#"
 class S {}
@@ -4000,9 +4000,9 @@ class Main {
         assert!(diags.is_empty(), "{diags:?}");
     }
 
-    /// 子接口继承 `B` 时，`A` 从抽象前缀可达（q2）。
+    /// 子接口继承 `B` 时，`A` 从抽象前缀可达。
     #[test]
-    fn varargs_dedupe_r2_pin_q2_subinterface_reaches_iface_varargs() {
+    fn varargs_dedupe_subinterface_reaches_iface_varargs() {
         let diags = check(
             r#"
 class S {}
@@ -4017,9 +4017,9 @@ class Main {
         assert!(diags.is_empty(), "{diags:?}");
     }
 
-    /// 接口 `A` 声明了任意其他 `default` 方法时，即使接收者是具体类也可见（q8）。
+    /// 接口 `A` 声明了任意其他 `default` 方法时，即使接收者是具体类也可见。
     #[test]
-    fn varargs_dedupe_r2_pin_q8_iface_with_other_default_method_visible() {
+    fn varargs_dedupe_iface_with_other_default_method_visible() {
         let diags = check(
             r#"
 class S {}
@@ -4037,9 +4037,9 @@ class Main {
         assert!(diags.is_empty(), "{diags:?}");
     }
 
-    /// 接口 `A` 的 `f(S...)` 本身是 `default` 方法时，具体类上也可见（q13）。
+    /// 接口 `A` 的 `f(S...)` 本身是 `default` 方法时，具体类上也可见。
     #[test]
-    fn varargs_dedupe_r2_pin_q13_iface_with_default_varargs_visible() {
+    fn varargs_dedupe_iface_with_default_varargs_visible() {
         let diags = check(
             r#"
 class S {}
@@ -4054,9 +4054,9 @@ class Main {
         assert!(diags.is_empty(), "{diags:?}");
     }
 
-    /// 抽象类继承具体类 `K` 但直接 `implements A` 时，`A` 从抽象前缀可达（q24b）。
+    /// 抽象类继承具体类 `K` 但直接 `implements A` 时，`A` 从抽象前缀可达。
     #[test]
-    fn varargs_dedupe_r2_pin_q24b_abstract_subclass_directly_implements_varargs_iface() {
+    fn varargs_dedupe_abstract_subclass_directly_implements_varargs_iface() {
         let diags = check(
             r#"
 class S {}
@@ -4072,9 +4072,9 @@ class Main {
         assert!(diags.is_empty(), "{diags:?}");
     }
 
-    /// `enum` 属于抽象前缀，`En.X.f()` 看得到 `A.f(S...)`（q27）。
+    /// `enum` 属于抽象前缀，`En.X.f()` 看得到 `A.f(S...)`。
     #[test]
-    fn varargs_dedupe_r2_pin_q27_enum_reaches_iface_varargs() {
+    fn varargs_dedupe_enum_reaches_iface_varargs() {
         let diags = check(
             r#"
 class S {}
@@ -4089,9 +4089,9 @@ class Main {
         assert!(diags.is_empty(), "{diags:?}");
     }
 
-    /// 逐候选评估规则 (c)：`A` 无默认方法被过滤，`A2` 有默认方法存活，`m.f()` 通过（s3）。
+    /// 逐候选评估规则 (c)：`A` 无默认方法被过滤，`A2` 有默认方法存活，`m.f()` 通过。
     #[test]
-    fn varargs_dedupe_r2_pin_s3_per_candidate_c_keeps_iface_with_default() {
+    fn varargs_dedupe_per_candidate_c_keeps_iface_with_default() {
         let diags = check(
             r#"
 class S {}
@@ -4110,9 +4110,9 @@ class Main {
         assert!(diags.is_empty(), "{diags:?}");
     }
 
-    /// 抽象父类 `K` 自身实现了 `V` 并以抽象 `f(S[])` 覆写时，遮蔽 `V.f(S...)`（p3）。
+    /// 抽象父类 `K` 自身实现了 `V` 并以抽象 `f(S[])` 覆写时，遮蔽 `V.f(S...)`。
     #[test]
-    fn varargs_dedupe_r2_pin_p3_related_abstract_superclass_hides_iface_varargs() {
+    fn varargs_dedupe_related_abstract_superclass_hides_iface_varargs() {
         let diags = check(
             r#"
 class S {}
@@ -4127,9 +4127,9 @@ class Main {
         assert_eq!(diags, [(DiagnosticCode::ArgumentMismatch, "f".to_owned())]);
     }
 
-    /// 具体父类的非静态 `f(S[])` 覆写祖父类的 `f(S...)`，对子类 `R` 遮蔽可变参数版本（p5）。
+    /// 具体父类的非静态 `f(S[])` 覆写祖父类的 `f(S...)`，对子类 `R` 遮蔽可变参数版本。
     #[test]
-    fn varargs_dedupe_r2_pin_p5_concrete_superclass_hides_super_varargs() {
+    fn varargs_dedupe_concrete_superclass_hides_super_varargs() {
         let diags = check(
             r#"
 class S {}
@@ -4144,9 +4144,9 @@ class Main {
         assert_eq!(diags, [(DiagnosticCode::ArgumentMismatch, "f".to_owned())]);
     }
 
-    /// 具体类 `M` 自身声明 `f(S[])` 时，遮蔽经抽象父类继承的接口可变参数方法（q19）。
+    /// 具体类 `M` 自身声明 `f(S[])` 时，遮蔽经抽象父类继承的接口可变参数方法。
     #[test]
-    fn varargs_dedupe_r2_pin_q19_concrete_receiver_class_hides_iface_varargs() {
+    fn varargs_dedupe_concrete_receiver_class_hides_iface_varargs() {
         let diags = check(
             r#"
 class S {}
@@ -4162,9 +4162,9 @@ class Main {
         assert_eq!(diags, [(DiagnosticCode::ArgumentMismatch, "f".to_owned())]);
     }
 
-    /// 父类里的 `private static` 可变参数方法不被继承，即使同嵌套类也不参与 `Q.f()`（s2）。
+    /// 父类里的 `private static` 可变参数方法不被继承，即使同嵌套类也不参与 `Q.f()`。
     #[test]
-    fn varargs_dedupe_r2_pin_s2_private_static_superclass_varargs_not_inherited() {
+    fn varargs_dedupe_private_static_superclass_varargs_not_inherited() {
         let diags = check(
             r#"
 class Main {
@@ -4181,9 +4181,9 @@ class Main {
         assert_eq!(diags, [(DiagnosticCode::ArgumentMismatch, "f".to_owned())]);
     }
 
-    /// 实现类自身声明 `f(S[])` 时，非限定调用 `f()` 被规则 (b) 遮蔽（s5）。
+    /// 实现类自身声明 `f(S[])` 时，非限定调用 `f()` 被规则 (b) 遮蔽。
     #[test]
-    fn varargs_dedupe_r2_pin_s5_receiver_class_impl_hides_iface_varargs() {
+    fn varargs_dedupe_receiver_class_impl_hides_iface_varargs() {
         let diags = check(
             r#"
 class S {}
@@ -4199,9 +4199,9 @@ class Impl implements C {
         assert_eq!(diags, [(DiagnosticCode::ArgumentMismatch, "f".to_owned())]);
     }
 
-    /// 抽象类 `R2` 实现 `E` 时 `r2.f()` 通过，接收者是 `E` 自身时 `e.f()` 被规则 (b) 拒绝（s6）。
+    /// 抽象类 `R2` 实现 `E` 时 `r2.f()` 通过，接收者是 `E` 自身时 `e.f()` 被规则 (b) 拒绝。
     #[test]
-    fn varargs_dedupe_r2_pin_s6_abstract_impl_accepts_but_receiver_iface_rejects() {
+    fn varargs_dedupe_abstract_impl_accepts_but_receiver_iface_rejects() {
         let ok = check(
             r#"
 class S {}
@@ -4234,9 +4234,9 @@ class Main {
         assert_eq!(diags, [(DiagnosticCode::ArgumentMismatch, "f".to_owned())]);
     }
 
-    /// 静态导入遵循隐藏规则（JLS §7.5.3）：`import static p.Q.f;` 不带入被 `Q.f(S[])` 隐藏的 `P.f(S...)`（q30）。
+    /// 静态导入遵循隐藏规则（JLS §7.5.3）：`import static p.Q.f;` 不带入被 `Q.f(S[])` 隐藏的 `P.f(S...)`。
     #[test]
-    fn varargs_dedupe_r2_pin_q30_static_import_hides_superclass_varargs() {
+    fn varargs_dedupe_static_import_hides_superclass_varargs() {
         let diags = check(
             r#"
 package p;
@@ -4252,9 +4252,9 @@ class Main {
         assert_eq!(diags, [(DiagnosticCode::ArgumentMismatch, "f".to_owned())]);
     }
 
-    /// 协变返回取代 `primary` 时同步更新 `slot.params`，避免第三个泛型同签名接口方法漏去重（p12）。
+    /// 协变返回取代 `primary` 时同步更新 `slot.params`，避免第三个泛型同签名接口方法漏去重。
     #[test]
-    fn varargs_dedupe_r2_pin_p12_slot_params_updated_on_covariant_replacement() {
+    fn varargs_dedupe_slot_params_updated_on_covariant_replacement() {
         let diags = check(
             r#"
 interface A { <T> Object f(T[] a); }
@@ -4275,11 +4275,11 @@ class Main {
         );
     }
 
-    // --- round 3: 规则 (a) 包边界、类型变量 site、规则 (b) 父类链遍历与擦除覆写 ---
+    // --- 规则 (a) 包边界、类型变量 site、规则 (b) 父类链遍历与擦除覆写 ---
 
-    /// 跨包的包私有静态可变参数方法不被子类继承，不作为 `varargs_only` 候选（f1-pkgstatic-acc）。
+    /// 跨包的包私有静态可变参数方法不被子类继承，不作为 `varargs_only` 候选。
     #[test]
-    fn varargs_dedupe_r3_f1_pkgstatic_other_package_not_inherited() {
+    fn varargs_dedupe_pkgstatic_other_package_not_inherited() {
         let errors = errors_in_all_files(
             r#"
 //- /p/P.java
@@ -4299,9 +4299,9 @@ class Main { Integer g() { return q.Q.f(); } }
         assert!(errors.is_empty(), "{errors:?}");
     }
 
-    /// 跨包的包私有静态可变参数方法不被继承，期望返回 `String` 仍报类型不匹配（f1-pkgstatic-rej）。
+    /// 跨包的包私有静态可变参数方法不被继承，期望返回 `String` 仍报类型不匹配。
     #[test]
-    fn varargs_dedupe_r3_f1_pkgstatic_other_package_still_reported() {
+    fn varargs_dedupe_pkgstatic_other_package_still_reported() {
         let errors = errors_in_all_files(
             r#"
 //- /p/P.java
@@ -4328,9 +4328,9 @@ class Main { String g() { return q.Q.f(); } }
         );
     }
 
-    /// 父类链中间经过其他包的类时，即便两端同包，包私有静态可变参数方法也不被继承（a2-pkgstatic-mid）。
+    /// 父类链中间经过其他包的类时，即便两端同包，包私有静态可变参数方法也不被继承。
     #[test]
-    fn varargs_dedupe_r3_a2_pkgstatic_middle_class_other_package() {
+    fn varargs_dedupe_pkgstatic_middle_class_other_package() {
         let ok = errors_in_all_files(
             r#"
 //- /p/P.java
@@ -4381,9 +4381,9 @@ class Main { String g() { return Q.f(); } }
         );
     }
 
-    /// 子类体内的非限定静态调用同样不继承跨包的包私有静态可变参数方法（a8-pkgstatic-unqual）。
+    /// 子类体内的非限定静态调用同样不继承跨包的包私有静态可变参数方法。
     #[test]
-    fn varargs_dedupe_r3_a8_pkgstatic_unqualified() {
+    fn varargs_dedupe_pkgstatic_unqualified() {
         let ok = errors_in_all_files(
             r#"
 //- /p/P.java
@@ -4424,9 +4424,9 @@ public class Q extends p.P {
         );
     }
 
-    /// 类型变量上界是具体类时，按上界应用规则 (c) 隐藏无默认方法接口上的可变参数声明（p1-tvar-concrete-acc）。
+    /// 类型变量上界是具体类时，按上界应用规则 (c) 隐藏无默认方法接口上的可变参数声明。
     #[test]
-    fn varargs_dedupe_r3_p1_tvar_concrete_bound() {
+    fn varargs_dedupe_tvar_concrete_bound() {
         let errors = errors_in_all_files(
             r#"
 //- /Main.java
@@ -4442,9 +4442,9 @@ class Main {
         assert!(errors.is_empty(), "{errors:?}");
     }
 
-    /// 类型变量上界是接口且自身覆写为数组形参时，按上界应用规则 (b) 隐藏父接口可变参数声明（p2-tvar-iface-acc）。
+    /// 类型变量上界是接口且自身覆写为数组形参时，按上界应用规则 (b) 隐藏父接口可变参数声明。
     #[test]
-    fn varargs_dedupe_r3_p2_tvar_interface_bound() {
+    fn varargs_dedupe_tvar_interface_bound() {
         let errors = errors_in_all_files(
             r#"
 //- /Main.java
@@ -4459,9 +4459,9 @@ class Main {
         assert!(errors.is_empty(), "{errors:?}");
     }
 
-    /// 多上界类型变量（交叉类型）不产生 `varargs_only` 候选（p5-intersection-acc）。
+    /// 多上界类型变量（交叉类型）不产生 `varargs_only` 候选。
     #[test]
-    fn varargs_dedupe_r3_p5_intersection_receiver() {
+    fn varargs_dedupe_intersection_receiver() {
         let errors = errors_in_all_files(
             r#"
 //- /Main.java
@@ -4476,9 +4476,9 @@ class Main {
         assert!(errors.is_empty(), "{errors:?}");
     }
 
-    /// 链式单上界类型变量（`T extends U, U extends M`）与类类型参数均沿上界解析 site（t1-tvar-chain-acc）。
+    /// 链式单上界类型变量（`T extends U, U extends M`）与类类型参数均沿上界解析 site。
     #[test]
-    fn varargs_dedupe_r3_t1_tvar_bound_chain() {
+    fn varargs_dedupe_tvar_bound_chain() {
         let errors = errors_in_all_files(
             r#"
 //- /Main.java
@@ -4494,9 +4494,9 @@ class Main {
         assert!(errors.is_empty(), "{errors:?}");
     }
 
-    /// 父类抽象重声明不阻断规则 (b) 继续向上找祖父类的具体实现（p3-reabstract）。
+    /// 父类抽象重声明不阻断规则 (b) 继续向上找祖父类的具体实现。
     #[test]
-    fn varargs_dedupe_r3_p3_reabstract_concrete_above() {
+    fn varargs_dedupe_reabstract_concrete_above() {
         let ok = errors_in_all_files(
             r#"
 //- /Main.java
@@ -4529,9 +4529,9 @@ class Main { String g(L l) { return l.f(); } }
         );
     }
 
-    /// 连续两层无关抽象重声明时，规则 (b) 仍继续向上命中祖父类的具体方法（b2-reabstract-twice）。
+    /// 连续两层无关抽象重声明时，规则 (b) 仍继续向上命中祖父类的具体方法。
     #[test]
-    fn varargs_dedupe_r3_b2_reabstract_twice() {
+    fn varargs_dedupe_reabstract_twice() {
         let ok = errors_in_all_files(
             r#"
 //- /Main.java
@@ -4566,9 +4566,9 @@ class Main { String g(L l) { return l.f(); } }
         );
     }
 
-    /// 抽象重声明下的非限定调用同样隐藏接口可变参数方法（b5-reabstract-unqual-rej）。
+    /// 抽象重声明下的非限定调用同样隐藏接口可变参数方法。
     #[test]
-    fn varargs_dedupe_r3_b5_reabstract_unqualified() {
+    fn varargs_dedupe_reabstract_unqualified() {
         let errors = errors_in_all_files(
             r#"
 //- /Main.java
@@ -4588,9 +4588,9 @@ abstract class L extends K implements V { String g() { return f(); } }
         );
     }
 
-    /// 泛型方法经抽象重声明后，规则 (b) 按擦除形参命中上层具体泛型方法（b8-reabstract-generic-method-rej）。
+    /// 泛型方法经抽象重声明后，规则 (b) 按擦除形参命中上层具体泛型方法。
     #[test]
-    fn varargs_dedupe_r3_b8_reabstract_generic_method() {
+    fn varargs_dedupe_reabstract_generic_method() {
         let errors = errors_in_all_files(
             r#"
 //- /Main.java
@@ -4611,9 +4611,9 @@ class Main { String g(L l) { return l.f(); } }
         );
     }
 
-    /// 经由类型变量调用跨包子类静态方法时，包边界规则在 site 上生效（a10-pkgstatic-tvar-acc）。
+    /// 经由类型变量调用跨包子类静态方法时，包边界规则在 site 上生效。
     #[test]
-    fn varargs_dedupe_r3_a10_pkgstatic_through_type_variable() {
+    fn varargs_dedupe_pkgstatic_through_type_variable() {
         let errors = errors_in_all_files(
             r#"
 //- /p/P.java
@@ -4633,9 +4633,9 @@ class Main { <T extends q.Q> Integer g(T t) { return t.f(); } }
         assert!(errors.is_empty(), "{errors:?}");
     }
 
-    /// 父类原始类型方法按擦除覆写接口参数化可变参数方法，规则 (b) 跨 slot 遮蔽（e2-raw-list）。
+    /// 父类原始类型方法按擦除覆写接口参数化可变参数方法，规则 (b) 跨 slot 遮蔽。
     #[test]
-    fn varargs_dedupe_r3_e2_erased_override() {
+    fn varargs_dedupe_erased_override() {
         let ok = errors_in_all_files(
             r#"
 //- /Main.java
@@ -4670,11 +4670,11 @@ class Main { String g(L l) { return l.f(); } }
         );
     }
 
-    // --- round 3 pins（防止规则过度遮蔽） ---
+    // --- 守卫：防止规则过度遮蔽 ---
 
-    /// 同包父类的包私有静态可变参数方法仍被继承且优先于更宽泛重载（a3-pkgstatic-same）。
+    /// 同包父类的包私有静态可变参数方法仍被继承且优先于更宽泛重载。
     #[test]
-    fn varargs_dedupe_r3_pin_a3_pkgstatic_same_package_visible() {
+    fn varargs_dedupe_pkgstatic_same_package_visible() {
         let ok = errors_in_all_files(
             r#"
 //- /p/Main.java
@@ -4711,9 +4711,9 @@ class Main { Integer g() { return Q.f(); } }
         );
     }
 
-    /// 跨包 `protected static` 可变参数方法被子类继承，在子类内可见（a7-protstatic-sub-acc）。
+    /// 跨包 `protected static` 可变参数方法被子类继承，在子类内可见。
     #[test]
-    fn varargs_dedupe_r3_pin_a7_protected_static_from_subclass() {
+    fn varargs_dedupe_protected_static_from_subclass() {
         let errors = errors_in_all_files(
             r#"
 //- /p/P.java
@@ -4732,9 +4732,9 @@ public class Q extends p.P {
         assert!(errors.is_empty(), "{errors:?}");
     }
 
-    /// 跨包 `protected static` 方法被继承但调用点在第三包不可访问时由 `without_inaccessible` 过滤（a5-protstatic-outside）。
+    /// 跨包 `protected static` 方法被继承但调用点在第三包不可访问时由 `without_inaccessible` 过滤。
     #[test]
-    fn varargs_dedupe_r3_pin_a5_protected_static_inaccessible() {
+    fn varargs_dedupe_protected_static_inaccessible() {
         let ok = errors_in_all_files(
             r#"
 //- /p/P.java
@@ -4779,9 +4779,9 @@ class Main { String g() { return q.Q.f(); } }
         );
     }
 
-    /// 单上界类型变量接收者保留上界接口上可见的可变参数方法（t2-tvar-visible）。
+    /// 单上界类型变量接收者保留上界接口上可见的可变参数方法。
     #[test]
-    fn varargs_dedupe_r3_pin_t2_tvar_single_bound_keeps_varargs() {
+    fn varargs_dedupe_tvar_single_bound_keeps_varargs() {
         let ok = errors_in_all_files(
             r#"
 //- /Main.java
@@ -4825,9 +4825,9 @@ class Main {
         );
     }
 
-    /// 类型变量上界是抽象类时仍经由抽象前缀可达接口可变参数方法（t6-tvar-abstract-prefix-acc）。
+    /// 类型变量上界是抽象类时仍经由抽象前缀可达接口可变参数方法。
     #[test]
-    fn varargs_dedupe_r3_pin_t6_tvar_abstract_class_bound() {
+    fn varargs_dedupe_tvar_abstract_class_bound() {
         let errors = errors_in_all_files(
             r#"
 //- /Main.java
@@ -4843,9 +4843,9 @@ class Main {
         assert!(errors.is_empty(), "{errors:?}");
     }
 
-    /// 类型变量上界是具体类时，带默认方法的接口 `A` 上的可变参数声明仍可见（t7-tvar-default-phase-acc）。
+    /// 类型变量上界是具体类时，带默认方法的接口 `A` 上的可变参数声明仍可见。
     #[test]
-    fn varargs_dedupe_r3_pin_t7_tvar_default_phase() {
+    fn varargs_dedupe_tvar_default_phase() {
         let errors = errors_in_all_files(
             r#"
 //- /Main.java
@@ -4861,9 +4861,9 @@ class Main {
         assert!(errors.is_empty(), "{errors:?}");
     }
 
-    /// 直接实现 `V` 的抽象父类重声明为数组形参时，规则 (b) 仍遮蔽 `V.f(String...)`（b1-direct-abstract-acc）。
+    /// 直接实现 `V` 的抽象父类重声明为数组形参时，规则 (b) 仍遮蔽 `V.f(String...)`。
     #[test]
-    fn varargs_dedupe_r3_pin_b1_direct_abstract_override_hides() {
+    fn varargs_dedupe_direct_abstract_override_hides() {
         let errors = errors_in_all_files(
             r#"
 //- /Main.java
@@ -4876,9 +4876,9 @@ class Main { Integer g(L l) { return l.f(); } }
         assert!(errors.is_empty(), "{errors:?}");
     }
 
-    /// 与 `V` 无关的抽象父类仅声明抽象 `f(String[])`（上方无具体实现）时，`V.f(String...)` 仍可见（b3-abstract-only-visible）。
+    /// 与 `V` 无关的抽象父类仅声明抽象 `f(String[])`（上方无具体实现）时，`V.f(String...)` 仍可见。
     #[test]
-    fn varargs_dedupe_r3_pin_b3_unrelated_abstract_keeps_varargs() {
+    fn varargs_dedupe_unrelated_abstract_keeps_varargs() {
         let ok = errors_in_all_files(
             r#"
 //- /Main.java
@@ -4909,9 +4909,9 @@ class Main { Integer g(L l) { return l.f(); } }
         );
     }
 
-    /// 中间类实现 `V` 且子类再抽象重声明时，父类链命中具体实现或直接覆写均遮蔽 `V.f`（b4-reabstract-mid-iface-acc）。
+    /// 中间类实现 `V` 且子类再抽象重声明时，父类链命中具体实现或直接覆写均遮蔽 `V.f`。
     #[test]
-    fn varargs_dedupe_r3_pin_b4_reabstract_below_interface() {
+    fn varargs_dedupe_reabstract_below_interface() {
         let errors = errors_in_all_files(
             r#"
 //- /Main.java
@@ -4926,9 +4926,9 @@ class Main { Integer g(N n) { return n.f(); } Integer h(K k) { return k.f(); } }
         assert!(errors.is_empty(), "{errors:?}");
     }
 
-    /// 泛型子类继承具体父类 `f(Object[])` 并实现 `B<T>` 时，擦除一致遮蔽 `B.f(T...)`（e3-generic-class-acc）。
+    /// 泛型子类继承具体父类 `f(Object[])` 并实现 `B<T>` 时，擦除一致遮蔽 `B.f(T...)`。
     #[test]
-    fn varargs_dedupe_r3_pin_e3_generic_class_erased_override() {
+    fn varargs_dedupe_generic_class_erased_override() {
         let errors = errors_in_all_files(
             r#"
 //- /Main.java
@@ -4942,9 +4942,9 @@ class Main { Integer g(L<Object> l) { return l.f(); } }
         assert!(errors.is_empty(), "{errors:?}");
     }
 
-    /// 枚举属于抽象前缀，仍可达实现接口上的可变参数声明（g2-enum-acc）。
+    /// 枚举属于抽象前缀，仍可达实现接口上的可变参数声明。
     #[test]
-    fn varargs_dedupe_r3_pin_g2_enum_reaches_iface_varargs() {
+    fn varargs_dedupe_enum_constant_body_reaches_iface_varargs() {
         let errors = errors_in_all_files(
             r#"
 //- /Main.java
@@ -4955,5 +4955,224 @@ class Main { String k(E e) { return e.f("a", "b"); } }
 "#,
         );
         assert!(errors.is_empty(), "{errors:?}");
+    }
+
+    // --- 规则 (b) 的覆写判断：声明处与接收者上各比一次签名、擦除只有一个方向、实现必须是 site 的成员 ---
+
+    /// 在 `decls` 之后接上 `class Main { <ret> g(<receiver> l) { return l.f(); } }`：返回类型写 `ok` 时
+    /// 没有错误，写 `bad` 时报类型不匹配。
+    fn assert_varargs_call_returns(decls: &str, receiver: &str, ok: &str, bad: &str) {
+        let run = |ret: &str| {
+            errors_in_all_files(&format!(
+                "\n//- /Main.java\n{decls}\nclass Main {{ {ret} g({receiver} l) {{ return l.f(); }} }}\n"
+            ))
+        };
+        let accepted = run(ok);
+        assert!(accepted.is_empty(), "{receiver} -> {ok}: {accepted:?}");
+        assert_eq!(
+            run(bad),
+            [(
+                "/Main.java".to_owned(),
+                DiagnosticCode::TypeMismatch,
+                "l.f()".to_owned(),
+            )],
+            "{receiver} -> {bad}",
+        );
+    }
+
+    /// `L<T> extends P<T>` 里 `P.f(T[])` 在 `L` 的声明处不是 `B.f(Box<String>...)` 的子签名，不遮蔽它：
+    /// 接收者把 `T` 换成 `Box<Integer>`（擦除后相同）或 `Box<String>`（代换后相同）都一样，
+    /// `l.f()` 选中最具体的 `B.f(Box<String>...)`。
+    #[test]
+    fn varargs_dedupe_generic_superclass_method_not_an_implementation_at_declaration() {
+        let decls = r#"
+class Root {} class Bag<X> extends Root {} class Box<X> extends Bag<X> {}
+abstract class P<T> { public String f(T[] a) { return ""; } }
+interface A { String f(Box<String>[] a); Integer f(Bag<String>[] a); }
+interface B { String f(Box<String>... a); Integer f(Bag<String>... a); }
+abstract class L<T> extends P<T> implements A, B { public String f(Root... a) { return ""; } }
+"#;
+        assert_varargs_call_returns(decls, "L<Box<Integer>>", "String", "Integer");
+        assert_varargs_call_returns(decls, "L<Box<String>>", "String", "Integer");
+    }
+
+    /// `L extends P<Box<String>>` 时 `P.f(T[])` 在 `L` 的声明处就是 `f(Box<String>[])`，实现并遮蔽
+    /// `B.f(Box<String>...)`，`l.f()` 落到 `B.f(Bag<String>...)`。
+    #[test]
+    fn varargs_dedupe_generic_superclass_method_implements_at_declaration() {
+        let decls = r#"
+class Root {} class Bag<X> extends Root {} class Box<X> extends Bag<X> {}
+abstract class P<T> { public String f(T[] a) { return ""; } }
+interface A { String f(Box<String>[] a); Integer f(Bag<String>[] a); }
+interface B { String f(Box<String>... a); Integer f(Bag<String>... a); }
+abstract class L extends P<Box<String>> implements A, B { public String f(Root... a) { return ""; } }
+"#;
+        assert_varargs_call_returns(decls, "L", "Integer", "String");
+    }
+
+    /// 形参是原始类型的 `P.f(Box[])` 等于 `B.f(Box<String>...)` 签名的擦除，是它的子签名，遮蔽它。
+    #[test]
+    fn varargs_dedupe_erased_superclass_method_hides_parameterized_varargs() {
+        let decls = r#"
+class Root {} class Bag<X> extends Root {} class Box<X> extends Bag<X> {}
+abstract class P { public String f(Box[] a) { return ""; } }
+interface A { String f(Box<String>[] a); Integer f(Bag<String>[] a); }
+interface B { String f(Box<String>... a); Integer f(Bag<String>... a); }
+abstract class L extends P implements A, B { public String f(Root... a) { return ""; } }
+"#;
+        assert_varargs_call_returns(decls, "L", "Integer", "String");
+    }
+
+    /// `G.f(Object[])` 在 `L<T>` 的声明处按擦除实现 `B.f(T...)`，但遮蔽与否还要在接收者上再比一次：
+    /// `L<Object>` 上签名仍相同，遮蔽；`L<String>` 上 `f(Object[])` 不是 `f(String[])` 的子签名，
+    /// `B.f(String...)` 可见且最具体。通配符接收者按上界的擦除比。
+    #[test]
+    fn varargs_dedupe_override_rechecked_on_receiver() {
+        let decls = r#"
+interface A<T> { String f(T[] a); }
+interface B<T> { String f(T... a); }
+abstract class G { public String f(Object[] a) { return ""; } public Integer f(CharSequence... a) { return 1; } }
+abstract class L<T> extends G implements A<T>, B<T> {}
+"#;
+        assert_varargs_call_returns(decls, "L<Object>", "Integer", "String");
+        assert_varargs_call_returns(decls, "L<String>", "String", "Integer");
+        assert_varargs_call_returns(decls, "L<?>", "Integer", "String");
+        assert_varargs_call_returns(decls, "L<? extends String>", "String", "Integer");
+    }
+
+    /// 父类链上第一个含覆写者的类说了算：`G.f(Object[])` 在 `L<String>` 上不遮蔽 `B.f(String...)`，
+    /// 更上面 `G0.f(String[])` 签名相同也不再看。
+    #[test]
+    fn varargs_dedupe_first_overrider_in_superclass_chain_decides() {
+        let decls = r#"
+interface A<T> { String f(T[] a); }
+interface B<T> { String f(T... a); }
+abstract class G0 { public String f(String[] a) { return ""; } }
+abstract class G extends G0 { public String f(Object[] a) { return ""; } public Integer f(CharSequence... a) { return 1; } }
+abstract class L<T> extends G implements A<T>, B<T> {}
+"#;
+        assert_varargs_call_returns(decls, "L<String>", "String", "Integer");
+    }
+
+    /// 可变参数声明在抽象父类里时也一样：`K<U>.f(U[])` 在 `K` 的声明处不覆写 `V.f(String...)`，
+    /// 到 `L extends K<String>` 才成为它的实现。
+    #[test]
+    fn varargs_dedupe_abstract_class_varargs_implemented_only_in_subclass() {
+        let decls = r#"
+abstract class V { public abstract String f(String... a); public Integer f(Object... a) { return 1; } }
+abstract class K<U extends CharSequence> extends V { public String f(U[] a) { return ""; } }
+abstract class L extends K<String> {}
+"#;
+        assert_varargs_call_returns(decls, "L", "Integer", "String");
+        assert_varargs_call_returns(decls, "K<String>", "String", "Integer");
+    }
+
+    /// 接口当接收者：`C.f(Object[])` 按擦除覆写 `B.f(T...)`，在 `C<String>` 上不遮蔽，在 `C<Object>` 上遮蔽
+    /// （没有可变参数候选了，`c.f()` 实参个数对不上）。
+    #[test]
+    fn varargs_dedupe_interface_erased_override_rechecked_on_receiver() {
+        let run = |receiver: &str| {
+            errors_in_all_files(&format!(
+                r#"
+//- /Main.java
+interface A<T> {{ String f(T[] a); }}
+interface B<T> {{ String f(T... a); }}
+interface C<T> extends A<T>, B<T> {{ String f(Object[] a); }}
+class Main {{ String g({receiver} c) {{ return c.f(); }} }}
+"#
+            ))
+        };
+        let accepted = run("C<String>");
+        assert!(accepted.is_empty(), "{accepted:?}");
+        assert_eq!(
+            run("C<Object>"),
+            [(
+                "/Main.java".to_owned(),
+                DiagnosticCode::ArgumentMismatch,
+                "f".to_owned(),
+            )],
+        );
+    }
+
+    /// 按擦除实现泛型方法是合法的，但 `P.f(Box[])` 返回 `Box`，不能当 `<T extends Box> T` 返回，javac 不把它
+    /// 算作 `B.f(T...)` 的覆写。这时不追加任何 `varargs_only` 候选：既不让 `B.f(Bag...)` 顶替它胜出，
+    /// 也不选中报不出推断冲突的 `B.f(T...)`，`l.f()` 仍是 `L.f(Root...)`。
+    #[test]
+    fn varargs_dedupe_erased_implementation_with_other_return_type_adds_no_candidates() {
+        let decls = r#"
+class Root {} class Bag extends Root {} class Box extends Bag {}
+abstract class P { public Box f(Box[] a) { return null; } }
+interface A { <T extends Box> T f(T[] a); Integer f(Bag[] a); }
+interface B { <T extends Box> T f(T... a); Integer f(Bag... a); }
+abstract class L extends P implements A, B { public Box f(Root... a) { return null; } }
+"#;
+        assert_varargs_call_returns(decls, "L", "Box", "Integer");
+    }
+
+    /// 返回原始类型 `Seq` 的实现可以经未经检查的转换当 `Seq<String>` 返回，算覆写，遮蔽
+    /// `B.f(Box<String>...)`。
+    #[test]
+    fn varargs_dedupe_erased_implementation_with_raw_return_type_hides() {
+        let decls = r#"
+class Seq<E> {}
+class Root {} class Bag<X> extends Root {} class Box<X> extends Bag<X> {}
+abstract class P { public Seq f(Box[] a) { return null; } }
+interface A { Seq<String> f(Box<String>[] a); Integer f(Bag<String>[] a); }
+interface B { Seq<String> f(Box<String>... a); Integer f(Bag<String>... a); }
+abstract class L extends P implements A, B { public Seq<String> f(Root... a) { return null; } }
+"#;
+        assert_varargs_call_returns(decls, "L", "Integer", "Seq<String>");
+    }
+
+    /// 父类里的私有方法、别的包里的包私有方法不是 site 的成员，不能当继承来的实现去遮蔽接口的
+    /// 可变参数方法。这两种写法另有一个和 origin/main 相同的 invalid-override 误报，这里只看类型不匹配。
+    #[test]
+    fn varargs_dedupe_non_member_superclass_method_is_not_an_implementation() {
+        let type_mismatches = |superclass: &str, ret: &str| -> Vec<String> {
+            errors_in_all_files(&format!(
+                r#"
+//- /p/P.java
+package p;
+public abstract class P {{ {superclass} }}
+//- /q/Root.java
+package q;
+public class Root {{}}
+//- /q/Bag.java
+package q;
+public class Bag extends Root {{}}
+//- /q/Box.java
+package q;
+public class Box extends Bag {{}}
+//- /q/Main.java
+package q;
+interface B {{ String f(Box... a); Integer f(Bag... a); }}
+abstract class L extends p.P implements B {{ public String f(Root... a) {{ return ""; }} }}
+class Main {{ {ret} g(L l) {{ return l.f(); }} }}
+"#
+            ))
+            .into_iter()
+            .filter(|(_, code, _)| *code == DiagnosticCode::TypeMismatch)
+            .map(|(_, _, text)| text)
+            .collect()
+        };
+        for superclass in [
+            r#"private String f(q.Box[] a) { return ""; } String use() { return f(null); }"#,
+            r#"String f(q.Box[] a) { return ""; }"#,
+        ] {
+            assert_eq!(
+                type_mismatches(superclass, "String"),
+                [""; 0],
+                "{superclass}"
+            );
+            assert_eq!(
+                type_mismatches(superclass, "Integer"),
+                ["l.f()"],
+                "{superclass}"
+            );
+        }
+        // 公开方法是成员，遮蔽 `B.f(Box...)`
+        let inherited = r#"public String f(q.Box[] a) { return ""; }"#;
+        assert_eq!(type_mismatches(inherited, "Integer"), [""; 0]);
+        assert_eq!(type_mismatches(inherited, "String"), ["l.f()"]);
     }
 }

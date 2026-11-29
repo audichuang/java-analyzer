@@ -1279,7 +1279,7 @@ fn assist_implement_methods_and_add_override() {
 }
 
 /// 子接口用非可变参数的 default 方法覆写父接口的可变参数抽象方法后，实现类已继承该默认实现，
-/// 不应被误判成还有未实现的抽象方法（f4）。
+/// 不应被误判成还有未实现的抽象方法。
 #[test]
 fn assist_default_array_override_of_varargs_not_abstract() {
     let fx = fixture(
