@@ -71,6 +71,19 @@ impl RawDep {
         )
     }
 
+    fn effective_classifier(&self) -> Option<&str> {
+        effective_classifier_for(self.kind.as_deref(), self.classifier.as_deref())
+    }
+
+    fn artifact_key(&self) -> ArtifactKey {
+        (
+            self.group.clone(),
+            self.artifact.clone(),
+            artifact_ext_for(self.kind.as_deref()),
+            self.effective_classifier().map(str::to_owned),
+        )
+    }
+
     fn coord(&self) -> Coord {
         Coord {
             group: self.group.clone(),
@@ -131,7 +144,9 @@ fn read_dep(node: &XmlNode) -> Option<RawDep> {
         version: text(node, "version"),
         scope: text(node, "scope"),
         kind: text(node, "type"),
-        classifier: text(node, "classifier"),
+        // 显式写出的空 `<classifier/>` / `<classifier></classifier>` 与未声明不同：
+        // Maven Model 区分两者，Resolver 层在 `effective_classifier_for` 里处理语义
+        classifier: node.child("classifier").map(|n| n.text.clone()),
         optional: text(node, "optional"),
         system_path: text(node, "systemPath"),
         exclusions: node
@@ -445,6 +460,11 @@ struct Managed {
 // `kotlin-bom` 管理的 `kotlin-stdlib-common:pom` 不能改 jar 依赖的版本
 type ManagedKey = (String, String, String, Option<String>);
 
+/// Maven Resolver 层的有效构件键：`(groupId, artifactId, extension, effective_classifier)`。
+/// 对应 `ClassicDependencyManager.Key`：普通 jar 上显式空 classifier 与未声明视为同一个构件，
+/// `<type>test-jar</type>` 未声明 classifier 时默认 `"tests"`，显式空 classifier 时为无 classifier。
+type ArtifactKey = (String, String, &'static str, Option<String>);
+
 /// 继承、插值之后的有效 POM。
 #[derive(Clone, Debug, Default)]
 struct Effective {
@@ -455,6 +475,8 @@ struct Effective {
     properties: FxHashMap<String, String>,
     deps: Vec<RawDep>,
     managed: FxHashMap<ManagedKey, Managed>,
+    /// Resolver 层的受管依赖（同键按有效 POM 顺序先出现者优先），用于根模块覆写传递依赖
+    managed_by_artifact: FxHashMap<ArtifactKey, Managed>,
     /// 继承链上没插值的 `<dependencies>`（祖先在前）和 `<dependencyManagement>`（自己在前）。
     /// Maven 先合并继承链、再用最终的属性插值：子模块覆盖的属性（`<logback.version>`）
     /// 对父 POM 里写的依赖和受管版本、以及父 POM 导入哪个版本的 BOM 都生效
@@ -917,12 +939,20 @@ impl Resolver {
                 boms.push(dep);
                 continue;
             }
-            eff.managed.entry(dep.managed_key()).or_insert(Managed {
+            let managed_key = dep.managed_key();
+            let artifact_key = dep.artifact_key();
+            let managed = Managed {
                 version: dep.version,
                 scope: dep.scope,
                 exclusions: dep.exclusions,
                 system_path: dep.system_path,
-            });
+            };
+            eff.managed
+                .entry(managed_key)
+                .or_insert_with(|| managed.clone());
+            eff.managed_by_artifact
+                .entry(artifact_key)
+                .or_insert(managed);
         }
         for bom in boms {
             let Some(version) = bom
@@ -937,6 +967,11 @@ impl Resolver {
                 Some(imported) => {
                     for (key, managed) in &imported.managed {
                         eff.managed
+                            .entry(key.clone())
+                            .or_insert_with(|| managed.clone());
+                    }
+                    for (key, managed) in &imported.managed_by_artifact {
+                        eff.managed_by_artifact
                             .entry(key.clone())
                             .or_insert_with(|| managed.clone());
                     }
@@ -1096,7 +1131,7 @@ impl Resolver {
             }
             let key = transitive.managed_key();
             let own_managed = dep_pom.managed.get(&key);
-            let root_managed = root.managed.get(&key);
+            let root_managed = root.managed_by_artifact.get(&transitive.artifact_key());
             let raw_scope = transitive
                 .scope
                 .as_deref()
@@ -1105,18 +1140,22 @@ impl Resolver {
             let Some(scope) = combine_scope(pending.scope, child_scope) else {
                 continue;
             };
-            // 根模块的 dependencyManagement 对传递依赖的版本同样生效
-            let version = root_managed
-                .and_then(|m| m.version.clone())
-                .map(|v| interpolate(&v, &root.properties))
-                .or_else(|| transitive.version.clone())
+            // 先按依赖库自己的有效 POM 确定版本，再由根模块的 dependencyManagement（按 resolver 构件键）覆写
+            let own_version = transitive
+                .version
+                .clone()
                 .or_else(|| own_managed.and_then(|m| m.version.clone()))
-                .map(|v| {
-                    let v = interpolate(&v, &dep_pom.properties);
-                    let suffix = artifact_suffix(transitive);
-                    self.resolve_version(&transitive.group, &transitive.artifact, &v, &suffix)
-                });
-            let Some(version) = version else { continue };
+                .map(|v| interpolate(&v, &dep_pom.properties));
+            let Some(own_version) = own_version else {
+                continue;
+            };
+            let version = root_managed
+                .and_then(|m| m.version.as_deref())
+                .map(|v| interpolate(v, &root.properties))
+                .unwrap_or(own_version);
+            let suffix = artifact_suffix(transitive);
+            let version =
+                self.resolve_version(&transitive.group, &transitive.artifact, &version, &suffix);
 
             let mut exclusions = (*pending.exclusions).clone();
             exclusions.extend(transitive.exclusions.iter().cloned());
@@ -1202,17 +1241,9 @@ impl Resolver {
             let coord = pending.dep.coord();
             let kind = pending.dep.kind.as_deref().unwrap_or("jar");
             // POM 和 jar 是不同的构件；`test-jar` 和同一模块的普通依赖也是不同的构件，
-            // 但 `test-jar` 和带 `<classifier>tests</classifier>` 的 jar 是同一个构件
-            let key = (
-                coord.group.clone(),
-                coord.artifact.clone(),
-                if kind == "pom" { "pom" } else { "jar" },
-                pending
-                    .dep
-                    .classifier
-                    .clone()
-                    .or_else(|| (kind == "test-jar").then(|| "tests".to_owned())),
-            );
+            // 但 `test-jar`（未显式指定 classifier）和 `<classifier>tests</classifier>` 的 jar 是同一个构件，
+            // 显式空 classifier 与未声明 classifier 对普通 jar 也是同一个构件
+            let key = pending.dep.artifact_key();
             // 同一个构件经由多条路径到达：版本取最近的那条（先到先得），scope 取最宽的
             // （按 Maven 的顺序 compile > runtime > provided > test），模块直接声明的依赖除外：
             // 它的 scope 就是写的那个，不随传递依赖变宽。
@@ -1261,9 +1292,8 @@ impl Resolver {
                 );
                 continue;
             } else if let Some(pom) = self.reactor.get(&coord).cloned() {
-                // `<type>test-jar</type>` 和 `<classifier>tests</classifier>` 都是测试代码的 jar
-                let test_jar =
-                    kind == "test-jar" || pending.dep.classifier.as_deref() == Some("tests");
+                // `<type>test-jar</type>`（未显式指定 classifier）和 `<classifier>tests</classifier>` 都是测试代码的 jar
+                let test_jar = pending.dep.effective_classifier() == Some("tests");
                 result.push(ResolvedDep::Module {
                     pom,
                     scope: pending.scope,
@@ -1291,7 +1321,12 @@ impl Resolver {
                         artifact: coord.artifact.clone(),
                         version: pending.version.clone(),
                         kind: kind.to_owned(),
-                        classifier: pending.dep.classifier.clone(),
+                        // 普通 jar 的显式空 classifier 与无 classifier 下载目标相同；
+                        // 非 jar 类型（如 test-jar）必须保留显式空 classifier 以免套用默认 classifier
+                        classifier: match pending.dep.classifier.as_deref() {
+                            Some("") if kind == "jar" => None,
+                            _ => pending.dep.classifier.clone(),
+                        },
                     });
                     result.push(ResolvedDep::Missing {
                         group: coord.group.clone(),
@@ -1316,19 +1351,42 @@ impl Resolver {
     }
 }
 
+fn artifact_ext_for(kind: Option<&str>) -> &'static str {
+    match kind.unwrap_or("jar") {
+        "pom" => "pom",
+        "war" => "war",
+        "ear" => "ear",
+        "rar" => "rar",
+        "zip" => "zip",
+        "tar.gz" => "tar.gz",
+        "tgz" => "tgz",
+        "aar" => "aar",
+        _ => "jar",
+    }
+}
+
+fn effective_classifier_for<'a>(
+    kind: Option<&str>,
+    classifier: Option<&'a str>,
+) -> Option<&'a str> {
+    match classifier {
+        Some("") => None,
+        Some(c) => Some(c),
+        None if kind == Some("test-jar") => Some("tests"),
+        None => None,
+    }
+}
+
 /// 依赖在本地仓库里的文件名去掉 `{artifact}-{version}` 之后的部分：`.pom`、`.jar`、`-tests.jar`、`.war`、`.zip`……
 /// 只有已知的非 jar 归档类型按类型名取扩展名，未知类型（如 `hk2-jar`、`bundle`）照旧按 `.jar` 查找。
 fn artifact_suffix(dep: &RawDep) -> String {
-    let kind = dep.kind.as_deref().unwrap_or("jar");
-    let ext = match kind {
-        "pom" => return ".pom".to_owned(),
-        "war" | "ear" | "rar" | "zip" | "tar.gz" | "tgz" | "aar" => kind,
-        _ => "jar",
-    };
-    match (&dep.classifier, kind) {
-        (Some(c), _) => format!("-{c}.{ext}"),
-        (None, "test-jar") => "-tests.jar".to_owned(),
-        _ => format!(".{ext}"),
+    let ext = artifact_ext_for(dep.kind.as_deref());
+    if ext == "pom" {
+        return ".pom".to_owned();
+    }
+    match dep.effective_classifier() {
+        Some(c) => format!("-{c}.{ext}"),
+        None => format!(".{ext}"),
     }
 }
 
@@ -1810,14 +1868,18 @@ fn xml_escape(text: &str) -> String {
 /// 把缺件分成几组，每组里同一个构件（groupId、artifactId、type、classifier）只出现一次：
 /// 同一个 POM 里重复声明的依赖 Maven 只保留最后一个，不同模块要的不同版本得分开下载。
 fn fetch_groups(artifacts: &[MissingArtifact]) -> Vec<Vec<&MissingArtifact>> {
+    fn key_of(a: &MissingArtifact) -> (&str, &str, &'static str, Option<&str>) {
+        (
+            a.group.as_str(),
+            a.artifact.as_str(),
+            artifact_ext_for(Some(a.kind.as_str())),
+            effective_classifier_for(Some(a.kind.as_str()), a.classifier.as_deref()),
+        )
+    }
     let mut groups: Vec<Vec<&MissingArtifact>> = Vec::new();
     for artifact in artifacts {
-        let same = |other: &&MissingArtifact| {
-            other.group == artifact.group
-                && other.artifact == artifact.artifact
-                && other.kind == artifact.kind
-                && other.classifier == artifact.classifier
-        };
+        let key = key_of(artifact);
+        let same = |other: &&MissingArtifact| key_of(other) == key;
         match groups.iter_mut().find(|group| !group.iter().any(same)) {
             Some(group) => group.push(artifact),
             None => groups.push(vec![artifact]),
@@ -2039,7 +2101,7 @@ fn import_once(
                     if Some(id) == this {
                         continue;
                     }
-                    if dep.kind == "test-jar" || dep.classifier.as_deref() == Some("tests") {
+                    if dep.classifier.as_deref() == Some("tests") {
                         DependencyTarget::ModuleTests(id)
                     } else {
                         DependencyTarget::Module(id)
@@ -3833,5 +3895,610 @@ The following files have been resolved:\n\
                 artifact: "a".into()
             }
         ));
+    }
+
+    #[test]
+    fn empty_classifier_direct_dependency_resolves_plain_jar() {
+        let dir = temp_dir("empty-classifier-direct");
+        let repo = dir.join("repo");
+        let jar_314 = repo.join("org/apache/commons/commons-lang3/3.14.0/commons-lang3-3.14.0.jar");
+        write(
+            &repo.join("org/apache/commons/commons-lang3/3.14.0/commons-lang3-3.14.0.pom"),
+            "<project><groupId>org.apache.commons</groupId><artifactId>commons-lang3</artifactId>\
+             <version>3.14.0</version></project>",
+        );
+        write(&jar_314, "");
+        // 3.14.1 只有 pom 没有 jar，用于验证版本区间按 `.jar` 而非 `-.jar` 选候选
+        write(
+            &repo.join("org/apache/commons/commons-lang3/3.14.1/commons-lang3-3.14.1.pom"),
+            "<project><groupId>org.apache.commons</groupId><artifactId>commons-lang3</artifactId>\
+             <version>3.14.1</version></project>",
+        );
+
+        let cases = [
+            (
+                "prop_empty",
+                "<properties><native.classifier></native.classifier></properties>\
+                 <dependencies><dependency><groupId>org.apache.commons</groupId>\
+                 <artifactId>commons-lang3</artifactId><version>3.14.0</version>\
+                 <classifier>${native.classifier}</classifier></dependency></dependencies>",
+            ),
+            (
+                "literal_empty",
+                "<dependencies><dependency><groupId>org.apache.commons</groupId>\
+                 <artifactId>commons-lang3</artifactId><version>3.14.0</version>\
+                 <classifier/></dependency></dependencies>",
+            ),
+            (
+                "range_prop_empty",
+                "<properties><native.classifier></native.classifier></properties>\
+                 <dependencies><dependency><groupId>org.apache.commons</groupId>\
+                 <artifactId>commons-lang3</artifactId><version>[3.13.0,3.15.0)</version>\
+                 <classifier>${native.classifier}</classifier></dependency></dependencies>",
+            ),
+        ];
+
+        for (name, body) in cases {
+            let root_pom = dir.join(name).join("pom.xml");
+            write(
+                &root_pom,
+                &format!(
+                    "<project><groupId>demo</groupId><artifactId>{name}</artifactId>\
+                     <version>1</version>{body}</project>"
+                ),
+            );
+            let (import, missing) = import_once(&[root_pom], &repo, None);
+            assert!(missing.is_empty(), "{name}: {missing:?}");
+            assert!(import.messages.is_empty(), "{name}: {:?}", import.messages);
+            assert!(
+                import.unresolved.is_empty(),
+                "{name}: {:?}",
+                import.unresolved
+            );
+            let jars: Vec<PathBuf> = import.libraries.iter().map(|l| l.jar.clone()).collect();
+            assert_eq!(jars, std::slice::from_ref(&jar_314), "{name}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn empty_classifier_direct_management_does_not_conflate_explicit_and_absent() {
+        let dir = temp_dir("empty-classifier-direct-mgmt");
+        let repo = dir.join("repo");
+        install_version(&repo, "lib", "1.0", "");
+        let expected_jar = repo.join("g/lib/1.0/lib-1.0.jar");
+
+        // Maven Model 对直接依赖按精确管理键比对：显式空 classifier 与未声明 classifier 不互通
+        let unversioned_mismatch = [
+            (
+                "dep_prop_empty_vs_managed_absent",
+                "<properties><c></c></properties>\
+                 <dependencyManagement><dependencies><dependency><groupId>g</groupId>\
+                 <artifactId>lib</artifactId><version>1.0</version></dependency></dependencies></dependencyManagement>\
+                 <dependencies><dependency><groupId>g</groupId><artifactId>lib</artifactId>\
+                 <classifier>${c}</classifier></dependency></dependencies>",
+            ),
+            (
+                "dep_literal_empty_vs_managed_absent",
+                "<dependencyManagement><dependencies><dependency><groupId>g</groupId>\
+                 <artifactId>lib</artifactId><version>1.0</version></dependency></dependencies></dependencyManagement>\
+                 <dependencies><dependency><groupId>g</groupId><artifactId>lib</artifactId>\
+                 <classifier/></dependency></dependencies>",
+            ),
+            (
+                "dep_absent_vs_managed_prop_empty",
+                "<properties><c></c></properties>\
+                 <dependencyManagement><dependencies><dependency><groupId>g</groupId>\
+                 <artifactId>lib</artifactId><version>1.0</version><classifier>${c}</classifier>\
+                 </dependency></dependencies></dependencyManagement>\
+                 <dependencies><dependency><groupId>g</groupId><artifactId>lib</artifactId>\
+                 </dependency></dependencies>",
+            ),
+        ];
+        for (name, body) in unversioned_mismatch {
+            let root_pom = dir.join(name).join("pom.xml");
+            write(
+                &root_pom,
+                &format!(
+                    "<project><groupId>demo</groupId><artifactId>{name}</artifactId>\
+                     <version>1</version>{body}</project>"
+                ),
+            );
+            let (import, missing) = import_once(&[root_pom], &repo, None);
+            assert!(
+                import.libraries.is_empty(),
+                "{name}: unexpected libs {:?}",
+                import.libraries
+            );
+            assert!(missing.is_empty(), "{name}: {missing:?}");
+            assert!(
+                import.messages.iter().any(|m| m.contains("g:lib")),
+                "{name}: expected missing-version message, got {:?}",
+                import.messages
+            );
+        }
+
+        // 带显式版本时，不匹配的管理项 scope（test）不得注入直接依赖
+        let scope_cases = [
+            (
+                "dep_empty_not_injected_by_absent_managed_scope",
+                "<properties><c></c></properties>\
+                 <dependencyManagement><dependencies><dependency><groupId>g</groupId>\
+                 <artifactId>lib</artifactId><version>1.0</version><scope>test</scope>\
+                 </dependency></dependencies></dependencyManagement>\
+                 <dependencies><dependency><groupId>g</groupId><artifactId>lib</artifactId>\
+                 <version>1.0</version><classifier>${c}</classifier></dependency></dependencies>",
+                Scope::Compile,
+            ),
+            (
+                "dep_absent_not_injected_by_empty_managed_scope",
+                "<properties><c></c></properties>\
+                 <dependencyManagement><dependencies><dependency><groupId>g</groupId>\
+                 <artifactId>lib</artifactId><version>1.0</version><scope>test</scope>\
+                 <classifier>${c}</classifier></dependency></dependencies></dependencyManagement>\
+                 <dependencies><dependency><groupId>g</groupId><artifactId>lib</artifactId>\
+                 <version>1.0</version></dependency></dependencies>",
+                Scope::Compile,
+            ),
+            (
+                "both_explicit_empty_match_direct_management",
+                "<properties><c></c></properties>\
+                 <dependencyManagement><dependencies><dependency><groupId>g</groupId>\
+                 <artifactId>lib</artifactId><version>1.0</version><scope>test</scope>\
+                 <classifier>${c}</classifier></dependency></dependencies></dependencyManagement>\
+                 <dependencies><dependency><groupId>g</groupId><artifactId>lib</artifactId>\
+                 <classifier>${c}</classifier></dependency></dependencies>",
+                Scope::Test,
+            ),
+        ];
+        for (name, body, expected_scope) in scope_cases {
+            let root_pom = dir.join(name).join("pom.xml");
+            write(
+                &root_pom,
+                &format!(
+                    "<project><groupId>demo</groupId><artifactId>{name}</artifactId>\
+                     <version>1</version>{body}</project>"
+                ),
+            );
+            let (import, missing) = import_once(&[root_pom], &repo, None);
+            assert!(missing.is_empty(), "{name}: {missing:?}");
+            assert!(import.messages.is_empty(), "{name}: {:?}", import.messages);
+            let jars: Vec<PathBuf> = import.libraries.iter().map(|l| l.jar.clone()).collect();
+            assert_eq!(jars, std::slice::from_ref(&expected_jar), "{name}");
+            assert_eq!(import.modules[0].dependencies.len(), 1, "{name}");
+            assert_eq!(
+                import.modules[0].dependencies[0].scope, expected_scope,
+                "{name}"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn empty_classifier_root_management_of_transitive_dependency() {
+        let dir = temp_dir("empty-classifier-transitive-mgmt");
+        let repo = dir.join("repo");
+        for v in ["2.0.70.Final", "2.0.74.Final", "2.0.75.Final"] {
+            install_version(&repo, "native", v, "");
+        }
+        write(
+            &repo.join("g/native/2.0.70.Final/native-2.0.70.Final-linux-x86_64.jar"),
+            "",
+        );
+        write(
+            &repo.join("g/native/2.0.74.Final/native-2.0.74.Final-linux-x86_64.jar"),
+            "",
+        );
+
+        // 类似 azure-core-http-netty：声明属性为空的 classifier，并同时带非空 classifier 依赖
+        install_version(
+            &repo,
+            "azure-empty",
+            "1",
+            "<properties><boring.cls></boring.cls></properties>\
+             <dependencies>\
+             <dependency><groupId>g</groupId><artifactId>native</artifactId>\
+             <version>2.0.74.Final</version><classifier>${boring.cls}</classifier></dependency>\
+             <dependency><groupId>g</groupId><artifactId>native</artifactId>\
+             <version>2.0.74.Final</version><classifier>linux-x86_64</classifier></dependency>\
+             </dependencies>",
+        );
+        install_version(
+            &repo,
+            "azure-plain",
+            "1",
+            "<dependencies>\
+             <dependency><groupId>g</groupId><artifactId>native</artifactId>\
+             <version>2.0.74.Final</version></dependency>\
+             <dependency><groupId>g</groupId><artifactId>native</artifactId>\
+             <version>2.0.74.Final</version><classifier>linux-x86_64</classifier></dependency>\
+             </dependencies>",
+        );
+        // 依赖库自身声明不合法（无版本且显式空 classifier 与自身普通管理项不匹配）：根管理项不得替它补出版本
+        install_version(
+            &repo,
+            "bad-mid",
+            "1",
+            "<properties><boring.cls></boring.cls></properties>\
+             <dependencyManagement><dependencies><dependency><groupId>g</groupId>\
+             <artifactId>native</artifactId><version>2.0.74.Final</version></dependency>\
+             </dependencies></dependencyManagement>\
+             <dependencies><dependency><groupId>g</groupId><artifactId>native</artifactId>\
+             <classifier>${boring.cls}</classifier></dependency></dependencies>",
+        );
+
+        // BOM 里同时出现普通声明和显式空 classifier 声明：先出现者优先
+        write(
+            &repo.join("g/bom-plain-first/1/bom-plain-first-1.pom"),
+            "<project><groupId>g</groupId><artifactId>bom-plain-first</artifactId><version>1</version>\
+             <packaging>pom</packaging><properties><c></c></properties>\
+             <dependencyManagement><dependencies>\
+             <dependency><groupId>g</groupId><artifactId>native</artifactId><version>2.0.70.Final</version></dependency>\
+             <dependency><groupId>g</groupId><artifactId>native</artifactId><version>2.0.75.Final</version><classifier>${c}</classifier></dependency>\
+             </dependencies></dependencyManagement></project>",
+        );
+        write(
+            &repo.join("g/bom-empty-first/1/bom-empty-first-1.pom"),
+            "<project><groupId>g</groupId><artifactId>bom-empty-first</artifactId><version>1</version>\
+             <packaging>pom</packaging><properties><c></c></properties>\
+             <dependencyManagement><dependencies>\
+             <dependency><groupId>g</groupId><artifactId>native</artifactId><version>2.0.75.Final</version><classifier>${c}</classifier></dependency>\
+             <dependency><groupId>g</groupId><artifactId>native</artifactId><version>2.0.70.Final</version></dependency>\
+             </dependencies></dependencyManagement></project>",
+        );
+
+        let native_plain = |v: &str| repo.join(format!("g/native/{v}/native-{v}.jar"));
+        let native_linux_74 =
+            repo.join("g/native/2.0.74.Final/native-2.0.74.Final-linux-x86_64.jar");
+
+        let cases = [
+            (
+                "plain_root_manages_empty_transitive",
+                "azure-empty",
+                "<dependencyManagement><dependencies>\
+                 <dependency><groupId>g</groupId><artifactId>native</artifactId><version>2.0.70.Final</version></dependency>\
+                 </dependencies></dependencyManagement>",
+                "2.0.70.Final",
+            ),
+            (
+                "empty_root_manages_plain_transitive",
+                "azure-plain",
+                "<properties><c></c></properties><dependencyManagement><dependencies>\
+                 <dependency><groupId>g</groupId><artifactId>native</artifactId><version>2.0.70.Final</version><classifier>${c}</classifier></dependency>\
+                 </dependencies></dependencyManagement>",
+                "2.0.70.Final",
+            ),
+            (
+                "empty_root_manages_empty_transitive",
+                "azure-empty",
+                "<properties><c></c></properties><dependencyManagement><dependencies>\
+                 <dependency><groupId>g</groupId><artifactId>native</artifactId><version>2.0.70.Final</version><classifier>${c}</classifier></dependency>\
+                 </dependencies></dependencyManagement>",
+                "2.0.70.Final",
+            ),
+            (
+                "both_direct_plain_first",
+                "azure-empty",
+                "<properties><c></c></properties><dependencyManagement><dependencies>\
+                 <dependency><groupId>g</groupId><artifactId>native</artifactId><version>2.0.70.Final</version></dependency>\
+                 <dependency><groupId>g</groupId><artifactId>native</artifactId><version>2.0.75.Final</version><classifier>${c}</classifier></dependency>\
+                 </dependencies></dependencyManagement>",
+                "2.0.70.Final",
+            ),
+            (
+                "both_direct_empty_first",
+                "azure-empty",
+                "<properties><c></c></properties><dependencyManagement><dependencies>\
+                 <dependency><groupId>g</groupId><artifactId>native</artifactId><version>2.0.75.Final</version><classifier>${c}</classifier></dependency>\
+                 <dependency><groupId>g</groupId><artifactId>native</artifactId><version>2.0.70.Final</version></dependency>\
+                 </dependencies></dependencyManagement>",
+                "2.0.75.Final",
+            ),
+            (
+                "bom_plain_first",
+                "azure-empty",
+                "<dependencyManagement><dependencies>\
+                 <dependency><groupId>g</groupId><artifactId>bom-plain-first</artifactId><version>1</version><type>pom</type><scope>import</scope></dependency>\
+                 </dependencies></dependencyManagement>",
+                "2.0.70.Final",
+            ),
+            (
+                "bom_empty_first",
+                "azure-empty",
+                "<dependencyManagement><dependencies>\
+                 <dependency><groupId>g</groupId><artifactId>bom-empty-first</artifactId><version>1</version><type>pom</type><scope>import</scope></dependency>\
+                 </dependencies></dependencyManagement>",
+                "2.0.75.Final",
+            ),
+        ];
+
+        for (name, mid, mgmt, expected_version) in cases {
+            let root_pom = dir.join(name).join("pom.xml");
+            write(
+                &root_pom,
+                &format!(
+                    "<project><groupId>demo</groupId><artifactId>{name}</artifactId><version>1</version>\
+                     {mgmt}<dependencies>{}</dependencies></project>",
+                    dep(mid, "")
+                ),
+            );
+            let (import, missing) = import_once(&[root_pom], &repo, None);
+            assert!(missing.is_empty(), "{name}: {missing:?}");
+            assert!(import.messages.is_empty(), "{name}: {:?}", import.messages);
+            let jars: Vec<PathBuf> = import.libraries.iter().map(|l| l.jar.clone()).collect();
+            assert_eq!(
+                jars,
+                vec![
+                    repo.join(format!("g/{mid}/1/{mid}-1.jar")),
+                    native_plain(expected_version),
+                    native_linux_74.clone(),
+                ],
+                "{name}"
+            );
+        }
+
+        // bad-mid 的传递依赖自身无有效版本，不能被根管理项覆写出来
+        let bad_pom = dir.join("bad-mid-root/pom.xml");
+        write(
+            &bad_pom,
+            &format!(
+                "<project><groupId>demo</groupId><artifactId>bad-mid-root</artifactId><version>1</version>\
+                 <dependencyManagement><dependencies>\
+                 <dependency><groupId>g</groupId><artifactId>native</artifactId><version>2.0.70.Final</version></dependency>\
+                 </dependencies></dependencyManagement>\
+                 <dependencies>{}</dependencies></project>",
+                dep("bad-mid", "")
+            ),
+        );
+        let (import, missing) = import_once(&[bad_pom], &repo, None);
+        assert!(missing.is_empty(), "{missing:?}");
+        let jars: Vec<PathBuf> = import.libraries.iter().map(|l| l.jar.clone()).collect();
+        assert_eq!(jars, vec![repo.join("g/bad-mid/1/bad-mid-1.jar")]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_jar_explicit_empty_vs_absent_classifier() {
+        let dir = temp_dir("empty-classifier-test-jar");
+        let repo = dir.join("repo");
+        install_version(&repo, "hazel", "5.6.0", "");
+        let plain_jar = repo.join("g/hazel/5.6.0/hazel-5.6.0.jar");
+        let tests_jar = repo.join("g/hazel/5.6.0/hazel-5.6.0-tests.jar");
+        let custom_jar = repo.join("g/hazel/5.6.0/hazel-5.6.0-custom.jar");
+        write(&tests_jar, "");
+        write(&custom_jar, "");
+
+        let cases = [
+            (
+                "absent_uses_tests",
+                "<dependencies><dependency><groupId>g</groupId><artifactId>hazel</artifactId>\
+                 <version>5.6.0</version><type>test-jar</type></dependency></dependencies>",
+                &tests_jar,
+            ),
+            (
+                "prop_empty_uses_plain",
+                "<properties><c></c></properties>\
+                 <dependencies><dependency><groupId>g</groupId><artifactId>hazel</artifactId>\
+                 <version>5.6.0</version><type>test-jar</type><classifier>${c}</classifier></dependency></dependencies>",
+                &plain_jar,
+            ),
+            (
+                "literal_empty_uses_plain",
+                "<dependencies><dependency><groupId>g</groupId><artifactId>hazel</artifactId>\
+                 <version>5.6.0</version><type>test-jar</type><classifier/></dependency></dependencies>",
+                &plain_jar,
+            ),
+            (
+                "custom_uses_custom",
+                "<dependencies><dependency><groupId>g</groupId><artifactId>hazel</artifactId>\
+                 <version>5.6.0</version><type>test-jar</type><classifier>custom</classifier></dependency></dependencies>",
+                &custom_jar,
+            ),
+        ];
+
+        for (name, body, expected) in cases {
+            let root_pom = dir.join(name).join("pom.xml");
+            write(
+                &root_pom,
+                &format!(
+                    "<project><groupId>demo</groupId><artifactId>{name}</artifactId>\
+                     <version>1</version>{body}</project>"
+                ),
+            );
+            let (import, missing) = import_once(&[root_pom], &repo, None);
+            assert!(missing.is_empty(), "{name}: {missing:?}");
+            assert!(import.messages.is_empty(), "{name}: {:?}", import.messages);
+            let jars: Vec<PathBuf> = import.libraries.iter().map(|l| l.jar.clone()).collect();
+            assert_eq!(jars, vec![expected.clone()], "{name}");
+        }
+
+        // reactor 内模块依赖：`test-jar` 显式空 classifier 指向主模块，未声明 classifier 指向测试代码
+        let core_pom = dir.join("reactor/core/pom.xml");
+        let app_pom = dir.join("reactor/app/pom.xml");
+        write(&core_pom, &pom("g", "core", ""));
+        write(
+            &app_pom,
+            &pom(
+                "g",
+                "app",
+                &(dep("core", "<type>test-jar</type><classifier/>")
+                    + &dep("core", "<type>test-jar</type>")),
+            ),
+        );
+        let (import, missing) = import_once(&[core_pom, app_pom], &repo, None);
+        assert!(missing.is_empty(), "{missing:?}");
+        let app = import.modules.iter().find(|m| m.name == "app").unwrap();
+        let targets: Vec<DependencyTarget> = app.dependencies.iter().map(|d| d.target).collect();
+        assert_eq!(
+            targets,
+            vec![
+                DependencyTarget::Module(ModuleId(0)),
+                DependencyTarget::ModuleTests(ModuleId(0)),
+            ]
+        );
+
+        // 缺件下载：`<type>test-jar</type><classifier>${c}</classifier>` 必须保留空 classifier，不能改成下 `-tests.jar`
+        let missing_pom = dir.join("missing-tj/pom.xml");
+        write(
+            &missing_pom,
+            "<project><groupId>demo</groupId><artifactId>missing-tj</artifactId><version>1</version>\
+             <properties><c></c></properties>\
+             <dependencies><dependency><groupId>g</groupId><artifactId>absent</artifactId>\
+             <version>1</version><type>test-jar</type><classifier>${c}</classifier></dependency></dependencies></project>",
+        );
+        let (_, missing) = import_once(&[missing_pom], &repo, None);
+        let missing_vec: Vec<MissingArtifact> = missing.into_iter().collect();
+        assert_eq!(
+            missing_vec,
+            vec![MissingArtifact {
+                group: "g".into(),
+                artifact: "absent".into(),
+                version: "1".into(),
+                kind: "test-jar".into(),
+                classifier: Some(String::new()),
+            }]
+        );
+        let groups = fetch_groups(&missing_vec);
+        let pom_xml = fetch_pom("fetch", &groups[0], &[]);
+        assert!(
+            pom_xml.contains("<type>test-jar</type><classifier></classifier>"),
+            "{pom_xml}"
+        );
+        // `test-jar` 显式空 classifier 与普通 `jar` 同属无 classifier 构件：不同版本必须分到两组下载
+        let split_items = [
+            missing_vec[0].clone(),
+            MissingArtifact {
+                group: "g".into(),
+                artifact: "absent".into(),
+                version: "2".into(),
+                kind: "jar".into(),
+                classifier: None,
+            },
+            MissingArtifact {
+                group: "g".into(),
+                artifact: "absent".into(),
+                version: "3".into(),
+                kind: "test-jar".into(),
+                classifier: None,
+            },
+        ];
+        let split = fetch_groups(&split_items);
+        assert_eq!(split.len(), 2, "{split:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn empty_and_omitted_classifier_dedup_same_artifact() {
+        let dir = temp_dir("empty-classifier-dedup");
+        let repo = dir.join("repo");
+        install_version(&repo, "lib", "1.0", "");
+        install_version(&repo, "lib", "2.0", "");
+        let lib_1 = repo.join("g/lib/1.0/lib-1.0.jar");
+
+        install_version(
+            &repo,
+            "mid-plain",
+            "1",
+            "<dependencies><dependency><groupId>g</groupId><artifactId>lib</artifactId>\
+             <version>2.0</version></dependency></dependencies>",
+        );
+        install_version(
+            &repo,
+            "mid-empty",
+            "1",
+            "<properties><c></c></properties>\
+             <dependencies><dependency><groupId>g</groupId><artifactId>lib</artifactId>\
+             <version>2.0</version><classifier>${c}</classifier></dependency></dependencies>",
+        );
+        install_version(
+            &repo,
+            "test-bridge",
+            "1",
+            "<properties><c></c></properties>\
+             <dependencies><dependency><groupId>g</groupId><artifactId>lib</artifactId>\
+             <version>1.0</version><classifier>${c}</classifier></dependency></dependencies>",
+        );
+        install_version(
+            &repo,
+            "compile-bridge",
+            "1",
+            "<dependencies><dependency><groupId>g</groupId><artifactId>lib</artifactId>\
+             <version>2.0</version></dependency></dependencies>",
+        );
+
+        // 1) 直接依赖空 classifier + 传递依赖无 classifier：最近者（1.0）胜出，不重复加载
+        let p1 = dir.join("direct-empty-first/pom.xml");
+        write(
+            &p1,
+            &format!(
+                "<project><groupId>demo</groupId><artifactId>p1</artifactId><version>1</version>\
+                 <properties><c></c></properties><dependencies>\
+                 <dependency><groupId>g</groupId><artifactId>lib</artifactId><version>1.0</version><classifier>${{c}}</classifier></dependency>\
+                 {}\
+                 </dependencies></project>",
+                dep("mid-plain", "")
+            ),
+        );
+        let (import, missing) = import_once(&[p1], &repo, None);
+        assert!(missing.is_empty(), "{missing:?}");
+        assert!(import.messages.is_empty(), "{:?}", import.messages);
+        let jars: Vec<PathBuf> = import.libraries.iter().map(|l| l.jar.clone()).collect();
+        assert_eq!(
+            jars,
+            vec![lib_1.clone(), repo.join("g/mid-plain/1/mid-plain-1.jar")]
+        );
+
+        // 2) 直接依赖无 classifier + 传递依赖空 classifier：最近者（1.0）胜出，不重复加载
+        let p2 = dir.join("direct-plain-first/pom.xml");
+        write(
+            &p2,
+            &format!(
+                "<project><groupId>demo</groupId><artifactId>p2</artifactId><version>1</version>\
+                 <dependencies>\
+                 <dependency><groupId>g</groupId><artifactId>lib</artifactId><version>1.0</version></dependency>\
+                 {}\
+                 </dependencies></project>",
+                dep("mid-empty", "")
+            ),
+        );
+        let (import, missing) = import_once(&[p2], &repo, None);
+        assert!(missing.is_empty(), "{missing:?}");
+        assert!(import.messages.is_empty(), "{:?}", import.messages);
+        let jars: Vec<PathBuf> = import.libraries.iter().map(|l| l.jar.clone()).collect();
+        assert_eq!(
+            jars,
+            vec![lib_1.clone(), repo.join("g/mid-empty/1/mid-empty-1.jar")]
+        );
+
+        // 3) 同一构件先经由 test + 空 classifier 到达，再经由 compile + 无 classifier 到达：
+        // 保留先到的 1.0，scope 变宽为 compile，不重复加载 2.0
+        let p3 = dir.join("widen-scope/pom.xml");
+        write(
+            &p3,
+            &format!(
+                "<project><groupId>demo</groupId><artifactId>p3</artifactId><version>1</version>\
+                 <dependencies>{}{}</dependencies></project>",
+                dep("test-bridge", "<scope>test</scope>"),
+                dep("compile-bridge", "")
+            ),
+        );
+        let (import, missing) = import_once(&[p3], &repo, None);
+        assert!(missing.is_empty(), "{missing:?}");
+        assert!(import.messages.is_empty(), "{:?}", import.messages);
+        let lib_jars: Vec<(&PathBuf, Scope)> = import.modules[0]
+            .dependencies
+            .iter()
+            .filter_map(|d| match d.target {
+                DependencyTarget::Library(id) => {
+                    let lib = &import.libraries[id.0 as usize];
+                    lib.name
+                        .starts_with("g:lib:")
+                        .then_some((&lib.jar, d.scope))
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(lib_jars, vec![(&lib_1, Scope::Compile)]);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
