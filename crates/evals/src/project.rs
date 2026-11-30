@@ -123,7 +123,7 @@ pub fn run(root: &Path, max_errors: usize, allow_incomplete: bool) -> anyhow::Re
     for (code, count) in &by_code {
         println!("    {code}: {count}");
     }
-    for (message, _) in errors.iter().take(50) {
+    for (message, _) in errors.iter() {
         println!("      {message}");
     }
     if errors.len() > 50 {

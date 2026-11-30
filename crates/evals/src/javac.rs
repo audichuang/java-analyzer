@@ -1059,7 +1059,7 @@ pub fn run(
                     }
                     if !detected && *category != Category::Other {
                         let seen = missed_per_category.entry(*category).or_default();
-                        if *seen < 4 {
+                        if *seen < 1000 {
                             *seen += 1;
                             let key = case
                                 .javac
