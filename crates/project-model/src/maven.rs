@@ -1150,6 +1150,7 @@ impl Resolver {
         let mut result: Vec<ResolvedDep> = Vec::new();
         let mut seen: FxHashMap<_, Seen> = FxHashMap::default();
         let mut queue: VecDeque<Pending> = VecDeque::new();
+        let mut empty_classifier_fallbacks: Vec<(usize, MissingArtifact)> = Vec::new();
 
         for dep in &root.deps {
             let key = dep.managed_key();
@@ -1286,18 +1287,36 @@ impl Resolver {
                         });
                     }
                 } else {
-                    self.note_missing(MissingArtifact {
+                    let missing = MissingArtifact {
                         group: coord.group.clone(),
                         artifact: coord.artifact.clone(),
                         version: pending.version.clone(),
                         kind: kind.to_owned(),
                         classifier: pending.dep.classifier.clone(),
-                    });
-                    result.push(ResolvedDep::Missing {
-                        group: coord.group.clone(),
-                        artifact: coord.artifact.clone(),
-                        scope: pending.scope,
-                    });
+                    };
+                    // 普通 jar 插值出空 classifier 时，本地仓库里通常是无 classifier 的 `{stem}.jar`；
+                    // 先按普通 jar 收录，若本模块结果里还有同 groupId:artifactId 的其它库，返回前再回退为缺失。
+                    let plain_jar = has_empty_jar_classifier(&pending.dep)
+                        .then(|| dir.join(format!("{stem}.jar")))
+                        .filter(|p| p.is_file());
+                    if let Some(jar) = plain_jar {
+                        let sources = dir.join(format!("{stem}-sources.jar"));
+                        empty_classifier_fallbacks.push((result.len(), missing));
+                        result.push(ResolvedDep::Library {
+                            name: format!("{}:{}:{}", coord.group, coord.artifact, pending.version),
+                            jar,
+                            sources: sources.is_file().then_some(sources),
+                            scope: pending.scope,
+                            version: pending.version.clone(),
+                        });
+                    } else {
+                        self.note_missing(missing);
+                        result.push(ResolvedDep::Missing {
+                            group: coord.group.clone(),
+                            artifact: coord.artifact.clone(),
+                            scope: pending.scope,
+                        });
+                    }
                 }
             }
 
@@ -1312,8 +1331,36 @@ impl Resolver {
             );
             self.enqueue_transitives(root, &coord, &pending.version, &pending, &mut queue);
         }
+        for (idx, missing) in empty_classifier_fallbacks {
+            let has_other = result.iter().enumerate().any(|(i, dep)| {
+                i != idx
+                    && matches!(dep, ResolvedDep::Library { name, .. }
+                        if name
+                            .strip_prefix(&missing.group)
+                            .and_then(|s| s.strip_prefix(':'))
+                            .and_then(|s| s.strip_prefix(&missing.artifact))
+                            .is_some_and(|s| s.starts_with(':')))
+            });
+            if has_other {
+                let ResolvedDep::Library { scope, .. } = result[idx] else {
+                    continue;
+                };
+                result[idx] = ResolvedDep::Missing {
+                    group: missing.group.clone(),
+                    artifact: missing.artifact.clone(),
+                    scope,
+                };
+                self.note_missing(missing);
+            }
+        }
         result
     }
+}
+
+/// 插值后 classifier 为空的普通 jar 依赖（例如 `<classifier>${native.classifier}</classifier>`）。
+/// 只放开普通 jar，避免影响其它 type 的构件查找。
+fn has_empty_jar_classifier(dep: &RawDep) -> bool {
+    dep.kind.as_deref().unwrap_or("jar") == "jar" && dep.classifier.as_deref() == Some("")
 }
 
 /// 依赖在本地仓库里的文件名去掉 `{artifact}-{version}` 之后的部分：`.pom`、`.jar`、`-tests.jar`、`.war`、`.zip`……
@@ -3833,5 +3880,322 @@ The following files have been resolved:\n\
                 artifact: "a".into()
             }
         ));
+    }
+
+    #[test]
+    fn empty_interpolated_classifier_resolves_plain_jar() {
+        let dir = temp_dir("empty-classifier-jar");
+        let repo = dir.join("repo");
+        install(&repo, "lib", "");
+        let (libs, resolver) = resolve_root(
+            &dir,
+            repo,
+            &format!(
+                "<properties><native.classifier></native.classifier></properties>\
+                 <dependencies>{}</dependencies>",
+                dep("lib", "<classifier>${native.classifier}</classifier>")
+            ),
+        );
+        assert_eq!(libs, ["g:lib:1"]);
+        assert!(resolver.missing.is_empty(), "{:?}", resolver.missing);
+        assert!(resolver.messages.is_empty(), "{:?}", resolver.messages);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn empty_interpolated_classifier_transitive_resolves_plain_jar() {
+        let dir = temp_dir("empty-classifier-transitive-jar");
+        let repo = dir.join("repo");
+        install(&repo, "lib", "");
+        install_version(
+            &repo,
+            "mid",
+            "1",
+            &format!(
+                "<properties><p></p></properties><dependencies>{}</dependencies>",
+                dep("lib", "<classifier>${p}</classifier>")
+            ),
+        );
+        let (libs, resolver) = resolve_root(
+            &dir,
+            repo,
+            &format!("<dependencies>{}</dependencies>", dep("mid", "")),
+        );
+        assert_eq!(libs, ["g:mid:1", "g:lib:1"]);
+        assert!(resolver.missing.is_empty(), "{:?}", resolver.missing);
+        assert!(resolver.messages.is_empty(), "{:?}", resolver.messages);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // 防退化：同坐标已有普通 jar 时，传递来的空 classifier jar 保持与 main 一致（不进类路径、记缺失）
+    #[test]
+    fn empty_classifier_jar_dedups_with_plain_jar() {
+        let dir = temp_dir("empty-classifier-dedup");
+        let repo = dir.join("repo");
+        install_version(&repo, "lib", "1", "");
+        install_version(&repo, "lib", "2", "");
+        install_version(
+            &repo,
+            "mid",
+            "1",
+            "<properties><p></p></properties><dependencies>\
+             <dependency><groupId>g</groupId><artifactId>lib</artifactId><version>2</version>\
+             <classifier>${p}</classifier></dependency></dependencies>",
+        );
+        let (libs, resolver) = resolve_root(
+            &dir,
+            repo,
+            &format!(
+                "<dependencies>{}{}</dependencies>",
+                dep("lib", ""),
+                dep("mid", "")
+            ),
+        );
+        assert_eq!(libs, ["g:lib:1", "g:mid:1"]);
+        let missing: Vec<_> = resolver
+            .missing
+            .iter()
+            .map(|m| {
+                (
+                    m.artifact.as_str(),
+                    m.version.as_str(),
+                    m.kind.as_str(),
+                    m.classifier.as_deref(),
+                )
+            })
+            .collect();
+        assert_eq!(missing, [("lib", "2", "jar", Some(""))]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // 防退化：根模块先声明带空 classifier 的 v1、再经 mid 传递依赖普通 jar v2 时，保持与 main 一致（类路径只有 v2、v1 记缺失）
+    #[test]
+    fn empty_classifier_direct_before_plain_transitive_keeps_plain() {
+        let dir = temp_dir("empty-classifier-direct-before-plain");
+        let repo = dir.join("repo");
+        install_version(&repo, "lib", "1", "");
+        install_version(&repo, "lib", "2", "");
+        install_version(
+            &repo,
+            "mid",
+            "1",
+            "<dependencies><dependency><groupId>g</groupId><artifactId>lib</artifactId>\
+             <version>2</version></dependency></dependencies>",
+        );
+        let (libs, resolver) = resolve_root(
+            &dir,
+            repo,
+            &format!(
+                "<properties><p></p></properties><dependencies>{}{}</dependencies>",
+                dep("lib", "<classifier>${p}</classifier>"),
+                dep("mid", "")
+            ),
+        );
+        assert_eq!(libs, ["g:mid:1", "g:lib:2"]);
+        let missing: Vec<_> = resolver
+            .missing
+            .iter()
+            .map(|m| {
+                (
+                    m.artifact.as_str(),
+                    m.version.as_str(),
+                    m.kind.as_str(),
+                    m.classifier.as_deref(),
+                )
+            })
+            .collect();
+        assert_eq!(missing, [("lib", "1", "jar", Some(""))]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // 防退化：带空插值 classifier 的 war 依赖不能把同坐标的普通 jar 去重顶掉（改前改后都应通过）
+    #[test]
+    fn empty_classifier_war_does_not_shadow_plain_jar() {
+        let dir = temp_dir("empty-classifier-war");
+        let repo = dir.join("repo");
+        install(&repo, "mixed", "");
+        write(&repo.join("g/mixed/1/mixed-1.war"), "");
+        let (libs, _) = resolve_root(
+            &dir,
+            repo,
+            &format!(
+                "<properties><empty></empty></properties><dependencies>{}{}</dependencies>",
+                dep("mixed", "<type>war</type><classifier>${empty}</classifier>"),
+                dep("mixed", ""),
+            ),
+        );
+        assert_eq!(libs, ["g:mixed:1"]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // 防退化：BOM import 列表按声明顺序全部展开，属性插值成同坐标的第二个 BOM 仍补充未受管条目（改前改后都应通过）
+    #[test]
+    fn duplicate_bom_import_with_interpolated_artifact_id() {
+        let dir = temp_dir("dup-bom-import-prop");
+        let repo = dir.join("repo");
+        install_version(&repo, "shared", "1", "");
+        install_version(&repo, "shared", "2", "");
+        install_version(&repo, "only2", "2", "");
+        install_version(
+            &repo,
+            "dedupbom",
+            "1",
+            "<packaging>pom</packaging><dependencyManagement><dependencies>\
+             <dependency><groupId>g</groupId><artifactId>shared</artifactId><version>1</version></dependency>\
+             </dependencies></dependencyManagement>",
+        );
+        std::fs::remove_file(repo.join("g/dedupbom/1/dedupbom-1.jar")).unwrap();
+        install_version(
+            &repo,
+            "dedupbom",
+            "2",
+            "<packaging>pom</packaging><dependencyManagement><dependencies>\
+             <dependency><groupId>g</groupId><artifactId>shared</artifactId><version>2</version></dependency>\
+             <dependency><groupId>g</groupId><artifactId>only2</artifactId><version>2</version></dependency>\
+             </dependencies></dependencyManagement>",
+        );
+        std::fs::remove_file(repo.join("g/dedupbom/2/dedupbom-2.jar")).unwrap();
+        let (libs, resolver) = resolve_root(
+            &dir,
+            repo,
+            "<properties><bomname>dedupbom</bomname></properties>\
+             <dependencyManagement><dependencies>\
+             <dependency><groupId>g</groupId><artifactId>dedupbom</artifactId><version>1</version>\
+             <type>pom</type><scope>import</scope></dependency>\
+             <dependency><groupId>g</groupId><artifactId>${bomname}</artifactId><version>2</version>\
+             <type>pom</type><scope>import</scope></dependency>\
+             </dependencies></dependencyManagement>\
+             <dependencies>\
+             <dependency><groupId>g</groupId><artifactId>shared</artifactId></dependency>\
+             <dependency><groupId>g</groupId><artifactId>only2</artifactId></dependency>\
+             </dependencies>",
+        );
+        assert_eq!(libs, ["g:shared:1", "g:only2:2"]);
+        assert!(resolver.missing.is_empty(), "{:?}", resolver.missing);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // 防退化：dependencyManagement 里带空插值 classifier 的条目（含 activeByDefault profile）不能管到无 classifier 的传递依赖（改前改后都应通过）
+    #[test]
+    fn empty_classifier_managed_with_profile_does_not_manage_plain_transitive() {
+        let dir = temp_dir("empty-classifier-profile-alias");
+        let repo = dir.join("repo");
+        for v in ["1", "2", "3"] {
+            install_version(&repo, "lib", v, "");
+        }
+        install_version(
+            &repo,
+            "text",
+            "1",
+            "<dependencies><dependency><groupId>g</groupId><artifactId>lib</artifactId>\
+             <version>3</version></dependency></dependencies>",
+        );
+        let (libs, resolver) = resolve_root(
+            &dir,
+            repo,
+            &format!(
+                "<properties><empty></empty></properties>\
+                 <dependencyManagement><dependencies>\
+                 <dependency><groupId>g</groupId><artifactId>lib</artifactId><version>1</version>\
+                 <classifier>${{empty}}</classifier></dependency>\
+                 </dependencies></dependencyManagement>\
+                 <profiles><profile><id>p</id><activation><activeByDefault>true</activeByDefault></activation>\
+                 <dependencyManagement><dependencies>\
+                 <dependency><groupId>g</groupId><artifactId>lib</artifactId><version>2</version>\
+                 <classifier>${{empty}}</classifier></dependency>\
+                 </dependencies></dependencyManagement></profile></profiles>\
+                 <dependencies>{}</dependencies>",
+                dep("text", "")
+            ),
+        );
+        assert_eq!(libs, ["g:text:1", "g:lib:3"]);
+        assert!(resolver.missing.is_empty(), "{:?}", resolver.missing);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // 防退化：ejb-client 类型不受普通 jar 空 classifier 特判影响，保持现有解析结果不变（改前改后都应通过）
+    #[test]
+    fn empty_classifier_ejb_client_management_unchanged() {
+        let dir = temp_dir("empty-classifier-ejb-client");
+        let repo = dir.join("repo");
+        for v in ["1", "2"] {
+            let d = repo.join(format!("g/clientlib/{v}"));
+            write(
+                &d.join(format!("clientlib-{v}.pom")),
+                &format!(
+                    "<project><groupId>g</groupId><artifactId>clientlib</artifactId>\
+                     <version>{v}</version></project>"
+                ),
+            );
+            write(&d.join(format!("clientlib-{v}-client.jar")), "");
+        }
+        install_version(
+            &repo,
+            "bridge",
+            "1",
+            "<dependencies><dependency><groupId>g</groupId><artifactId>clientlib</artifactId>\
+             <version>2</version><type>ejb-client</type></dependency></dependencies>",
+        );
+        let (libs, resolver) = resolve_root(
+            &dir,
+            repo,
+            &format!(
+                "<properties><empty></empty></properties>\
+                 <dependencyManagement><dependencies>\
+                 <dependency><groupId>g</groupId><artifactId>clientlib</artifactId><version>1</version>\
+                 <type>ejb-client</type><classifier>${{empty}}</classifier></dependency>\
+                 </dependencies></dependencyManagement>\
+                 <dependencies>{}</dependencies>",
+                dep("bridge", "")
+            ),
+        );
+        assert_eq!(libs, ["g:bridge:1"]);
+        let missing: Vec<_> = resolver
+            .missing
+            .iter()
+            .map(|m| {
+                (
+                    m.artifact.as_str(),
+                    m.version.as_str(),
+                    m.kind.as_str(),
+                    m.classifier.as_deref(),
+                )
+            })
+            .collect();
+        assert_eq!(missing, [("clientlib", "2", "ejb-client", None)]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // 防退化：版本号与 classifier 均插值为空的受管条目不能遮蔽同坐标的无 classifier 受管版本（改前改后都应通过）
+    #[test]
+    fn blank_version_empty_classifier_managed_does_not_shadow_plain() {
+        let dir = temp_dir("blank-version-alias");
+        let repo = dir.join("repo");
+        install_version(&repo, "lib", "1", "");
+        install_version(&repo, "lib", "2", "");
+        install_version(
+            &repo,
+            "text",
+            "1",
+            "<dependencies><dependency><groupId>g</groupId><artifactId>lib</artifactId>\
+             <version>1</version></dependency></dependencies>",
+        );
+        let (libs, resolver) = resolve_root(
+            &dir,
+            repo,
+            &format!(
+                "<properties><empty></empty></properties>\
+                 <dependencyManagement><dependencies>\
+                 <dependency><groupId>g</groupId><artifactId>lib</artifactId>\
+                 <version>${{empty}}</version><classifier>${{empty}}</classifier></dependency>\
+                 <dependency><groupId>g</groupId><artifactId>lib</artifactId><version>2</version></dependency>\
+                 </dependencies></dependencyManagement>\
+                 <dependencies>{}</dependencies>",
+                dep("text", "")
+            ),
+        );
+        assert_eq!(libs, ["g:text:1", "g:lib:2"]);
+        assert!(resolver.missing.is_empty(), "{:?}", resolver.missing);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
