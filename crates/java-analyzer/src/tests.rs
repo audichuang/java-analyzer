@@ -1622,7 +1622,7 @@ fn navigation_opens_the_jar_the_module_resolves_to() {
         json!({}),
         json!({ "downloadSources": false }),
     );
-    let mut definition = |module: &str, needle: &str| -> PathBuf {
+    let definition = |client: &mut Client, module: &str, needle: &str| -> PathBuf {
         let url = project.url(&format!("{module}/src/use/Use.java"));
         client.open(&url, user);
         let params = json!({
@@ -1640,14 +1640,22 @@ fn navigation_opens_the_jar_the_module_resolves_to() {
         panic!("no definition for {needle} in {module}");
     };
     let read = |path: &Path| std::fs::read_to_string(path).unwrap();
+    let c = &mut client;
     // 两个模块交替跳转：缓存只按类名区分时会串到另一份
     for _ in 0..2 {
-        assert!(read(&definition("app", "Same same")).contains("// external"));
-        assert!(read(&definition("aaa", "Same same")).contains("// provider"));
+        assert!(read(&definition(c, "app", "Same same")).contains("// external"));
+        assert!(read(&definition(c, "aaa", "Same same")).contains("// provider"));
     }
-    let app_stub = definition("app", "Bare bare");
-    let aaa_stub = definition("aaa", "Bare bare");
+    let app_stub = definition(c, "app", "Bare bare");
+    let aaa_stub = definition(c, "aaa", "Bare bare");
     assert_ne!(app_stub, aaa_stub);
-    assert_eq!(definition("app", "Bare bare"), app_stub);
+    assert_eq!(definition(c, "app", "Bare bare"), app_stub);
+    // 打开物化出来的源码之后，两个模块仍然各自跳到自己那一份
+    for module in ["app", "aaa"] {
+        let opened = definition(c, module, "Same same");
+        c.open(&Url::from_file_path(&opened).unwrap(), &read(&opened));
+    }
+    assert!(read(&definition(c, "aaa", "Same same")).contains("// provider"));
+    assert!(read(&definition(c, "app", "Same same")).contains("// external"));
     client.shutdown();
 }
