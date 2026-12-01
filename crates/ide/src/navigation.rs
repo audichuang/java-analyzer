@@ -28,6 +28,9 @@ pub enum NavFile {
     Library {
         class: SmolStr,
         member: Option<LibraryMember>,
+        /// 解析到的那一份的 [`hir::ClassId::key`]：几个 jar 里都有这个类时，宿主据此打开
+        /// 这一份所在 jar 的源码，而不是类路径上第一个 jar 的
+        class_key: SmolStr,
     },
 }
 
@@ -209,6 +212,7 @@ pub(crate) fn to_nav(db: &dyn Db, def: &Definition) -> Option<NavigationTarget> 
         NavFile::Library {
             class: class.binary_name(db),
             member,
+            class_key: class.key(db),
         },
         empty,
         empty,

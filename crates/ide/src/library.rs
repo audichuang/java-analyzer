@@ -4,7 +4,7 @@
 
 use base_db::{workspace, Db};
 use hir::{
-    class_data, class_supertypes, field_ty, lookup_class, member_type, method_sig,
+    class_data, class_origin, class_supertypes, outermost_class, ClassOrigin, field_ty, lookup_class, member_type, method_sig,
     source_class_index, type_param_bounds, ClassId, ClassKind, FieldId, GenericOwner, MethodId,
     Subst, Ty, TypeParamId, Wildcard,
 };
@@ -72,17 +72,33 @@ fn outermost_name(binary_name: &str) -> &str {
     }
 }
 
-pub(crate) fn library_class_info(db: &dyn Db, binary_name: &str) -> Option<LibraryClassInfo> {
+/// `class`（[`ClassId::key`]，主副本的就是二进制名）是来自 jar 的副本时，它的最外层类所在的容器：
+/// 同名的类在几个 jar 里时，副本要读它自己的 jar。其余情况返回 `None`，取类路径上第一个。
+fn selected_container(db: &dyn Db, class: &str) -> Option<u32> {
+    let id = ClassId::from_key(db, class);
+    if !id.is_copy() {
+        return None;
+    }
+    match class_origin(db, outermost_class(db, id))? {
+        ClassOrigin::Binary { container } => Some(container),
+        ClassOrigin::Source { .. } => None,
+    }
+}
+
+pub(crate) fn library_class_info(db: &dyn Db, class: &str) -> Option<LibraryClassInfo> {
     let ws = workspace(db);
     let class_path = ws.class_path(db);
     let project = ws.project(db);
-    let outermost = outermost_name(binary_name).to_owned();
+    let binary_name = ClassId::from_key(db, class).binary_name(db);
+    let outermost = outermost_name(&binary_name).to_owned();
     if !class_path.contains(&outermost) {
         return None;
     }
-    let container = class_path
-        .container_path(&outermost)
-        .map(|p| p.to_path_buf());
+    let container = match selected_container(db, class) {
+        Some(idx) => class_path.container_path_at(idx as usize),
+        None => class_path.container_path(&outermost),
+    }
+    .map(|p| p.to_path_buf());
     let sources = container.as_deref().and_then(|container| {
         if let Some(library) = project.library_by_jar(container) {
             return library.sources.clone();
@@ -230,11 +246,15 @@ fn collect_imports(
 struct StubEnv<'a> {
     db: &'a dyn Db,
     class_path: &'a classfile::ClassPath,
+    /// 桩代码对应的那一份所在的容器：它的嵌套类、匿名类也从这里读
+    container: Option<u32>,
 }
 
 impl decompiler::ClassEnv for StubEnv<'_> {
     fn class_bytes(&self, binary_name: &str) -> Option<Vec<u8>> {
-        self.class_path.read_class_bytes(binary_name)
+        self.container
+            .and_then(|c| self.class_path.read_class_bytes_from(c, binary_name))
+            .or_else(|| self.class_path.read_class_bytes(binary_name))
     }
 
     fn class_exists(&self, binary_name: &str) -> bool {
@@ -265,7 +285,7 @@ impl BodyDecompiler<'_> {
         if data.is_source {
             return None;
         }
-        let bytes = self.env.class_path.read_class_bytes(&data.binary_name)?;
+        let bytes = decompiler::ClassEnv::class_bytes(&self.env, &data.binary_name)?;
         let decompiler = decompiler::ClassDecompiler::new(&bytes).ok()?;
         let methods = decompiler.source_methods();
         // 两边的方法列表按同样的规则过滤，逐个核对名字，对不上就整个类不反编译
@@ -460,9 +480,15 @@ fn nested_names(db: &dyn Db, class: ClassId, out: &mut Vec<String>) {
 
 /// 生成一份桩代码（顶层类及其全部嵌套类）：签名来自签名模型；`decompile` 为真时
 /// 方法体从字节码反编译，反编译不了的方法退回空方法体。
-pub(crate) fn class_stub(db: &dyn Db, binary_name: &str, decompile: bool) -> Option<String> {
-    let outermost = outermost_name(binary_name);
-    let class = hir::binary_class(db, outermost).or_else(|| lookup_class(db, outermost))?;
+pub(crate) fn class_stub(db: &dyn Db, class: &str, decompile: bool) -> Option<String> {
+    let container = selected_container(db, class);
+    let id = ClassId::from_key(db, class);
+    let binary_name = id.binary_name(db);
+    let outermost = outermost_name(&binary_name);
+    let class = match container {
+        Some(_) => outermost_class(db, id),
+        None => hir::binary_class(db, outermost).or_else(|| lookup_class(db, outermost))?,
+    };
     let data = class_data(db, class)?;
     let package = data.package();
     // 签名里的类型按简单名渲染，所以要把别的包里的类 import 进来
@@ -485,6 +511,7 @@ pub(crate) fn class_stub(db: &dyn Db, binary_name: &str, decompile: bool) -> Opt
             env: StubEnv {
                 db,
                 class_path: workspace(db).class_path(db),
+                container,
             },
             names,
         }

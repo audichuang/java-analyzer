@@ -1585,3 +1585,69 @@ fn class_files_map_to_source_files() {
     }
     client.shutdown();
 }
+
+/// 两个模块各自看到一个含同名类的 jar：跳转要打开模块实际解析到的那一份，而不是全局类路径上
+/// 第一个 jar 里的；同一个服务器里物化文件的缓存也不能把两份混在一起。
+#[test]
+fn navigation_opens_the_jar_the_module_resolves_to() {
+    let config = "[[module]]\nname = \"aaa\"\nroot = \"aaa\"\nsources = [\"src\"]\nclasspath = [\"../lib/provider.jar\", \"../lib/plainp.jar\"]\ndependencies = []\n\n[[module]]\nname = \"app\"\nroot = \"app\"\nsources = [\"src\"]\nclasspath = [\"../lib/external.jar\", \"../lib/plaine.jar\"]\ndependencies = []\n";
+    let user = "package use;\n\npublic class Use {\n    api.Same same;\n    stub.Bare bare;\n}\n";
+    let project = TempProject::new(&[
+        ("java-analyzer.toml", config),
+        ("aaa/src/use/Use.java", user),
+        ("app/src/use/Use.java", user),
+    ]);
+    for (jar, origin) in [("provider", "provider"), ("external", "external")] {
+        write_jar(
+            &project.path(&format!("lib/{jar}.jar")),
+            &[("api/Same.class", class_bytes("api/Same"))],
+        );
+        write_jar(
+            &project.path(&format!("lib/{jar}-sources.jar")),
+            &[(
+                "api/Same.java",
+                format!("package api;\n\n// {origin}\npublic class Same {{}}\n").into_bytes(),
+            )],
+        );
+    }
+    // 没有源码包：每一份各自生成桩代码
+    for jar in ["plainp", "plaine"] {
+        write_jar(
+            &project.path(&format!("lib/{jar}.jar")),
+            &[("stub/Bare.class", class_bytes("stub/Bare"))],
+        );
+    }
+    let mut client = Client::start_with_options(
+        &project.root,
+        json!({}),
+        json!({ "downloadSources": false }),
+    );
+    let mut definition = |module: &str, needle: &str| -> PathBuf {
+        let url = project.url(&format!("{module}/src/use/Use.java"));
+        client.open(&url, user);
+        let params = json!({
+            "textDocument": { "uri": url },
+            "position": position_of(user, needle, 0, 1),
+        });
+        for () in polling() {
+            let result = client.request_raw("textDocument/definition", params.clone());
+            if let Some(location) = result.as_array().and_then(|l| l.first()) {
+                let uri: Url = serde_json::from_value(location["uri"].clone()).unwrap();
+                return uri.to_file_path().unwrap();
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        panic!("no definition for {needle} in {module}");
+    };
+    let read = |path: &Path| std::fs::read_to_string(path).unwrap();
+    // 两个模块交替跳转：缓存只按类名区分时会串到另一份
+    for _ in 0..2 {
+        assert!(read(&definition("app", "Same same")).contains("// external"));
+        assert!(read(&definition("aaa", "Same same")).contains("// provider"));
+    }
+    let app_stub = definition("app", "Bare bare");
+    let aaa_stub = definition("aaa", "Bare bare");
+    assert_ne!(app_stub, aaa_stub);
+    assert_eq!(definition("app", "Bare bare"), app_stub);
+    client.shutdown();
+}

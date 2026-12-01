@@ -243,6 +243,13 @@ impl ClassPath {
         self.containers[entry.container as usize].read_class(binary_name)
     }
 
+    /// 从指定的容器读取类文件的原始字节。
+    pub fn read_class_bytes_from(&self, container: u32, binary_name: &str) -> Option<Vec<u8>> {
+        self.containers
+            .get(container as usize)?
+            .read_class(binary_name)
+    }
+
     /// 每个容器里名为 `entry` 的资源（按容器顺序），附带容器的磁盘路径。
     pub fn read_resources(&self, entry: &str) -> Vec<(std::path::PathBuf, Vec<u8>)> {
         self.containers

@@ -348,10 +348,14 @@ pub fn nav_location(
                 focus_range: doc.range(nav.focus_range),
             }))
         }
-        NavFile::Library { class, member } => {
+        NavFile::Library {
+            class,
+            member,
+            class_key,
+        } => {
             let Some(path) = snap.libraries.materialize(
                 &snap.analysis,
-                class,
+                class_key,
                 snap.config.user.decompiler.unwrap_or(true),
             )?
             else {

@@ -842,15 +842,16 @@ impl Analysis {
         self.with_db(|db| code_lens::code_lens_count(db, position, kind))
     }
 
-    /// 依赖库里的类在哪里能找到源码。
-    pub fn library_class_info(&self, binary_name: &str) -> Cancellable<Option<LibraryClassInfo>> {
-        self.with_db(|db| library::library_class_info(db, binary_name))
+    /// 依赖库里的类在哪里能找到源码。`class` 是二进制名，或者跳转目标里的
+    /// [`NavFile::Library::class_key`]（指定同名的类取哪个 jar 里的那一份）。
+    pub fn library_class_info(&self, class: &str) -> Cancellable<Option<LibraryClassInfo>> {
+        self.with_db(|db| library::library_class_info(db, class))
     }
 
     /// 没有源码时，按 class 文件的签名生成一份只读的 Java 桩代码。
-    /// `decompile` 为真时方法体从字节码反编译，否则只有签名。
-    pub fn class_stub(&self, binary_name: &str, decompile: bool) -> Cancellable<Option<String>> {
-        self.with_db(|db| library::class_stub(db, binary_name, decompile))
+    /// `decompile` 为真时方法体从字节码反编译，否则只有签名。`class` 同 [`Analysis::library_class_info`]。
+    pub fn class_stub(&self, class: &str, decompile: bool) -> Cancellable<Option<String>> {
+        self.with_db(|db| library::class_stub(db, class, decompile))
     }
 
     /// 工作区源码里声明了二进制名为 `binary_name`（`a/b/Outer$Inner`）的类的文件。

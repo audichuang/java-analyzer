@@ -18,8 +18,8 @@ use rustc_hash::FxHashMap;
 
 pub struct LibraryFiles {
     cache_dir: PathBuf,
-    /// (最外层类的二进制名, 是否反编译方法体) → 物化后的路径（`None` 表示确认无法物化）
-    materialized: Mutex<FxHashMap<(String, bool), Option<PathBuf>>>,
+    /// (最外层类的二进制名, 所在的容器, 是否反编译方法体) → 物化后的路径（`None` 表示确认无法物化）
+    materialized: Mutex<FxHashMap<(String, Option<PathBuf>, bool), Option<PathBuf>>>,
     /// 等着下载源码包的 jar，以及请求过的全部 jar（每个 jar 只请求一次）
     wanted_sources: Mutex<(Vec<PathBuf>, rustc_hash::FxHashSet<PathBuf>)>,
 }
@@ -88,9 +88,9 @@ impl LibraryFiles {
         }
     }
 
-    /// 类所在的 jar 没有源码包时，记下来等后台下载。
-    pub fn want_sources(&self, analysis: &Analysis, binary_name: &str) -> anyhow::Result<()> {
-        let Some(info) = analysis.library_class_info(binary_name)? else {
+    /// 类（二进制名或跳转目标的 `class_key`）所在的 jar 没有源码包时，记下来等后台下载。
+    pub fn want_sources(&self, analysis: &Analysis, class: &str) -> anyhow::Result<()> {
+        let Some(info) = analysis.library_class_info(class)? else {
             return Ok(());
         };
         let Some(jar) = info
@@ -148,17 +148,19 @@ impl LibraryFiles {
             .clear();
     }
 
-    /// 返回包含 `binary_name` 的源文件路径。没有源码时生成桩代码，`decompile` 决定方法体是否反编译。
+    /// 返回包含 `class` 的源文件路径。没有源码时生成桩代码，`decompile` 决定方法体是否反编译。
+    /// `class` 是二进制名，或者跳转目标里的 `class_key`（同名的类取哪个 jar 里的那一份）。
     pub fn materialize(
         &self,
         analysis: &Analysis,
-        binary_name: &str,
+        class: &str,
         decompile: bool,
     ) -> anyhow::Result<Option<PathBuf>> {
-        let Some(info) = analysis.library_class_info(binary_name)? else {
+        let Some(info) = analysis.library_class_info(class)? else {
             return Ok(None);
         };
-        let key = (info.outermost.clone(), decompile);
+        // 同名的类可能来自不同的 jar：缓存按容器区分
+        let key = (info.outermost.clone(), info.container.clone(), decompile);
         if let Some(cached) = self
             .materialized
             .lock()
@@ -194,7 +196,7 @@ impl LibraryFiles {
                 .join(&entry);
             if target.is_file() {
                 result = Some(target);
-            } else if let Some(text) = analysis.class_stub(binary_name, decompile)? {
+            } else if let Some(text) = analysis.class_stub(class, decompile)? {
                 if write_file(&target, &text) {
                     result = Some(target);
                 }

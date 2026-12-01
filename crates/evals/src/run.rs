@@ -425,7 +425,7 @@ fn describe_target(scenario: &Scenario, target: &NavigationTarget) -> String {
                 target.name
             )
         }
-        NavFile::Library { class, member } => match member {
+        NavFile::Library { class, member, .. } => match member {
             Some(member) => format!("lib {}#{}", class.replace(['/', '$'], "."), member.name),
             None => format!("lib {}", class.replace(['/', '$'], ".")),
         },
@@ -694,6 +694,7 @@ impl Checker<'_> {
                             NavFile::Library {
                                 class: found_class,
                                 member: found_member,
+                                ..
                             } => {
                                 found_class.replace(['/', '$'], ".") == *class
                                     && member.as_ref().is_none_or(|m| {
