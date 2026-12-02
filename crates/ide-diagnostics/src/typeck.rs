@@ -2029,6 +2029,10 @@ pub(crate) fn typeck_diagnostics(view: &View<'_>, out: &mut Vec<Diagnostic>) {
 fn declaration_checks(view: &View<'_>, out: &mut Vec<Diagnostic>) {
     let (db, sema, file) = (view.db, &view.sema, view.file);
     for node in view.nodes() {
+        if let Some(field) = ast::FieldDecl::cast(node.clone()) {
+            null_primitive_fields(&field, out);
+            continue;
+        }
         if let Some(class_ty) = ast::ClassType::cast(node.clone()) {
             class_type_checks(db, sema, file, &class_ty, out);
             continue;
@@ -2156,6 +2160,40 @@ fn declaration_checks(view: &View<'_>, out: &mut Vec<Diagnostic>) {
                     .map(|ann| ann.syntax().text_range());
                 override_checks(db, id, name.syntax().text_range(), override_range, out);
             }
+        }
+    }
+}
+
+/// `int x = null;`：声明成基本类型（不是数组）的字段直接用 `null` 初始化。
+fn null_primitive_fields(field: &ast::FieldDecl, out: &mut Vec<Diagnostic>) {
+    let Some(ast::Type::PrimitiveType(ty)) = field.ty() else {
+        return;
+    };
+    let Some(keyword) = ty
+        .keyword()
+        .filter(|k| k.kind().is_primitive_type_keyword())
+    else {
+        return;
+    };
+    for declarator in field.declarators() {
+        let Some(init) = declarator.initializer() else {
+            continue;
+        };
+        let value = strip_parens(init.syntax().clone());
+        let is_null = matches!(
+            ast::Expr::cast(value.clone()),
+            Some(ast::Expr::Literal(lit)) if lit.kind() == Some(SyntaxKind::NULL_KW)
+        );
+        if declarator.extra_dims() == 0 && is_null {
+            out.push(error(
+                value.text_range(),
+                DiagnosticCode::TypeMismatch,
+                base_db::tr!(
+                    "类型不匹配：需要 `{}`，实际是 `null`",
+                    "Type mismatch: expected `{}`, found `null`",
+                    keyword.text()
+                ),
+            ));
         }
     }
 }

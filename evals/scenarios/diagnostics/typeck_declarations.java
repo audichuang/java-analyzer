@@ -143,6 +143,12 @@ class Main {
         r.run();
     }
 }
+
+class NullFields {
+    int count = /*@null_field*/null;
+    int[] counts = null;
+    Integer boxed = null;
+}
 //? diag missing-implementation missing_impl
 //? diag missing-implementation missing_iface
 //? diag invalid-override final_override
@@ -158,6 +164,7 @@ class Main {
 //? diag inaccessible-member private_method
 //? diag type-mismatch value_in_void
 //? diag type-mismatch no_value
+//? diag type-mismatch null_field
 //? diag non-exhaustive-switch not_exhaustive
 //? diag duplicate-variable dup_local
 //? diag duplicate-variable dup_param
