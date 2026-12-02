@@ -144,6 +144,12 @@ class Main {
     }
 }
 
+class Fields {
+    int count;
+    long /*@dup_field*/count;
+    class Inner { int count; }
+}
+
 class NullFields {
     int count = /*@null_field*/null;
     int[] counts = null;
@@ -170,4 +176,5 @@ class NullFields {
 //? diag duplicate-variable dup_param
 //? diag duplicate-variable dup_foreach
 //? diag duplicate-variable dup_lambda
+//? diag duplicate-variable dup_field
 //? diag exact

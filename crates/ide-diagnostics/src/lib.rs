@@ -1900,6 +1900,32 @@ mod tests {
             .collect()
     }
 
+    /// 同一个类体里直接声明两个同名字段，javac 报 `already.defined`；嵌套类、匿名类和
+    /// 枚举常量的类体各是一个作用域，和外层同名不算。
+    #[test]
+    fn duplicate_fields_in_one_class_body() {
+        let diags = check(
+            r#"
+class Main {
+    int x;
+    long x;
+    int a, b, a;
+    class Inner { int x; }
+    Object o = new Object() { int x; int y; int y; };
+    void f() { int x = 0; class Local { int x; } }
+}
+enum E { A { int x; }; int x; }
+interface I { int K = 1; int K = 2; }
+"#,
+        );
+        let duplicates: Vec<_> = diags
+            .iter()
+            .filter(|(code, _)| *code == DiagnosticCode::DuplicateVariable)
+            .map(|(_, text)| text.as_str())
+            .collect();
+        assert_eq!(duplicates, ["x", "a", "y", "K"], "{diags:?}");
+    }
+
     /// 基本类型（不是数组）的字段用 `null` 初始化，javac 报 `prob.found.req`；数组、包装类、
     /// 同一个声明里带 `[]` 的变量照常接受。
     #[test]
@@ -3338,6 +3364,127 @@ class Main {
                 (DiagnosticCode::ArgumentMismatch, "s".to_owned()),
                 (DiagnosticCode::ArgumentMismatch, "h".to_owned()),
             ],
+        );
+    }
+
+    #[test]
+    fn subclass_of_lombok_superclass_reports_unresolved_name() {
+        let errors = errors_in_all_files(
+            r#"
+//- /lombok/Data.java
+package lombok;
+public @interface Data {}
+//- /lombok/Builder.java
+package lombok;
+public @interface Builder {}
+//- /app/BaseWithNested.java
+package app;
+import lombok.Data;
+public class BaseWithNested {
+    @Data
+    public static class Nested {
+        private String x;
+    }
+}
+//- /app/SubOfNested.java
+package app;
+public class SubOfNested extends BaseWithNested {
+    void method() {
+        Object value = undefinedNested;
+    }
+}
+//- /app/BaseQualifiedNested.java
+package app;
+public class BaseQualifiedNested {
+    @lombok.Data
+    public static class Nested {
+        private String x;
+    }
+}
+//- /app/SubOfQualifiedNested.java
+package app;
+public class SubOfQualifiedNested extends BaseQualifiedNested {
+    void method() {
+        Object value = undefinedQualifiedNested;
+    }
+}
+//- /app/BaseAnnotated.java
+package app;
+import lombok.Builder;
+import lombok.Data;
+@Builder
+@Data
+public class BaseAnnotated {
+    private String x;
+}
+//- /app/SubOfAnnotated.java
+package app;
+public class SubOfAnnotated extends BaseAnnotated {
+    void method() {
+        Object value = undefinedAnnotated;
+        Object ok = BaseAnnotatedBuilder.class;
+        missingLombokMethod();
+    }
+}
+//- /app/BaseQualified.java
+package app;
+@lombok.Builder
+@lombok.Data
+public class BaseQualified {
+    private String x;
+}
+//- /app/SubOfQualified.java
+package app;
+public class SubOfQualified extends BaseQualified {
+    void method() {
+        Object value = undefinedQualified;
+    }
+}
+//- /app/SubOfUnresolved.java
+package app;
+public class SubOfUnresolved extends MissingSuper {
+    void method() {
+        Object value = suppressedByMissingSuper;
+    }
+}
+//- /app/SubWithUnresolvedStaticImport.java
+package app;
+import static missing.Util.*;
+public class SubWithUnresolvedStaticImport extends BaseAnnotated {
+    void method() {
+        Object value = suppressedByStaticImport;
+    }
+}
+//- /app/SubImportingLombok.java
+package app;
+import lombok.Data;
+public class SubImportingLombok extends BaseAnnotated {
+    void method() {
+        Object value = suppressedByOwnLombokImport;
+    }
+}
+"#,
+        );
+        let unresolved_names: Vec<(&str, &str)> = errors
+            .iter()
+            .filter(|(_, code, _)| *code == DiagnosticCode::UnresolvedName)
+            .map(|(path, _, text)| (path.as_str(), text.as_str()))
+            .collect();
+        assert_eq!(
+            unresolved_names,
+            [
+                ("/app/SubOfNested.java", "undefinedNested"),
+                ("/app/SubOfQualifiedNested.java", "undefinedQualifiedNested"),
+                ("/app/SubOfAnnotated.java", "undefinedAnnotated"),
+                ("/app/SubOfQualified.java", "undefinedQualified"),
+            ],
+            "{errors:?}"
+        );
+        assert!(
+            !errors
+                .iter()
+                .any(|(_, code, _)| *code == DiagnosticCode::UnresolvedMethod),
+            "unqualified method calls on a Lombok superclass should stay suppressed: {errors:?}"
         );
     }
 }
