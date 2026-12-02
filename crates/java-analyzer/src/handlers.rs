@@ -1094,6 +1094,8 @@ pub fn spring_bean_markers(
             };
             (a.location.uri.as_str(), key(a)).cmp(&(b.location.uri.as_str(), key(b)))
         });
+        // 同一个文件里重复声明的类会让同一条关系出现两次
+        targets.dedup_by(|a, b| a.location == b.location);
         markers.push(lsp_ext::SpringBeanMarker {
             range: doc.range(marker.range),
             name: marker.name.to_string(),
