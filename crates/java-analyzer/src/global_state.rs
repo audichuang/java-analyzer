@@ -432,6 +432,7 @@ impl GlobalState {
         // 导入完成前类路径和工程模型不完整，答案可能是错的：先存起来
         if self.loading
             && (request.method == lsp_ext::ClassFile::METHOD
+                || request.method == lsp_ext::SpringBeanMarkers::METHOD
                 || request.method == project_classpath::METHOD)
         {
             self.deferred_requests.push(request);
@@ -494,6 +495,7 @@ impl GlobalState {
             .on::<req::WillRenameFiles>(Tier::Normal, handlers::will_rename_files)
             .on::<req::CodeLensResolve>(Tier::Background, handlers::code_lens_resolve)
             .on::<lsp_ext::ClassFile>(Tier::Normal, handlers::class_file)
+            .on::<lsp_ext::SpringBeanMarkers>(Tier::Background, handlers::spring_bean_markers)
             .finish();
     }
 
@@ -913,6 +915,7 @@ impl GlobalState {
             return;
         }
         // 只是打开了文件、内容没变时分析层什么也不写，仍然要为刚打开的文件推送诊断
+        let changed = !files.is_empty() || resources.is_some();
         self.host.apply_change(Change {
             files,
             opened,
@@ -920,6 +923,9 @@ impl GlobalState {
             ..Change::default()
         });
         self.push_diagnostics();
+        if changed {
+            self.notify_bean_markers_changed();
+        }
     }
 
     /// push 模型：为所有打开的文件重新计算诊断。
@@ -945,9 +951,16 @@ impl GlobalState {
         }
     }
 
+    fn notify_bean_markers_changed(&self) {
+        if self.config.spring_bean_markers_changed {
+            self.notify::<lsp_ext::SpringBeanMarkersChanged>(serde_json::json!({}));
+        }
+    }
+
     /// 语义结果整体变了（工程重新导入、索引完成）：让客户端重新取。
     fn refresh_client(&mut self) {
         self.push_diagnostics();
+        self.notify_bean_markers_changed();
         if self.config.pull_diagnostics && self.config.diagnostic_refresh {
             self.request::<lsp_types::request::WorkspaceDiagnosticRefresh>((), |_, _| {});
         }

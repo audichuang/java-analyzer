@@ -784,6 +784,123 @@ pub(crate) fn injection_points_of(db: &dyn Db, def: &Definition) -> Vec<(FileId,
         .collect()
 }
 
+/// 编辑器行侧图标的方向。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum BeanMarkerDirection {
+    /// 注入点 → 它收到的 Bean
+    ToBean,
+    /// Bean 定义 → 收到它的注入点
+    ToInjectionPoint,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BeanMarkerTarget {
+    pub file_id: FileId,
+    /// Bean 的类名 / 方法名，或注入点的字段名 / 形参名
+    pub range: TextRange,
+    pub label: String,
+    /// 单值注入点按 Spring 规则唯一确定了 Bean（集合注入的每个成员也算）；否则只是候选
+    pub resolved: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BeanMarker {
+    /// 本文件里的名字范围
+    pub range: TextRange,
+    pub name: SmolStr,
+    pub direction: BeanMarkerDirection,
+    pub targets: Vec<BeanMarkerTarget>,
+}
+
+/// 注入点的候选 Bean，以及这些边是否确定（与 [`candidates`] 同一套规则）。
+fn matched<'a>(db: &dyn Db, point: &InjectionPoint, beans: &'a [Bean]) -> (Vec<&'a Bean>, bool) {
+    let found = candidates(db, point, beans);
+    let multiple = target_of(db, &point.ty).is_some_and(|(_, multiple)| multiple);
+    let resolved = multiple || found.len() == 1;
+    (found, resolved)
+}
+
+/// 一个文件里的全部注入关系，两个方向一次给出（编辑器画行侧图标用）。
+pub(crate) fn bean_markers(db: &dyn Db, file: SourceFile) -> Vec<BeanMarker> {
+    let file_id = file.file_id(db);
+    let points = file_injection_points(db, file);
+    let own_beans = file_beans(db, file);
+    if points.is_empty() && own_beans.is_empty() {
+        return Vec::new();
+    }
+    let (module, test) = location(db, file_id);
+    let beans = workspace_beans(db);
+    let mut res = Vec::new();
+    for point in points.iter() {
+        let point = InjectionPoint {
+            module,
+            test,
+            ..point.clone()
+        };
+        let (found, resolved) = matched(db, &point, &beans);
+        let targets: Vec<BeanMarkerTarget> = found
+            .into_iter()
+            .map(|bean| BeanMarkerTarget {
+                file_id: bean.file_id,
+                range: bean.focus_range,
+                label: format!("{} · {}", bean.names[0], label(db, bean)),
+                resolved,
+            })
+            .collect();
+        if !targets.is_empty() {
+            res.push(BeanMarker {
+                range: point.name_range,
+                name: point.name.clone(),
+                direction: BeanMarkerDirection::ToBean,
+                targets,
+            });
+        }
+    }
+    if !own_beans.is_empty() {
+        // 和 `injection_points_of` 同样的条件，但每个注入点只配对一次
+        let mut reverse: Vec<Vec<BeanMarkerTarget>> = vec![Vec::new(); own_beans.len()];
+        for point in workspace_injection_points(db).iter() {
+            db.unwind_if_revision_cancelled();
+            if point.derived {
+                continue;
+            }
+            let Some((target, _)) = target_of(db, &point.ty) else {
+                continue;
+            };
+            if !own_beans
+                .iter()
+                .any(|bean| hir::is_subtype(db, &bean.ty, &target))
+            {
+                continue;
+            }
+            let (found, resolved) = matched(db, point, &beans);
+            for (i, bean) in own_beans.iter().enumerate() {
+                if found.iter().any(|candidate| candidate.def == bean.def) {
+                    let owner = class_data(db, point.owner).map(|d| d.name.to_string());
+                    reverse[i].push(BeanMarkerTarget {
+                        file_id: point.file_id,
+                        range: point.name_range,
+                        label: format!("{}.{}", owner.unwrap_or_default(), point.name),
+                        resolved,
+                    });
+                }
+            }
+        }
+        for (bean, targets) in own_beans.iter().zip(reverse) {
+            if !targets.is_empty() {
+                res.push(BeanMarker {
+                    range: bean.focus_range,
+                    name: bean.names[0].clone(),
+                    direction: BeanMarkerDirection::ToInjectionPoint,
+                    targets,
+                });
+            }
+        }
+    }
+    res.sort_by_key(|marker| (marker.range.start(), marker.range.end(), marker.direction));
+    res
+}
+
 /// `OwnerService`、`AppConfig.restTemplate()`
 fn label(db: &dyn Db, bean: &Bean) -> String {
     let class_name = |class: ClassId| class_data(db, class).map(|d| d.name.to_string());
