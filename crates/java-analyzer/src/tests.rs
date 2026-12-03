@@ -2036,6 +2036,10 @@ fn spring_bean_markers_changed_needs_the_client_capability() {
     let alerts = project.url("src/app/Alerts.java");
     client.open(&alerts, ALERTS);
     wait_until_loaded(&mut client, &project);
+    // 通知合并后会晚一个窗口才发：等过窗口再看有没有收到
+    std::thread::sleep(
+        crate::global_state::BEAN_MARKERS_CHANGED_DELAY + Duration::from_millis(500),
+    );
     assert_eq!(bean_markers(&mut client, &alerts).len(), 2);
     assert!(
         !client
@@ -2060,13 +2064,13 @@ fn spring_bean_markers_changed_is_coalesced() {
     let sms = project.url("src/app/Sms.java");
     client.open(&sms, SMS);
     wait_until_loaded(&mut client, &project);
-    // let the notification for the import go out before counting
+    // 等导入完成的那次通知发出去再开始计数
     let settle = crate::global_state::BEAN_MARKERS_CHANGED_DELAY + Duration::from_millis(500);
     std::thread::sleep(settle);
     bean_markers(&mut client, &alerts);
     client.notifications.clear();
 
-    // typing: several changes in a row give one notification
+    // 连续输入：接连几次修改只通知一次
     for version in 2..7 {
         client.notify_raw(
             "textDocument/didChange",
@@ -2088,7 +2092,7 @@ fn spring_bean_markers_changed_is_coalesced() {
     };
     assert_eq!(count(&client), 0, "{:?}", client.notifications);
 
-    // a later single change still gives one
+    // 之后单独的一次修改仍然通知一次
     client.notify_raw(
         "textDocument/didChange",
         json!({
