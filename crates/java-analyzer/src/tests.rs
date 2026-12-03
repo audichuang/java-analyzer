@@ -2047,3 +2047,55 @@ fn spring_bean_markers_changed_needs_the_client_capability() {
     );
     client.shutdown();
 }
+
+#[test]
+fn spring_bean_markers_changed_is_coalesced() {
+    let project = spring_project();
+    let capabilities =
+        json!({ "experimental": { "java-analyzer/springBeanMarkersChanged": true } });
+    let mut client = Client::start(&project.root, capabilities);
+    client.open(&project.url("src/app/Main.java"), MAIN);
+    let alerts = project.url("src/app/Alerts.java");
+    client.open(&alerts, ALERTS);
+    let sms = project.url("src/app/Sms.java");
+    client.open(&sms, SMS);
+    wait_until_loaded(&mut client, &project);
+    // let the notification for the import go out before counting
+    let settle = crate::global_state::BEAN_MARKERS_CHANGED_DELAY + Duration::from_millis(500);
+    std::thread::sleep(settle);
+    bean_markers(&mut client, &alerts);
+    client.notifications.clear();
+
+    // typing: several changes in a row give one notification
+    for version in 2..7 {
+        client.notify_raw(
+            "textDocument/didChange",
+            json!({
+                "textDocument": { "uri": sms, "version": version },
+                "contentChanges": [{ "text": format!("{SMS}// {version}\n") }],
+            }),
+        );
+    }
+    client.wait_notification("java-analyzer/springBeanMarkersChanged", |_| true);
+    std::thread::sleep(settle);
+    bean_markers(&mut client, &alerts);
+    let count = |client: &Client| {
+        client
+            .notifications
+            .iter()
+            .filter(|n| n.method == "java-analyzer/springBeanMarkersChanged")
+            .count()
+    };
+    assert_eq!(count(&client), 0, "{:?}", client.notifications);
+
+    // a later single change still gives one
+    client.notify_raw(
+        "textDocument/didChange",
+        json!({
+            "textDocument": { "uri": sms, "version": 7 },
+            "contentChanges": [{ "text": SMS }],
+        }),
+    );
+    client.wait_notification("java-analyzer/springBeanMarkersChanged", |_| true);
+    client.shutdown();
+}

@@ -347,8 +347,9 @@ LSP 之外的请求。服务器在 `initialize` 结果的 `capabilities.experime
 
 别的文件改了（例如另一个类的 `@Qualifier`）也会改变已打开文件的标记。客户端在 `initialize`
 的 `capabilities.experimental` 里声明 `"java-analyzer/springBeanMarkersChanged": true` 时，
-服务器每次应用了 Java 文件或构建文件的修改、以及导入完成之后发送通知
+服务器应用了 Java 文件或构建文件的修改、以及导入完成之后发送通知
 `java-analyzer/springBeanMarkersChanged`（参数为空对象），客户端据此重新请求可见文件的标记。
+通知会合并：第一次修改之后约 300 毫秒才发，这期间的修改只算一次，连续输入时最多每 300 毫秒一次。
 没有声明的客户端不会收到它。
 
 ## 调试（Debug Adapter Protocol）
