@@ -256,22 +256,23 @@ fn add_import(ctx: &AssistCtx<'_>, out: &mut Vec<Assist>) {
         return;
     }
 
-    // 名字限定了成员访问（`Validation.buildDefaultValidatorFactory()`）时的成员名
+    // 名字限定了成员访问（`Validation.buildDefaultValidatorFactory()`）时的成员名，以及是不是方法调用
     let member = parent.parent().and_then(|access| {
-        let (receiver, member) = if let Some(call) = ast::MethodCall::cast(access.clone()) {
-            (call.receiver()?, call.name_ref()?)
+        let (receiver, member, is_call) = if let Some(call) = ast::MethodCall::cast(access.clone())
+        {
+            (call.receiver()?, call.name_ref()?, true)
         } else {
             let field = ast::FieldAccess::cast(access)?;
-            (field.receiver()?, field.name_ref()?)
+            (field.receiver()?, field.name_ref()?, false)
         };
-        (*receiver.syntax() == parent).then(|| member.text())
+        (*receiver.syntax() == parent).then(|| (member.text(), is_call))
     });
 
     let source = source_type_index(ctx.db);
     let binary = binary_class_index(ctx.db);
     // 按名字精确查全部同名类：模糊检索会截断，同名的嵌套类一多（Bean Validation 每个约束注解
     // 都有个嵌套的 `List`）就把 `java.util.List` 挤掉了
-    let mut candidates: Vec<(String, ClassId)> = source
+    let mut candidates: Vec<(String, Option<ClassId>)> = source
         .exact(&name)
         .into_iter()
         .chain(binary.exact(&name).cloned())
@@ -282,7 +283,10 @@ fn add_import(ctx: &AssistCtx<'_>, out: &mut Vec<Assist>) {
             // 只提供这个文件看得到的类（所在模块不依赖的模块和库里的不算）
             let visible =
                 hir::lookup_class_from(ctx.db, Some(ctx.file), &class.binary_name(ctx.db))?;
-            Some((ide_db::imports::importable_name(ctx.db, *class)?, visible))
+            Some((
+                ide_db::imports::importable_name(ctx.db, *class)?,
+                Some(visible),
+            ))
         })
         .collect();
     // 标准库排在前面，JDK 内部包（`com.sun.*`、`sun.*`、`jdk.*`）排在最后
@@ -301,14 +305,27 @@ fn add_import(ctx: &AssistCtx<'_>, out: &mut Vec<Assist>) {
         }
     }
     candidates.sort_by(|(a, _), (b, _)| (rank(a), a).cmp(&(rank(b), b)));
-    candidates.dedup_by(|a, b| a.0 == b.0);
+    // 导入名相同的不同类（`a.B.Probe` 和 `a$B.Probe`）看不出导入的是哪个
+    candidates.dedup_by(|a, b| {
+        let same = a.0 == b.0;
+        if same && a.1 != b.1 {
+            b.1 = None;
+        }
+        same
+    });
     candidates.truncate(8);
-    // 名字限定了成员访问时，这几个里声明了这个静态成员的排在前面，其余保持原来的顺序
-    if let Some(member) = member {
-        let from = ctx.enclosing_class().map(|(class, _)| class);
-        candidates.sort_by_cached_key(|&(_, class)| {
-            !declares_static_member(ctx.db, class, &member, from)
-        });
+    // 名字限定了成员访问时，这几个里声明了这个静态成员的排在前面，其余保持原来的顺序；
+    // 有一个说不准就整体照旧，免得把原来排第一的正确候选挤下去
+    if let Some((member, is_call)) = member {
+        let signals: Option<Vec<bool>> = candidates
+            .iter()
+            .map(|(_, class)| static_member_signal(ctx.db, (*class)?, &member, is_call))
+            .collect();
+        if let Some(signals) = signals {
+            let mut keyed: Vec<_> = candidates.into_iter().zip(signals).collect();
+            keyed.sort_by_key(|&(_, declares)| !declares);
+            candidates = keyed.into_iter().map(|(candidate, _)| candidate).collect();
+        }
     }
     for (qualified, _) in candidates {
         let edit = insert_import(ctx.db, ctx.file, &qualified);
@@ -321,34 +338,43 @@ fn add_import(ctx: &AssistCtx<'_>, out: &mut Vec<Assist>) {
     }
 }
 
-/// 能不能写成 `类名.member`：`class` 自己或祖先类型里有 `from` 访问得到的、名为 `member` 的
-/// 静态字段（含接口常量、枚举常量）或静态方法（接口的静态方法不继承），或者有这个成员类型。
-/// 只看名字，不看实参和遮蔽。
-fn declares_static_member(
-    db: &dyn Db,
-    class: ClassId,
-    member: &str,
-    from: Option<ClassId>,
-) -> bool {
-    if hir::member_type(db, class, member).is_some() {
-        return true;
-    }
-    std::iter::once(class)
-        .chain(hir::all_supers(db, class).iter().copied())
-        .any(|owner| {
-            let Some(data) = class_data(db, owner) else {
-                return false;
-            };
-            let visible = |flags: Modifiers| is_accessible(db, flags, owner, from);
-            data.fields.iter().any(|f| {
-                f.name == member
-                    && (f.flags.is_static() || f.is_enum_constant())
-                    && visible(f.flags)
-            }) || ((owner == class || !data.is_interface())
-                && data.methods.iter().any(|m| {
-                    !m.is_constructor && m.name == member && m.flags.is_static() && visible(m.flags)
-                }))
+/// `类名.member` 的线索。`Some(true)`：类和外层类都是 public，类自己声明了这个 public static
+/// 成员（方法调用只看方法，字段访问看字段、枚举常量和成员类型）。`Some(false)`：确定写不成，
+/// 也就是自己没有同名成员，除了 `Object` 没有父类型，也不会有隐式或注解处理器合成的成员。其余为
+/// `None`。不看父类型：父类型随所在模块依赖的版本而变，继承和访问规则也看不全。
+fn static_member_signal(db: &dyn Db, class: ClassId, member: &str, is_call: bool) -> Option<bool> {
+    let data = class_data(db, class)?;
+    let public = |flags: Modifiers| flags.visibility() == Visibility::Public;
+    let declares = if is_call {
+        data.methods.iter().any(|m| {
+            !m.is_constructor && m.name == member && m.flags.is_static() && public(m.flags)
         })
+    } else {
+        data.fields.iter().any(|f| {
+            f.name == member && (f.flags.is_static() || f.is_enum_constant()) && public(f.flags)
+        }) || hir::nested_class(db, class, member)
+            .and_then(|nested| class_data(db, nested))
+            .is_some_and(|nested| public(nested.flags))
+    };
+    let accessible = std::iter::successors(Some(class), |c| hir::outer_class(db, *c))
+        .all(|c| class_data(db, c).is_some_and(|d| public(d.flags)));
+    if declares && accessible {
+        return Some(true);
+    }
+    let named = data.methods.iter().any(|m| m.name == member)
+        || data.fields.iter().any(|f| f.name == member)
+        || data.nested.iter().any(|n| *n == member);
+    let no_supers = data.interfaces.is_empty()
+        && data
+            .superclass
+            .as_ref()
+            .is_none_or(|sup| *sup == hir::TypeRef::class("java/lang/Object"));
+    // 枚举有隐式的 `values()`、`valueOf()`；带注解的源码类可能有 Lombok 合成的静态成员
+    let lacks = !named
+        && no_supers
+        && data.kind != ClassKind::Enum
+        && !(data.is_source && !data.annotations.is_empty());
+    lacks.then_some(false)
 }
 
 /// 整理 import：去掉未使用和重复的，模块导入、普通 import 与静态 import 各自按字母序排列。

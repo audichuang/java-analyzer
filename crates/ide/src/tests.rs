@@ -1349,8 +1349,8 @@ public class Validation { public static boolean isIdentifier(String s) { return 
     }
 }
 
-/// 访问不到的成员不算信号，接口常量和父类的静态重载算；只在原来的前 8 个里调整，
-/// 导入名相同的类只出现一次。
+/// 只认 public 类自己声明的 public static 成员；有一个候选说不准（有父类型、导入名对应两个类）
+/// 就整体保持原来的顺序。只在原来的前 8 个里调整，导入名相同的类只出现一次。
 #[test]
 fn assist_add_import_static_member_signal_respects_access_and_cap() {
     let candidates = |classes: &str, body: &str| {
@@ -1394,6 +1394,38 @@ public class Probe { private static void m(String t) {} }
         candidates(generic, "    void f() { Pro$0be.m(\"x\"); }"),
         ["a.Probe", "b.Probe"]
     );
+    // 继承来的静态方法合法，另一个候选的同名方法参数个数不对：不看父类型，所以照旧
+    let inherited = r#"
+//- /a/Base.java
+package a;
+public class Base { public static void m() {} }
+//- /a/Probe.java
+package a;
+public class Probe extends Base {}
+//- /b/Probe.java
+package b;
+public class Probe { public static void m(int x) {} }
+"#;
+    assert_eq!(
+        candidates(inherited, "    void f() { Pro$0be.m(); }"),
+        ["a.Probe", "b.Probe"]
+    );
+    // 非 public 的类、外层类非 public 的嵌套类不算
+    let hidden = r#"
+//- /a/Probe.java
+package a;
+public class Probe {}
+//- /b/Probe.java
+package b;
+class Probe { public static void m() {} }
+//- /c/Outer.java
+package c;
+class Outer { public static class Probe { public static void m() {} } }
+"#;
+    assert_eq!(
+        candidates(hidden, "    void f() { Pro$0be.m(); }"),
+        ["a.Probe", "b.Probe", "c.Outer.Probe"]
+    );
     // 接口的静态方法不继承
     let interface = r#"
 //- /a/I.java
@@ -1408,7 +1440,7 @@ public class Probe { public static void m() {} }
 "#;
     assert_eq!(
         candidates(interface, "    void f() { Pro$0be.m(); }"),
-        ["b.Probe", "a.Probe"]
+        ["a.Probe", "b.Probe"]
     );
     // 第 9 个候选声明了成员也不挤掉原来的第 8 个
     let mut many = String::new();
