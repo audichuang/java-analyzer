@@ -1443,6 +1443,22 @@ public class Probe { public static void m() {} }
         candidates(enums, "    void f() { Pro$0be.values(); }"),
         ["a.Probe", "b.Probe"]
     );
+    // 枚举从 `Enum` 继承成员类型 `EnumDesc`
+    let enum_desc = r#"
+//- /a/Probe.java
+package a;
+public enum Probe { ONE }
+//- /b/Probe.java
+package b;
+public class Probe { public static class EnumDesc {} }
+"#;
+    assert_eq!(
+        candidates(
+            enum_desc,
+            "    Class<?> f() { return Pro$0be.EnumDesc.class; }"
+        ),
+        ["a.Probe", "b.Probe"]
+    );
     // 接口的静态方法不继承
     let interface = r#"
 //- /a/I.java

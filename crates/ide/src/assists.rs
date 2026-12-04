@@ -367,8 +367,8 @@ fn static_member_signal(db: &dyn Db, class: ClassId, member: &str, is_call: bool
         || data.nested.iter().any(|n| *n == member);
     let no_supers = data.interfaces.is_empty()
         && match data.kind {
-            // 枚举隐式的 `values()`、`valueOf()`，父类 `Enum` 的静态方法也只有 `valueOf`
-            ClassKind::Enum => !matches!(member, "values" | "valueOf"),
+            // 枚举隐式的 `values()`、`valueOf()`，父类 `Enum` 的静态方法只有 `valueOf`，成员类型 `EnumDesc`
+            ClassKind::Enum => !matches!(member, "values" | "valueOf" | "EnumDesc"),
             _ => data
                 .superclass
                 .as_ref()
