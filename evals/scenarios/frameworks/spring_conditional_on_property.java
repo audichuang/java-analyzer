@@ -119,5 +119,9 @@ public @interface ConditionalOnProperty {
 //? def val -> secdef
 //? def env -> secdef
 //? hover mode ~ "app.mode = fast"
+//? refs secdef = name value val env
+//? refs modedef = mode dotted
+//? refs featuredef = relaxed
+//? refs appdef =
 //? diag none
 //? diag only unresolved-config-property

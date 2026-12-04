@@ -35,3 +35,5 @@ public @interface ConditionalOnProperty {
 
 //? def app -> coredef
 //? def other -> otherdef
+//? refs coredef = app
+//? refs otherdef = other

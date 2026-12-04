@@ -617,6 +617,50 @@ fn workspace_module(db: &dyn Db, file: base_db::SourceFile) -> Option<Option<Mod
     }
 }
 
+/// 文件里引用配置键 `key`（宽松绑定）的地方：`@Value` 的占位符、`Environment` 的查找、
+/// `@ConditionalOnProperty` 的名字。和 [`property_reference_at`] 认的是同一批写法。
+pub fn property_references_in_file(
+    db: &dyn Db,
+    file: base_db::SourceFile,
+    key: &str,
+) -> Vec<TextRange> {
+    let text = file.text(db);
+    if !text.contains("Value") && !text.contains("Property") {
+        return Vec::new();
+    }
+    let wanted = canonical(key);
+    let matches = |p: &Placeholder| canonical(&p.key) == wanted;
+    let sema = hir::Semantics::new(db);
+    let root = base_db::parse(db, file).syntax_node();
+    let mut out = Vec::new();
+    for token in root
+        .descendants_with_tokens()
+        .filter_map(|e| e.into_token())
+        .filter(|t| t.kind() == SyntaxKind::STRING_LITERAL)
+    {
+        // 接收者的类型推断放到键匹配之后再做
+        match property_use(&token, |_| true) {
+            Some(PropertyUse::Value(list)) => {
+                out.extend(list.iter().filter(|p| matches(p)).map(|p| p.key_range));
+            }
+            Some(PropertyUse::Lookup(p)) if matches(&p) => {
+                if let Some(PropertyUse::Lookup(p)) =
+                    property_use(&token, |r| is_environment(db, &sema, file, r))
+                {
+                    out.push(p.key_range);
+                }
+            }
+            Some(PropertyUse::Condition(p, annotation))
+                if matches(&p) && is_conditional_on_property(db, &sema, file, &annotation) =>
+            {
+                out.push(p.key_range);
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
 /// 和 `key` 匹配的配置项（宽松绑定）。
 pub fn matching_properties(
     db: &dyn Db,
