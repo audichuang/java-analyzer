@@ -340,8 +340,9 @@ fn add_import(ctx: &AssistCtx<'_>, out: &mut Vec<Assist>) {
 
 /// `类名.member` 的线索。`Some(true)`：类和外层类都是 public，类自己声明了这个 public static
 /// 成员（方法调用只看方法，字段访问看字段、枚举常量和成员类型）。`Some(false)`：确定写不成，
-/// 也就是自己没有同名成员，除了 `Object` 没有父类型，也不会有隐式或注解处理器合成的成员。其余为
-/// `None`。不看父类型：父类型随所在模块依赖的版本而变，继承和访问规则也看不全。
+/// 也就是自己没有同名成员，除了 `Object`（枚举是 `Enum`）没有父类型，也不会有隐式或注解处理器
+/// 合成的同名成员。其余为 `None`。不看父类型：父类型随所在模块依赖的版本而变，继承和访问规则
+/// 也看不全。
 fn static_member_signal(db: &dyn Db, class: ClassId, member: &str, is_call: bool) -> Option<bool> {
     let data = class_data(db, class)?;
     let public = |flags: Modifiers| flags.visibility() == Visibility::Public;
@@ -365,15 +366,16 @@ fn static_member_signal(db: &dyn Db, class: ClassId, member: &str, is_call: bool
         || data.fields.iter().any(|f| f.name == member)
         || data.nested.iter().any(|n| *n == member);
     let no_supers = data.interfaces.is_empty()
-        && data
-            .superclass
-            .as_ref()
-            .is_none_or(|sup| *sup == hir::TypeRef::class("java/lang/Object"));
-    // 枚举有隐式的 `values()`、`valueOf()`；带注解的源码类可能有 Lombok 合成的静态成员
-    let lacks = !named
-        && no_supers
-        && data.kind != ClassKind::Enum
-        && !(data.is_source && !data.annotations.is_empty());
+        && match data.kind {
+            // 枚举隐式的 `values()`、`valueOf()`，父类 `Enum` 的静态方法也只有 `valueOf`
+            ClassKind::Enum => !matches!(member, "values" | "valueOf"),
+            _ => data
+                .superclass
+                .as_ref()
+                .is_none_or(|sup| *sup == hir::TypeRef::class("java/lang/Object")),
+        };
+    // 带注解的源码类可能有 Lombok 合成的静态成员
+    let lacks = !named && no_supers && !(data.is_source && !data.annotations.is_empty());
     lacks.then_some(false)
 }
 

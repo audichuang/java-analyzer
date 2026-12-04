@@ -1426,6 +1426,23 @@ class Outer { public static class Probe { public static void m() {} } }
         candidates(hidden, "    void f() { Pro$0be.m(); }"),
         ["a.Probe", "b.Probe", "c.Outer.Probe"]
     );
+    // 没有接口的枚举只多出 `values()`、`valueOf()`，确定没有别的同名成员
+    let enums = r#"
+//- /a/Probe.java
+package a;
+public enum Probe { ONE }
+//- /b/Probe.java
+package b;
+public class Probe { public static void m() {} }
+"#;
+    assert_eq!(
+        candidates(enums, "    void f() { Pro$0be.m(); }"),
+        ["b.Probe", "a.Probe"]
+    );
+    assert_eq!(
+        candidates(enums, "    void f() { Pro$0be.values(); }"),
+        ["a.Probe", "b.Probe"]
+    );
     // 接口的静态方法不继承
     let interface = r#"
 //- /a/I.java
