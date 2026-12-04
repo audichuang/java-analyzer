@@ -1272,6 +1272,83 @@ fn assist_add_import_keeps_jdk_class_among_many_same_named_classes() {
     );
 }
 
+/// 光标处所有导入建议里的类名，按提供的顺序。
+fn import_candidates(fx: &Fixture) -> Vec<String> {
+    let (_, file_id, offset) = fx.position();
+    let range = crate::FileRange {
+        file_id,
+        range: TextRange::empty(offset),
+    };
+    crate::assists::assists(&fx.db, range)
+        .into_iter()
+        .filter(|a| a.id == "add_import")
+        .map(|a| a.label.rsplit(' ').next().unwrap().to_owned())
+        .collect()
+}
+
+/// 未解析的简单名限定了成员访问时，声明了这个静态成员的同名类排在最前；
+/// 别的同名类仍然提供，纯类型用法和找不到成员时保持原来的顺序。
+#[test]
+fn assist_add_import_prefers_class_declaring_the_accessed_static_member() {
+    let classes = r#"
+//- /com/mysql/Schema.java
+package com.mysql;
+public class Schema { public static class Validation { public int level() { return 0; } } }
+//- /jakarta/validation/Validation.java
+package jakarta.validation;
+public class Validation {
+    public static Object buildDefaultValidatorFactory() { return null; }
+    public static final int VERSION = 3;
+    public static class Config {}
+    public void instanceOnly() {}
+}
+//- /org/apache/el/Validation.java
+package org.apache.el;
+public class Validation { public static boolean isIdentifier(String s) { return true; } }
+"#;
+    let candidates = |body: &str| {
+        let fx = fixture(&format!(
+            "{classes}//- /app/Main.java\npackage app;\n\nclass Main {{\n{body}\n}}\n"
+        ));
+        import_candidates(&fx)
+    };
+    let original = [
+        "com.mysql.Schema.Validation",
+        "jakarta.validation.Validation",
+        "org.apache.el.Validation",
+    ];
+    let jakarta_first = [
+        "jakarta.validation.Validation",
+        "com.mysql.Schema.Validation",
+        "org.apache.el.Validation",
+    ];
+    // 静态方法、静态字段、成员类型
+    for body in [
+        "    Object f() { return Valid$0ation.buildDefaultValidatorFactory(); }",
+        "    int f() { return Valid$0ation.VERSION; }",
+        "    Object f() { return Valid$0ation.Config.class; }",
+    ] {
+        assert_eq!(candidates(body), jakarta_first, "{body}");
+    }
+    assert_eq!(
+        candidates("    boolean f() { return Valid$0ation.isIdentifier(\"x\"); }"),
+        [
+            "org.apache.el.Validation",
+            "com.mysql.Schema.Validation",
+            "jakarta.validation.Validation",
+        ]
+    );
+    // 实例方法、谁都没有的成员、纯类型用法：不提供额外的信号
+    for body in [
+        "    void f() { Valid$0ation.instanceOnly(); }",
+        "    void f() { Valid$0ation.nothing(); }",
+        "    Valid$0ation v;",
+        "    void f(Valid$0ation v) { v.level(); }",
+    ] {
+        assert_eq!(candidates(body), original, "{body}");
+    }
+}
+
 #[test]
 fn assist_organize_imports() {
     let fx = fixture(

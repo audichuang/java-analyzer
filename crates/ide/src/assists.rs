@@ -256,23 +256,37 @@ fn add_import(ctx: &AssistCtx<'_>, out: &mut Vec<Assist>) {
         return;
     }
 
+    // 名字限定了成员访问（`Validation.buildDefaultValidatorFactory()`）时的成员名
+    let member = parent.parent().and_then(|access| {
+        let (receiver, member) = if let Some(call) = ast::MethodCall::cast(access.clone()) {
+            (call.receiver()?, call.name_ref()?)
+        } else {
+            let field = ast::FieldAccess::cast(access)?;
+            (field.receiver()?, field.name_ref()?)
+        };
+        (*receiver.syntax() == parent).then(|| member.text())
+    });
+
     let source = source_type_index(ctx.db);
     let binary = binary_class_index(ctx.db);
     // 按名字精确查全部同名类：模糊检索会截断，同名的嵌套类一多（Bean Validation 每个约束注解
     // 都有个嵌套的 `List`）就把 `java.util.List` 挤掉了
-    let mut candidates: Vec<String> = source
+    let mut candidates: Vec<(String, bool)> = source
         .exact(&name)
         .into_iter()
         .chain(binary.exact(&name).cloned())
-        .filter_map(|entry| match &entry.def {
+        .filter_map(|entry| {
+            let Definition::Class(class) = &entry.def else {
+                return None;
+            };
             // 只提供这个文件看得到的类（所在模块不依赖的模块和库里的不算）
-            Definition::Class(class)
-                if hir::lookup_class_from(ctx.db, Some(ctx.file), &class.binary_name(ctx.db))
-                    .is_some() =>
-            {
-                ide_db::imports::importable_name(ctx.db, *class)
-            }
-            _ => None,
+            let visible =
+                hir::lookup_class_from(ctx.db, Some(ctx.file), &class.binary_name(ctx.db))?;
+            let qualified = ide_db::imports::importable_name(ctx.db, *class)?;
+            let declares = member
+                .as_deref()
+                .is_some_and(|member| declares_static_member(ctx.db, visible, member));
+            Some((qualified, declares))
         })
         .collect();
     // 标准库排在前面，JDK 内部包（`com.sun.*`、`sun.*`、`jdk.*`）排在最后
@@ -290,9 +304,11 @@ fn add_import(ctx: &AssistCtx<'_>, out: &mut Vec<Assist>) {
             2
         }
     }
-    candidates.sort_by(|a, b| (rank(a), a).cmp(&(rank(b), b)));
+    candidates.sort_by(|(a, _), (b, _)| (rank(a), a).cmp(&(rank(b), b)));
     candidates.dedup();
-    for qualified in candidates.into_iter().take(8) {
+    // 声明了被访问的静态成员的排在前面，其余保持原来的顺序（稳定排序）
+    candidates.sort_by_key(|&(_, declares)| !declares);
+    for (qualified, _) in candidates.into_iter().take(8) {
         let edit = insert_import(ctx.db, ctx.file, &qualified);
         out.push(ctx.assist(
             "add_import",
@@ -301,6 +317,21 @@ fn add_import(ctx: &AssistCtx<'_>, out: &mut Vec<Assist>) {
             vec![edit],
         ));
     }
+}
+
+/// 能不能写成 `类名.member`：`class` 有（含继承来的）名为 `member` 的静态方法、静态字段、
+/// 枚举常量或成员类型。只看名字，不看实参。
+fn declares_static_member(db: &dyn Db, class: ClassId, member: &str) -> bool {
+    let this = Ty::class(class);
+    let is_static = |flags: Option<Modifiers>| {
+        flags.is_some_and(|f| f.is_static() || f.contains(Modifiers::ENUM_CONSTANT))
+    };
+    hir::lookup_methods(db, &this, member)
+        .iter()
+        .any(|m| is_static(hir::method_flags(db, m.id)))
+        || hir::lookup_field(db, &this, member)
+            .is_some_and(|f| is_static(hir::field_flags(db, f.id)))
+        || hir::member_type(db, class, member).is_some()
 }
 
 /// 整理 import：去掉未使用和重复的，模块导入、普通 import 与静态 import 各自按字母序排列。
