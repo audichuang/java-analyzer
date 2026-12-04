@@ -1349,6 +1349,96 @@ public class Validation { public static boolean isIdentifier(String s) { return 
     }
 }
 
+/// 访问不到的成员不算信号，接口常量和父类的静态重载算；只在原来的前 8 个里调整，
+/// 导入名相同的类只出现一次。
+#[test]
+fn assist_add_import_static_member_signal_respects_access_and_cap() {
+    let candidates = |classes: &str, body: &str| {
+        let fx = fixture(&format!(
+            "{classes}//- /app/Main.java\npackage app;\n\nclass Main {{\n{body}\n}}\n"
+        ));
+        import_candidates(&fx)
+    };
+    // 父类的 private 实例字段不继承，接口常量继承；另一个候选的字段是 private 的
+    let field = r#"
+//- /a/Parent.java
+package a;
+class Parent { private int X; }
+//- /a/I.java
+package a;
+interface I { int X = 1; }
+//- /a/Probe.java
+package a;
+public class Probe extends Parent implements I {}
+//- /b/Probe.java
+package b;
+public class Probe { private static int X; }
+"#;
+    assert_eq!(
+        candidates(field, "    int f() { return Pro$0be.X; }"),
+        ["a.Probe", "b.Probe"]
+    );
+    // 父类的泛型实例方法和静态重载代换后签名相同
+    let generic = r#"
+//- /a/Parent.java
+package a;
+public class Parent<T> { private void m(T t) {} public static void m(String t) {} }
+//- /a/Probe.java
+package a;
+public class Probe extends Parent<String> {}
+//- /b/Probe.java
+package b;
+public class Probe { private static void m(String t) {} }
+"#;
+    assert_eq!(
+        candidates(generic, "    void f() { Pro$0be.m(\"x\"); }"),
+        ["a.Probe", "b.Probe"]
+    );
+    // 接口的静态方法不继承
+    let interface = r#"
+//- /a/I.java
+package a;
+public interface I { static void m() {} }
+//- /a/Probe.java
+package a;
+public class Probe implements I {}
+//- /b/Probe.java
+package b;
+public class Probe { public static void m() {} }
+"#;
+    assert_eq!(
+        candidates(interface, "    void f() { Pro$0be.m(); }"),
+        ["b.Probe", "a.Probe"]
+    );
+    // 第 9 个候选声明了成员也不挤掉原来的第 8 个
+    let mut many = String::new();
+    for c in 'a'..='i' {
+        let body = if c == 'i' {
+            "public static void m() {}"
+        } else {
+            ""
+        };
+        many.push_str(&format!(
+            "//- /{c}/Probe.java\npackage {c};\npublic class Probe {{ {body} }}\n"
+        ));
+    }
+    let expected: Vec<String> = ('a'..='h').map(|c| format!("{c}.Probe")).collect();
+    assert_eq!(candidates(&many, "    void f() { Pro$0be.m(); }"), expected);
+    // `a.B.Probe` 和 `a$B.Probe` 导入名相同
+    let dollar = r#"
+//- /a/B/Probe.java
+package a.B;
+public class Probe { public static void m() {} }
+//- /a$B/Probe.java
+package a$B;
+public class Probe {}
+"#;
+    assert_eq!(
+        candidates(dollar, "    void f() { Pro$0be.m(); }"),
+        ["a.B.Probe"]
+    );
+}
+
 #[test]
 fn assist_organize_imports() {
     let fx = fixture(
