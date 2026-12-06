@@ -49,8 +49,12 @@ class Main {
 //? hover gen ~ "Gen(String t, List<String> more)"
 //? hover diamond ~ "Gen(T t)"
 //? hover diamond !~ "Gen(String"
+//? hover raw ~ "public ArrayList(Collection<? extends E> c)"
 //? hover raw !~ "Object"
+//? hover qualified ~ "Inner(X x)"
 //? hover qualified !~ "Inner(Object"
+//? hover outerParam ~ "Member(A a, B b)"
 //? hover outerParam !~ "Member(A a, Integer"
+//? hover genericCtor ~ "<U> Two(T t, U u)"
 //? hover genericCtor !~ "Two(String"
 //? diag none
