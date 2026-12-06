@@ -17,7 +17,7 @@ use crossbeam_channel::{Receiver, Sender};
 use serde_json::{json, Value};
 
 use crate::{
-    breakpoints::SourceBreakpoints,
+    breakpoints::{ExceptionBreakpoint, SourceBreakpoints},
     hotswap::ClassFiles,
     jdwp::{
         self, event_kind, signature_to_type_name, simple_name, suspend_policy, Connection, Event,
@@ -129,8 +129,9 @@ pub struct Session {
     pub(crate) sources: SourceLocator,
     pub(crate) breakpoints: BTreeMap<PathBuf, SourceBreakpoints>,
     pub(crate) next_breakpoint_id: i64,
-    exception_filters: (bool, bool),
-    exception_request: Option<i32>,
+    pub(crate) exception_filters: (bool, bool),
+    pub(crate) exception_request: Option<i32>,
+    pub(crate) exception_breakpoints: Vec<ExceptionBreakpoint>,
     step_request: Option<i32>,
     threads: ThreadIds,
     pub(crate) frames: HashMap<i64, FrameRef>,
@@ -176,6 +177,7 @@ impl Session {
             next_breakpoint_id: 0,
             exception_filters: (false, false),
             exception_request: None,
+            exception_breakpoints: Vec::new(),
             step_request: None,
             threads: ThreadIds::default(),
             frames: HashMap::new(),
@@ -325,6 +327,7 @@ impl Session {
             "supportsSetVariable": true,
             "supportsTerminateRequest": true,
             "supportsExceptionInfoRequest": true,
+            "supportsExceptionOptions": true,
             "supportTerminateDebuggee": true,
             "supportsDelayedStackTraceLoading": true,
             // 自定义请求 `redefineClasses`（热替换）
@@ -545,7 +548,7 @@ impl Session {
         for path in sources {
             self.install_source(&path);
         }
-        self.apply_exception_request()?;
+        self.apply_exception_requests()?;
         Ok(())
     }
 
@@ -631,6 +634,10 @@ impl Session {
         self.pinned.clear();
         for source in self.breakpoints.values_mut() {
             source.reset();
+        }
+        self.exception_request = None;
+        for bp in &mut self.exception_breakpoints {
+            bp.reset();
         }
         if let Some(mut debuggee) = self.debuggee.take() {
             let code = debuggee.wait_or_kill(Duration::from_secs(5));
@@ -734,11 +741,15 @@ impl Session {
                     }
                 }
                 Event::Exception {
+                    request,
                     thread,
                     exception,
                     catch_location,
                     ..
                 } => {
+                    if !self.owns_exception_request(*request) {
+                        continue;
+                    }
                     if let Some(id) = exception.object_id() {
                         let type_name = vm
                             .object_type(id)
@@ -759,6 +770,7 @@ impl Session {
                                 caught,
                             },
                         );
+                        let hit_breakpoints = self.exception_hit_ids(*request);
                         merge(
                             &mut stop,
                             Stop {
@@ -774,7 +786,7 @@ impl Session {
                                     simple_name(&type_name)
                                 )),
                                 text: Some(text),
-                                hit_breakpoints: Vec::new(),
+                                hit_breakpoints,
                             },
                         );
                     }
@@ -1064,62 +1076,5 @@ impl Session {
                 "objectId": info.exception,
             },
         }))
-    }
-
-    // ---------------------------------------------------------------
-    // 异常断点
-    // ---------------------------------------------------------------
-
-    fn set_exception_breakpoints(&mut self, args: &Value) -> anyhow::Result<Value> {
-        let mut filters: Vec<String> = args
-            .get("filters")
-            .and_then(Value::as_array)
-            .map(|list| {
-                list.iter()
-                    .filter_map(Value::as_str)
-                    .map(str::to_owned)
-                    .collect()
-            })
-            .unwrap_or_default();
-        if let Some(options) = args.get("filterOptions").and_then(Value::as_array) {
-            filters.extend(
-                options
-                    .iter()
-                    .filter_map(|o| o.get("filterId").and_then(Value::as_str))
-                    .map(str::to_owned),
-            );
-        }
-        let caught = filters.iter().any(|f| f == "caught");
-        let uncaught = filters.iter().any(|f| f == "uncaught");
-        self.exception_filters = (caught, uncaught);
-        if self.vm.is_some() {
-            self.apply_exception_request()?;
-        }
-        let breakpoints: Vec<Value> = filters
-            .iter()
-            .map(|_| json!({ "verified": true }))
-            .collect();
-        Ok(json!({ "breakpoints": breakpoints }))
-    }
-
-    fn apply_exception_request(&mut self) -> anyhow::Result<()> {
-        let vm = self.vm()?;
-        if let Some(request) = self.exception_request.take() {
-            let _ = vm.clear_event(event_kind::EXCEPTION, request);
-        }
-        let (caught, uncaught) = self.exception_filters;
-        if caught || uncaught {
-            let request = vm.set_event(
-                event_kind::EXCEPTION,
-                suspend_policy::ALL,
-                &[Modifier::ExceptionOnly {
-                    class: 0,
-                    caught,
-                    uncaught,
-                }],
-            )?;
-            self.exception_request = Some(request);
-        }
-        Ok(())
     }
 }
