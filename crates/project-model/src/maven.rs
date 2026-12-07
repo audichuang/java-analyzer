@@ -401,7 +401,7 @@ fn normalize(path: &Path) -> PathBuf {
 }
 
 fn read_raw_pom(path: &Path) -> Option<RawPom> {
-    let content = std::fs::read_to_string(path).ok()?;
+    let content = xml::read(path)?;
     let root = xml::parse(&content)?;
     if root.name != "project" {
         return None;
@@ -3427,6 +3427,42 @@ mod tests {
             Some("ISO-8859-1")
         );
         assert_eq!(encoding(&mut resolver, &dir.join("none/pom.xml")), None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn pom_is_decoded_with_its_declared_encoding() {
+        let dir = temp_dir("pom-charset");
+        let gbk = vfs::encoding_for_label("GBK").unwrap();
+        // 声明了 GBK、含中文：按声明解码
+        let declared = dir.join("declared/pom.xml");
+        std::fs::create_dir_all(declared.parent().unwrap()).unwrap();
+        let text = "<?xml version=\"1.0\" encoding=\"GBK\"?>\n<!-- 贷款模块 -->\n\
+                    <project><groupId>g</groupId><artifactId>declared</artifactId>\
+                    <version>1</version><name>贷款</name><properties>\
+                    <project.build.sourceEncoding>GBK</project.build.sourceEncoding>\
+                    </properties></project>";
+        std::fs::write(&declared, gbk.encode(text).0).unwrap();
+        // 没有声明、也不是 UTF-8：和以前一样读不进来，不猜编码，免得路径解成乱码
+        let undeclared = dir.join("undeclared/pom.xml");
+        std::fs::create_dir_all(undeclared.parent().unwrap()).unwrap();
+        let text = "<project><groupId>g</groupId><artifactId>undeclared</artifactId>\
+                    <version>1</version><build><sourceDirectory>src/贷款</sourceDirectory>\
+                    </build></project>";
+        std::fs::write(&undeclared, gbk.encode(text).0).unwrap();
+        // 处理指令里的 `encoding` 不是 XML 声明
+        let stylesheet = dir.join("stylesheet/pom.xml");
+        std::fs::create_dir_all(stylesheet.parent().unwrap()).unwrap();
+        let text = "<?xml-stylesheet href=\"pom.xsl\" encoding=\"windows-1252\"?>\
+                    <project><groupId>g</groupId><artifactId>stylesheet</artifactId>\
+                    <version>1</version><name>贷款</name></project>";
+        std::fs::write(&stylesheet, gbk.encode(text).0).unwrap();
+
+        let mut resolver = resolver(dir.join("repo"));
+        let eff = resolver.effective(&declared, 0).unwrap();
+        assert_eq!(eff.encoding.as_deref(), Some("GBK"));
+        assert_eq!(pom_coordinates(&undeclared), None);
+        assert_eq!(pom_coordinates(&stylesheet), None);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
