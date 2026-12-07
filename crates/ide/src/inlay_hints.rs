@@ -47,7 +47,8 @@ fn type_hint(sema: &Semantics<'_>, file: SourceFile, name: &ast::Name, out: &mut
         return;
     };
     let ty = hir::infer(sema.db, local.body).local(local.id).ty.clone();
-    if ty.contains_unknown() {
+    // 资源的 `var` 推断不会像局部变量那样把 `void` / `null` 转成未知
+    if ty.contains_unknown() || matches!(ty, hir::Ty::Void | hir::Ty::Null) {
         return;
     }
     out.push(InlayHint {

@@ -1863,7 +1863,9 @@ class Main {
     static Res open() { return new Res(); }
     void f(Res held) throws Exception {
         try (var r = open(); var fresh = new Res(); held) {}
+        try (var v = nothing(); var n = (null)) {}
     }
+    static void nothing() {}
 }
 "#,
     );
@@ -1881,7 +1883,11 @@ class Main {
             (before, hint.label.as_str())
         })
         .collect();
-    assert_eq!(rendered, [("r", ": Res")], "`new` 的资源类型显而易见");
+    assert_eq!(
+        rendered,
+        [("r", ": Res")],
+        "`new` 的资源类型显而易见，`void` / `null` 不提示"
+    );
 }
 
 /// 选中 `needle` 后取指定的代码操作并应用。
