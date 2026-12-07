@@ -238,7 +238,25 @@ pub(crate) fn inlay_hints(
                     }
                 }
             }
-            // `for (var x : xs)`、`try (var r = ...)`
+            // `try (var r = ...)`
+            SyntaxKind::RESOURCE => {
+                let Some(resource) = ast::Resource::cast(node) else {
+                    continue;
+                };
+                if !resource.ty().is_some_and(|ty| is_var(&ty)) {
+                    continue;
+                }
+                let Some(declarator) = resource.declarator() else {
+                    continue;
+                };
+                if type_is_obvious(declarator.initializer()) {
+                    continue;
+                }
+                if let Some(name) = declarator.name() {
+                    type_hint(&sema, file, &name, &mut out);
+                }
+            }
+            // `for (var x : xs)`
             SyntaxKind::PARAM => {
                 let Some(param) = ast::Param::cast(node.clone()) else {
                     continue;
