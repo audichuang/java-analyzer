@@ -75,7 +75,9 @@ pub(crate) fn type_declaration_diagnostics(view: &View<'_>, out: &mut Vec<Diagno
                 }
             }
             SyntaxKind::METHOD_DECL => {
-                if let Some((range, name)) = default_object_method(&node) {
+                if let Some((range, name)) =
+                    default_object_method(&node).filter(|_| jdk_object(view))
+                {
                     push(
                         range,
                         DiagnosticCode::InvalidOverride,
@@ -134,6 +136,16 @@ fn extraneous_semicolons(unit: &SyntaxNode) -> Vec<TextRange> {
         }
     }
     found
+}
+
+/// `java.lang.Object` 只来自类路径。工程自己声明了 `java.lang.Object`（编译 JDK 本身、自制的标准库）时，
+/// 它不一定有这两个方法。
+fn jdk_object(view: &View<'_>) -> bool {
+    let copies = hir::class_copies(view.db, "java/lang/Object");
+    !copies.is_empty()
+        && copies
+            .iter()
+            .all(|(_, origin)| matches!(origin, hir::ClassOrigin::Binary { .. }))
 }
 
 /// 接口里的 default 方法 `toString()` / `hashCode()`（JLS 9.4.1.2）。泛型方法 javac 报的是另一条。
