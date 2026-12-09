@@ -113,8 +113,6 @@ pub enum DiagnosticCode {
     PublicTypeFileName,
     /// import 之间多余的分号（Java 21 起）
     ExtraneousSemicolon,
-    /// 不合法的父类型：implements 或接口的 extends 里重复的接口
-    InvalidSupertype,
     /// 两个方法的形参擦除之后相同，但互不覆写
     NameClash,
     /// 记录体里的实例字段（JLS 8.10.1：记录里的字段必须是 static）
@@ -247,7 +245,7 @@ pub enum DiagnosticCode {
     /// 多 catch 的备选类型有子类关系（JLS 14.20）
     MulticatchSubclass,
     /// `extends` / `implements` 里的类型类别不对：类写在 `implements` 里、类写在接口的
-    /// `extends` 里、接口写在类的 `extends` 里、继承枚举
+    /// `extends` 里、接口写在类的 `extends` 里、继承枚举，以及重复的接口
     InvalidSupertype,
     /// `B.this` 的 `B` 不是当前类的词法外层类（JLS 15.8.4）
     NotEnclosingClass,
@@ -279,7 +277,6 @@ impl DiagnosticCode {
             DiagnosticCode::IllegalModifiers => "illegal-modifiers",
             DiagnosticCode::PublicTypeFileName => "public-type-file-name",
             DiagnosticCode::ExtraneousSemicolon => "extraneous-semicolon",
-            DiagnosticCode::InvalidSupertype => "invalid-supertype",
             DiagnosticCode::NameClash => "name-clash",
             DiagnosticCode::InvalidRecordField => "invalid-record-field",
             DiagnosticCode::IllegalVar => "illegal-var",
