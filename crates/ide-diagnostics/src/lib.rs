@@ -32,6 +32,7 @@ mod bug_patterns;
 mod collections;
 mod constructor_rules;
 mod dead_stores;
+mod declaration_syntax;
 mod diamond;
 mod duplicate_class;
 mod empty_blocks;
@@ -108,6 +109,8 @@ pub enum DiagnosticCode {
     InvalidOverride,
     /// 非法的修饰符组合，或在不允许的位置用了修饰符
     IllegalModifiers,
+    /// 语法树接受、javac 拒绝的声明写法：没有返回类型的方法、参数表的写法、缺少方法体等
+    InvalidDeclaration,
     /// 两个方法的形参擦除之后相同，但互不覆写
     NameClash,
     /// 记录体里的实例字段（JLS 8.10.1：记录里的字段必须是 static）
@@ -270,6 +273,7 @@ impl DiagnosticCode {
             DiagnosticCode::MissingImplementation => "missing-implementation",
             DiagnosticCode::InvalidOverride => "invalid-override",
             DiagnosticCode::IllegalModifiers => "illegal-modifiers",
+            DiagnosticCode::InvalidDeclaration => "invalid-declaration",
             DiagnosticCode::NameClash => "name-clash",
             DiagnosticCode::InvalidRecordField => "invalid-record-field",
             DiagnosticCode::IllegalVar => "illegal-var",
@@ -1866,6 +1870,9 @@ fn checked_groups(view: &View<'_>, groups: &mut Groups) {
     });
     timing::timed("var_usage::var_diagnostics", || {
         var_usage::var_diagnostics(view, &mut groups.typeck)
+    });
+    timing::timed("declaration_syntax::declaration_diagnostics", || {
+        declaration_syntax::declaration_diagnostics(view, &mut groups.typeck)
     });
     let out = &mut groups.inspections;
     timing::timed("flow::flow_diagnostics", || {
