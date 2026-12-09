@@ -12,7 +12,7 @@ use crate::{view::View, Diagnostic, DiagnosticCode, Severity};
 pub(crate) fn type_declaration_diagnostics(view: &View<'_>, out: &mut Vec<Diagnostic>) {
     let (db, file) = (view.db, view.file);
     // 分词器可能和 javac 翻译得不一样的文件里，注释可能被当成代码
-    if crate::view::has_unusual_escape(db, file) {
+    if !crate::view::read_as_utf8(view.db, view.file) || crate::view::has_unusual_escape(db, file) {
         return;
     }
     let mut push = |range: TextRange, code, message| {
