@@ -113,7 +113,7 @@ pub enum DiagnosticCode {
     PublicTypeFileName,
     /// import 之间多余的分号（Java 21 起）
     ExtraneousSemicolon,
-    /// 不合法的父类型：重复的接口、直接继承 Enum 或 Record
+    /// 不合法的父类型：implements 或接口的 extends 里重复的接口
     InvalidSupertype,
     /// 两个方法的形参擦除之后相同，但互不覆写
     NameClash,

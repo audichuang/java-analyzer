@@ -1,6 +1,6 @@
 //! 类型声明上不用推断就能判定、javac 拒绝的写法：公共顶层类型和文件名不一致、import 之间多余的分号
-//! （Java 21 起是错误）、`implements` / 接口 `extends` 里重复写同一个接口、类直接继承 `Enum` 或
-//! `Record`、接口的 default 方法覆盖 `Object` 的 `toString()` / `hashCode()`。
+//! （Java 21 起是错误）、`implements` / 接口 `extends` 里重复写同一个接口、接口的 default 方法覆盖
+//! `Object` 的 `toString()` / `hashCode()`。
 
 use syntax::{
     ast::{self, AstNode},
@@ -58,9 +58,6 @@ pub(crate) fn type_declaration_diagnostics(view: &View<'_>, out: &mut Vec<Diagno
                         .parent()
                         .is_some_and(|p| p.kind() == SyntaxKind::INTERFACE_DECL);
                 if !interfaces {
-                    if let Some((range, message)) = special_superclass(view, &node) {
-                        push(range, DiagnosticCode::InvalidSupertype, message);
-                    }
                     continue;
                 }
                 let mut seen = Vec::new();
@@ -137,47 +134,6 @@ fn extraneous_semicolons(unit: &SyntaxNode) -> Vec<TextRange> {
         }
     }
     found
-}
-
-/// 类直接继承 `java.lang.Enum` 或 `java.lang.Record`。文件里声明了同名类型时不报：局部类型的作用域
-/// 不按位置算，名字可能解析错。
-fn special_superclass(view: &View<'_>, clause: &SyntaxNode) -> Option<(TextRange, String)> {
-    let decl = clause
-        .parent()
-        .filter(|p| p.kind() == SyntaxKind::CLASS_DECL)?;
-    let ty = clause.children().find_map(ast::Type::cast)?;
-    let hir::Ty::Class(class, _) = view.sema.resolve_type(view.file, &ty) else {
-        return None;
-    };
-    let binary = class.binary_name(view.db);
-    let (simple, message) = match binary.as_str() {
-        "java/lang/Enum" => (
-            "Enum",
-            base_db::tr!(
-                "类不能直接继承 java.lang.Enum",
-                "classes cannot directly extend java.lang.Enum"
-            ),
-        ),
-        "java/lang/Record" => (
-            "Record",
-            base_db::tr!(
-                "类不能直接继承 Record",
-                "classes cannot directly extend Record"
-            ),
-        ),
-        _ => return None,
-    };
-    let jdk = matches!(
-        hir::class_origin(view.db, class),
-        Some(hir::ClassOrigin::Binary { .. })
-    );
-    let shadowed = decl
-        .ancestors()
-        .last()?
-        .descendants()
-        .filter_map(ast::TypeDecl::cast)
-        .any(|d| d.name().is_some_and(|n| n.text() == simple));
-    (jdk && !shadowed).then(|| (ty.syntax().text_range(), message))
 }
 
 /// 接口里的 default 方法 `toString()` / `hashCode()`（JLS 9.4.1.2）。泛型方法 javac 报的是另一条。
