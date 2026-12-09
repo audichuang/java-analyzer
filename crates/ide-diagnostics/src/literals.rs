@@ -161,6 +161,7 @@ mod tests {
             assert_eq!(number_error(ok), None, "{ok}");
         }
         for bad in [
+            // 分词器把 `1._5` 切成 `1`、`.`、`_5`，这里只测这个函数
             "1_", "1_L", "0x_1", "0b_1", "1_.5", "1._5", "1_e5", "1e_5", "1e+_5", "0x1_p1", "1_f",
         ] {
             assert!(number_error(bad).is_some(), "{bad}");
