@@ -12,7 +12,9 @@ use crate::{view::View, Diagnostic, DiagnosticCode, Severity};
 pub(crate) fn type_declaration_diagnostics(view: &View<'_>, out: &mut Vec<Diagnostic>) {
     let (db, file) = (view.db, view.file);
     // 分词器可能和 javac 翻译得不一样的文件里，注释可能被当成代码
-    if !crate::view::read_as_utf8(view.db, view.file) || crate::view::has_unusual_escape(db, file) {
+    if crate::view::may_be_misdecoded(view.db, view.file)
+        || crate::view::has_unusual_escape(db, file)
+    {
         return;
     }
     let mut push = |range: TextRange, code, message| {
@@ -97,7 +99,7 @@ fn normalized(node: &SyntaxNode) -> String {
     node.text().to_string().split_whitespace().collect()
 }
 
-/// 名字和文件名不一样的公共顶层类型。文件名不是合法的类名（`package-info`、编辑器里没保存的
+/// 名字和文件名不一样的公共顶层类型。名字或文件名不是 ASCII（可能按别的编码读，或者文件系统改了 Unicode 正规化）、文件名不是合法的类名（`package-info`、编辑器里没保存的
 /// 新文件等）、只差大小写（不区分大小写的文件系统上 javac 不一定报），或者是紧凑源文件时不报。
 fn misnamed_public_type(view: &View<'_>, unit: &SyntaxNode) -> Option<(TextRange, String)> {
     let stem = view.file.name(view.db);
@@ -117,7 +119,7 @@ fn misnamed_public_type(view: &View<'_>, unit: &SyntaxNode) -> Option<(TextRange
                 .is_some_and(|m| m.has(SyntaxKind::PUBLIC_KW));
             let name = decl.name()?;
             let text = name.text();
-            (public && !text.eq_ignore_ascii_case(stem))
+            (public && text.is_ascii() && stem.is_ascii() && !text.eq_ignore_ascii_case(stem))
                 .then(|| (name.syntax().text_range(), text.to_string()))
         })
 }
