@@ -62,6 +62,7 @@ mod suspicious_calls;
 mod switch_rules;
 pub mod timing;
 mod try_resources;
+mod type_declarations;
 mod typeck;
 mod unchecked;
 mod var_usage;
@@ -108,6 +109,12 @@ pub enum DiagnosticCode {
     InvalidOverride,
     /// 非法的修饰符组合，或在不允许的位置用了修饰符
     IllegalModifiers,
+    /// 公共顶层类型和文件名不一致
+    PublicTypeFileName,
+    /// import 之间多余的分号（Java 21 起）
+    ExtraneousSemicolon,
+    /// 不合法的父类型：重复的接口、直接继承 Enum 或 Record
+    InvalidSupertype,
     /// 两个方法的形参擦除之后相同，但互不覆写
     NameClash,
     /// 记录体里的实例字段（JLS 8.10.1：记录里的字段必须是 static）
@@ -270,6 +277,9 @@ impl DiagnosticCode {
             DiagnosticCode::MissingImplementation => "missing-implementation",
             DiagnosticCode::InvalidOverride => "invalid-override",
             DiagnosticCode::IllegalModifiers => "illegal-modifiers",
+            DiagnosticCode::PublicTypeFileName => "public-type-file-name",
+            DiagnosticCode::ExtraneousSemicolon => "extraneous-semicolon",
+            DiagnosticCode::InvalidSupertype => "invalid-supertype",
             DiagnosticCode::NameClash => "name-clash",
             DiagnosticCode::InvalidRecordField => "invalid-record-field",
             DiagnosticCode::IllegalVar => "illegal-var",
@@ -1866,6 +1876,9 @@ fn checked_groups(view: &View<'_>, groups: &mut Groups) {
     });
     timing::timed("var_usage::var_diagnostics", || {
         var_usage::var_diagnostics(view, &mut groups.typeck)
+    });
+    timing::timed("type_declarations::type_declaration_diagnostics", || {
+        type_declarations::type_declaration_diagnostics(view, &mut groups.typeck)
     });
     let out = &mut groups.inspections;
     timing::timed("flow::flow_diagnostics", || {
