@@ -1,13 +1,3 @@
-interface Main {
-    /*@staticInit*/static {
-    }
-}
-
-@interface Tag {
-    /*@instanceInit*/{
-    }
-}
-
 class Holder<T> {
     int number = /*@primitive*/{1};
     Object object = /*@object*/{};
@@ -23,8 +13,6 @@ class Holder<T> {
         String text = /*@localInit*/{"a"};
     }
 }
-//? diag not-allowed-here staticInit
-//? diag not-allowed-here instanceInit
 //? diag invalid-array-creation primitive
 //? diag invalid-array-creation object
 //? diag invalid-array-creation typeVariable

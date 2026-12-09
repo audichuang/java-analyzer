@@ -15,6 +15,16 @@ class Main {
     int[] missing = /*@dimMissing*/new int[];
     int[][] both = /*@both*/new int[2][] {{1}};
 }
+
+interface Shape {
+    /*@staticInit*/static {
+    }
+}
+
+@interface Tag {
+    /*@instanceInit*/{
+    }
+}
 //? diag not-allowed-here ifVar
 //? diag not-allowed-here elseVar
 //? diag not-allowed-here whileClass
@@ -24,4 +34,6 @@ class Main {
 //? diag not-allowed-here labeledVar
 //? diag invalid-array-creation dimMissing
 //? diag invalid-array-creation both
+//? diag not-allowed-here staticInit
+//? diag not-allowed-here instanceInit
 //? diag exact
