@@ -7,7 +7,7 @@ use crate::{view::View, Diagnostic, DiagnosticCode, Severity};
 
 pub(crate) fn literal_diagnostics(view: &View<'_>, out: &mut Vec<Diagnostic>) {
     // 分词器可能和 javac 翻译得不一样的文件里，字面量的边界和内容都可能不同
-    if !crate::view::read_as_utf8(view.db, view.file)
+    if crate::view::may_be_misdecoded(view.db, view.file)
         || crate::view::has_unusual_escape(view.db, view.file)
     {
         return;
