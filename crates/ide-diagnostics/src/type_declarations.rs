@@ -17,6 +17,12 @@ pub(crate) fn type_declaration_diagnostics(view: &View<'_>, out: &mut Vec<Diagno
     {
         return;
     }
+    // 父类型类别不对时 javac 只报那一条（`implements A, A` 里 A 是类）
+    let wrong_kind: Vec<TextRange> = out
+        .iter()
+        .filter(|d| matches!(d.code, DiagnosticCode::InvalidSupertype))
+        .map(|d| d.range)
+        .collect();
     let mut push = |range: TextRange, code, message| {
         out.push(Diagnostic {
             range,
@@ -63,7 +69,7 @@ pub(crate) fn type_declaration_diagnostics(view: &View<'_>, out: &mut Vec<Diagno
                 let mut seen = Vec::new();
                 for ty in node.children().filter_map(ast::Type::cast) {
                     let text = normalized(ty.syntax());
-                    if seen.contains(&text) {
+                    if seen.contains(&text) && !wrong_kind.contains(&ty.syntax().text_range()) {
                         push(
                             ty.syntax().text_range(),
                             DiagnosticCode::InvalidSupertype,

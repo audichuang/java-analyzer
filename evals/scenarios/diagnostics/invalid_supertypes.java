@@ -14,6 +14,12 @@ enum Kind implements Sized, /*@repeatedEnum*/Sized {
     A
 }
 
+class Base {
+}
+
+class Twice implements /*@classOnce*/Base, /*@classTwice*/Base {
+}
+
 interface Printable {
     default String /*@toString*/toString() {
         return "printable";
@@ -27,6 +33,8 @@ interface Printable {
 //? diag invalid-supertype repeated
 //? diag invalid-supertype repeatedExtends
 //? diag invalid-supertype repeatedEnum
+//? diag invalid-supertype classOnce
+//? diag invalid-supertype classTwice
 //? diag invalid-override toString
 //? diag invalid-override hashCode
 //? diag exact
