@@ -6514,6 +6514,7 @@ class Main {
         f(() -> {});
         Object o = (Runnable) () -> {};
         yield(() -> {}).run();
+        -(() -> 1);
     }
     Runnable yield(Runnable r) { return r; }
 }
