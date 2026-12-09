@@ -6,14 +6,14 @@ class Main {
     double fraction = /*@fraction*/1_.5;
     double exponent = /*@exponent*/1e_5;
     long suffix = /*@suffix*/1_L;
-    String escape = /*@escape*/"\!";
-    char escapedChar = /*@escapedChar*/'\q';
+    String escape = "ok /*@escape*/\!";
+    char escapedChar = '/*@escapedChar*/\q';
     char emoji = /*@emoji*/'😀';
 
-    @SuppressWarnings(/*@annotation*/"\c")
+    @SuppressWarnings("/*@annotation*/\c")
     String text() {
-        return /*@textBlock*/"""
-            line \!
+        return """
+            line /*@textBlock*/\!
             """;
     }
 

@@ -1,13 +1,15 @@
 //! 字面量里 javac 在词法阶段就拒绝的写法（JLS 3.10）：没有数字的二进制字面量、不在两个数字
 //! 之间的下划线、非法的转义字符、一个 `char` 装不下的字符字面量。
 
-use syntax::{SyntaxKind, SyntaxToken, TextRange};
+use syntax::{SyntaxKind, SyntaxToken, TextRange, TextSize};
 
 use crate::{view::View, Diagnostic, DiagnosticCode, Severity};
 
 pub(crate) fn literal_diagnostics(view: &View<'_>, out: &mut Vec<Diagnostic>) {
     // 分词器可能和 javac 翻译得不一样的文件里，字面量的边界和内容都可能不同
-    if crate::view::has_unusual_escape(view.db, view.file) {
+    if !crate::view::read_as_utf8(view.db, view.file)
+        || crate::view::has_unusual_escape(view.db, view.file)
+    {
         return;
     }
     for node in view.nodes() {
@@ -29,7 +31,8 @@ pub(crate) fn literal_diagnostics(view: &View<'_>, out: &mut Vec<Diagnostic>) {
 }
 
 fn literal_error(token: &SyntaxToken) -> Option<(TextRange, String)> {
-    let text = syntax::translate_span(token.text());
+    let raw = token.text();
+    let text = syntax::translate_span(raw);
     let whole = |message| Some((token.text_range(), message));
     match token.kind() {
         SyntaxKind::INT_LITERAL
@@ -44,8 +47,16 @@ fn literal_error(token: &SyntaxToken) -> Option<(TextRange, String)> {
                 _ => "'",
             };
             let inner = text.strip_prefix(quote)?.strip_suffix(quote)?;
-            if illegal_escape(inner, text_block) {
-                return whole(base_db::tr!("非法的转义字符", "illegal escape character"));
+            if let Some((at, len)) = illegal_escape(inner, text_block) {
+                let message = base_db::tr!("非法的转义字符", "illegal escape character");
+                // 没有 Unicode 转义时偏移和原文一致，标在那个转义上（文本块可能跨好几行）
+                if raw == text {
+                    let start = token.text_range().start()
+                        + TextSize::of(quote)
+                        + TextSize::from(at as u32);
+                    return Some((TextRange::at(start, TextSize::from(len as u32)), message));
+                }
+                return whole(message);
             }
             let mut chars = inner.chars();
             match (token.kind(), chars.next(), chars.next()) {
@@ -62,14 +73,15 @@ fn literal_error(token: &SyntaxToken) -> Option<(TextRange, String)> {
     }
 }
 
-/// `inner` 里有没有非法的转义。`\s` 是 Java 15 加的，这里不分语言级别，一律不报。
-fn illegal_escape(inner: &str, text_block: bool) -> bool {
-    let mut chars = inner.chars();
-    while let Some(c) = chars.next() {
+/// `inner` 里第一个非法转义的字节偏移和长度。`\s` 是 Java 15 加的，这里不分语言级别，一律不报。
+fn illegal_escape(inner: &str, text_block: bool) -> Option<(usize, usize)> {
+    let mut chars = inner.char_indices();
+    while let Some((at, c)) = chars.next() {
         if c != '\\' {
             continue;
         }
-        let legal = match chars.next() {
+        let next = chars.next().map(|(_, c)| c);
+        let legal = match next {
             Some('b' | 't' | 'n' | 'f' | 'r' | 's' | '"' | '\'' | '\\' | '0'..='7') => true,
             Some('\n' | '\r') => text_block,
             // 字面量没闭合是语法错误，不在这里报
@@ -77,10 +89,10 @@ fn illegal_escape(inner: &str, text_block: bool) -> bool {
             Some(_) => false,
         };
         if !legal {
-            return true;
+            return Some((at, 1 + next.map_or(0, char::len_utf8)));
         }
     }
-    false
+    None
 }
 
 /// 数字字面量（已经翻译过 Unicode 转义）的词法错误。
@@ -159,10 +171,11 @@ mod tests {
 
     #[test]
     fn escapes() {
-        assert!(!illegal_escape("a\\tb\\0\\377\\s\\\\\\'\\\"", false));
-        assert!(!illegal_escape("a\\\n", true));
-        assert!(illegal_escape("a\\\n", false));
-        assert!(illegal_escape("x\\!", false));
-        assert!(!illegal_escape("\\\\!", false));
+        assert_eq!(illegal_escape("a\\tb\\0\\377\\s\\\\\\'\\\"", false), None);
+        assert_eq!(illegal_escape("a\\\n", true), None);
+        assert_eq!(illegal_escape("a\\\n", false), Some((1, 2)));
+        assert_eq!(illegal_escape("x\\!", false), Some((1, 2)));
+        assert_eq!(illegal_escape("x\\é", false), Some((1, 3)));
+        assert_eq!(illegal_escape("\\\\!", false), None);
     }
 }

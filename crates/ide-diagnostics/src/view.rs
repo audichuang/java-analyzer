@@ -293,3 +293,25 @@ pub(crate) fn has_unusual_escape(db: &dyn Db, file: SourceFile) -> bool {
         }
     })
 }
+
+/// 文件所在模块没有声明源文件编码，或者声明的是 UTF-8。声明了别的编码时，读文件时内容能按 UTF-8
+/// 解码就按 UTF-8 读，和 javac 读到的字符可能不一样（GBK、Shift_JIS 的第二个字节可以是 `\\`）。
+pub(crate) fn read_as_utf8(db: &dyn base_db::Db, file: base_db::SourceFile) -> bool {
+    let ws = base_db::workspace(db);
+    let Some(entry) = ws.files(db).get(file.file_id(db)) else {
+        return false;
+    };
+    let base_db::FileKind::Workspace {
+        module: Some(module),
+        ..
+    } = entry.kind
+    else {
+        return true;
+    };
+    let project = ws.project(db);
+    project
+        .modules
+        .get(module.0 as usize)
+        .and_then(|m| m.encoding.as_deref())
+        .is_none_or(|e| e.eq_ignore_ascii_case("utf-8") || e.eq_ignore_ascii_case("utf8"))
+}
