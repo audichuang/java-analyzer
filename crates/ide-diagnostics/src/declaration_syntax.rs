@@ -12,7 +12,7 @@ use crate::{view::View, Diagnostic, DiagnosticCode, Severity};
 
 pub(crate) fn declaration_diagnostics(view: &View<'_>, out: &mut Vec<Diagnostic>) {
     // 分词器可能和 javac 翻译得不一样的文件里，注释可能被当成代码
-    if !crate::view::read_as_utf8(view.db, view.file)
+    if crate::view::may_be_misdecoded(view.db, view.file)
         || crate::view::has_unusual_escape(view.db, view.file)
     {
         return;
@@ -91,7 +91,12 @@ pub(crate) fn declaration_diagnostics(view: &View<'_>, out: &mut Vec<Diagnostic>
                     owner.kind(),
                     SyntaxKind::NEW_EXPR | SyntaxKind::ENUM_CONSTANT
                 );
-                if anonymous || owner_name.is_some_and(|o| o.text() != name.text()) {
+                if anonymous
+                    || owner_name.is_some_and(|o| {
+                        // 非 ASCII 的名字可能按别的编码读，还可能带 javac 忽略的格式字符
+                        o.text().is_ascii() && name.text().is_ascii() && o.text() != name.text()
+                    })
+                {
                     push(
                         name.syntax().text_range(),
                         DiagnosticCode::InvalidDeclaration,
