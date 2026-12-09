@@ -6964,7 +6964,7 @@ public class Main {
             r#"
 interface Consumer<T> { void accept(T t); }
 
-public class G<K> {
+class G<K> {
     <K1 extends K> G<K1> f(Consumer<? super K1> c) { return null; }
     static void t(Consumer<?> c, G<Object> g) { g.f(c); }
     static void u(Consumer<? extends Number> c, G<Object> g) { g.f(c); }
