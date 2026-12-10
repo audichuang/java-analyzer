@@ -327,6 +327,10 @@ pub enum InferDiagnosticKind {
     NotAnEnclosingClass {
         name: Name,
     },
+    /// `instanceof` 的测试类型是类型变量（`x instanceof T`）
+    InstanceofTypeParam {
+        ty: String,
+    },
 }
 
 #[derive(Clone, PartialEq, Eq, Hash, Debug)]

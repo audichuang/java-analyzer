@@ -630,7 +630,8 @@ fn is_simple_reference(expr: &ast::Expr) -> bool {
 /// 确定赋值（JLS §16）：跟踪一个没有初值的局部变量，沿语句结构计算"此处是否一定已赋值"。
 ///
 /// 所有拿不准的地方都往"已赋值"的方向近似，所以可能漏报、不会误报：
-/// - 条件表达式（`&&`、`||`、`?:`）里的赋值一律算数；
+/// - `&&` / `||` 的右边、`?:` 的每个分支都可能不执行：那里的赋值只在对应路径上算数，
+///   之后两条路径都赋过值才算确定赋值（JLS §16.1）；
 /// - `switch` 里只要出现对该变量的赋值，整个 `switch` 之后都算已赋值；
 /// - 循环之后的状态只看进入循环之前（`while (true)` 之后算已赋值），不看循环里的 `break`；
 /// - lambda、匿名类 / 局部类里的读取不检查。
@@ -727,6 +728,26 @@ impl DefiniteAssignment<'_> {
                 }
                 self.assigned = true;
             }
+            SyntaxKind::BINARY_EXPR
+                if ast::BinaryExpr::cast(node.clone()).is_some_and(|binary| {
+                    matches!(
+                        binary.op_kind(),
+                        Some(SyntaxKind::AMP_AMP | SyntaxKind::PIPE_PIPE)
+                    ) && binary.lhs().is_some()
+                        && binary.rhs().is_some()
+                }) =>
+            {
+                self.condition(node);
+            }
+            SyntaxKind::CONDITIONAL_EXPR
+                if node
+                    .children()
+                    .filter(|c| ast::Expr::can_cast(c.kind()))
+                    .count()
+                    >= 3 =>
+            {
+                self.condition(node);
+            }
             SyntaxKind::SWITCH_EXPR | SyntaxKind::SWITCH_STMT => self.switch(node),
             kind if ast::Stmt::can_cast(kind) => self.stmt(node),
             _ => {
@@ -735,6 +756,101 @@ impl DefiniteAssignment<'_> {
                 }
             }
         }
+    }
+
+    /// 布尔表达式：返回 (为 true 时, 为 false 时) 的状态，`self.assigned` 变成合并后的状态。
+    ///
+    /// 按 JLS §16.1 分别跟踪两条路径：`&&` / `||` 的右边可能不执行，`?:` 只有一个分支
+    /// 执行；合并时只保留两条路径都确定的状态。常量表达式按 §16.1.1 处理。
+    fn condition(&mut self, node: &SyntaxNode) -> (bool, bool) {
+        match node.kind() {
+            SyntaxKind::PAREN_EXPR => {
+                match ast::ParenExpr::cast(node.clone()).and_then(|paren| paren.expr()) {
+                    Some(inner) => self.condition(inner.syntax()),
+                    None => self.condition_plain(node),
+                }
+            }
+            SyntaxKind::UNARY_EXPR => {
+                let unary = ast::UnaryExpr::cast(node.clone());
+                let bang = unary
+                    .as_ref()
+                    .and_then(|u| u.op_token())
+                    .is_some_and(|token| token.kind() == SyntaxKind::BANG);
+                match (bang, unary.and_then(|u| u.operand())) {
+                    (true, Some(operand)) => {
+                        let (when_true, when_false) = self.condition(operand.syntax());
+                        self.assigned = when_true && when_false;
+                        (when_false, when_true)
+                    }
+                    _ => self.condition_plain(node),
+                }
+            }
+            SyntaxKind::BINARY_EXPR => {
+                let binary = ast::BinaryExpr::cast(node.clone());
+                let op = binary.as_ref().and_then(|b| b.op_kind());
+                let (lhs, rhs) = match binary {
+                    Some(binary) => (binary.lhs(), binary.rhs()),
+                    None => (None, None),
+                };
+                match (op, lhs, rhs) {
+                    (Some(SyntaxKind::AMP_AMP), Some(lhs), Some(rhs)) => {
+                        let (lhs_true, lhs_false) = self.condition(lhs.syntax());
+                        self.assigned = lhs_true;
+                        let (rhs_true, rhs_false) = self.condition(rhs.syntax());
+                        let when_true = rhs_true;
+                        let when_false = lhs_false && rhs_false;
+                        self.assigned = when_true && when_false;
+                        (when_true, when_false)
+                    }
+                    (Some(SyntaxKind::PIPE_PIPE), Some(lhs), Some(rhs)) => {
+                        let (lhs_true, lhs_false) = self.condition(lhs.syntax());
+                        self.assigned = lhs_false;
+                        let (rhs_true, rhs_false) = self.condition(rhs.syntax());
+                        let when_true = lhs_true && rhs_true;
+                        let when_false = rhs_false;
+                        self.assigned = when_true && when_false;
+                        (when_true, when_false)
+                    }
+                    _ => self.condition_plain(node),
+                }
+            }
+            SyntaxKind::CONDITIONAL_EXPR => {
+                let parts: Vec<SyntaxNode> = node
+                    .children()
+                    .filter(|c| ast::Expr::can_cast(c.kind()))
+                    .collect();
+                if parts.len() < 3 {
+                    return self.condition_plain(node);
+                }
+                let (cond_true, cond_false) = self.condition(&parts[0]);
+                self.assigned = cond_true;
+                let (then_true, then_false) = self.condition(&parts[1]);
+                self.assigned = cond_false;
+                let (else_true, else_false) = self.condition(&parts[2]);
+                let when_true = then_true && else_true;
+                let when_false = then_false && else_false;
+                self.assigned = when_true && when_false;
+                (when_true, when_false)
+            }
+            _ => self.condition_plain(node),
+        }
+    }
+
+    /// 普通表达式的 (when true, when false)：两条路径的状态相同。常量表达式按 JLS §16.1.1：
+    /// 值为 true 时“为 false”的路径不可达（真空成立），反之亦然。
+    fn condition_plain(&mut self, node: &SyntaxNode) -> (bool, bool) {
+        if let Some(value) = ast::Expr::cast(node.clone())
+            .and_then(|expr| constant_bool(Some(expr), self.bool_constants))
+        {
+            let before = self.assigned;
+            return if value {
+                (before, true)
+            } else {
+                (true, before)
+            };
+        }
+        self.expr(node);
+        (self.assigned, self.assigned)
     }
 
     fn switch(&mut self, node: &SyntaxNode) {
@@ -795,15 +911,14 @@ impl DefiniteAssignment<'_> {
                 let Some(if_stmt) = ast::IfStmt::cast(node.clone()) else {
                     return;
                 };
-                if let Some(condition) = if_stmt.condition() {
-                    self.expr(condition.syntax());
-                }
-                let entry = self.assigned;
-                // 常量条件：`if (true)` 的 else 分支、`if (false)` 的 then 分支不可达。
+                let (when_true, when_false) = match if_stmt.condition() {
+                    Some(condition) => self.condition(condition.syntax()),
+                    None => (self.assigned, self.assigned),
+                };
                 // 不能确定条件是不是常量时，条件是一个单独的 `static final` 字段就按可能是
                 // 常量处理（两个分支都从"已赋值"开始），宁可漏报。
-                let constant = constant_bool(if_stmt.condition(), self.bool_constants);
-                let maybe_constant = constant.is_none()
+                let maybe_constant = constant_bool(if_stmt.condition(), self.bool_constants)
+                    .is_none()
                     && if_stmt.condition().map(strip_parens).is_some_and(|c| {
                         matches!(c, ast::Expr::NameExpr(_) | ast::Expr::FieldAccess(_))
                             && c.syntax()
@@ -812,45 +927,32 @@ impl DefiniteAssignment<'_> {
                                 .last()
                                 .is_some_and(|n| self.field_refs.contains(&n.text_range()))
                     });
-                // 不可达的分支按"已赋值"分析：里面的读取不报告，结果也不参与合并
-                let then_entry = if constant == Some(false) {
-                    true
-                } else {
-                    entry || maybe_constant
-                };
+                // 不可达的分支（常量条件）按"已赋值"分析：里面的读取不报告，结果也不参与合并
                 let then_state = self.branch(
                     if_stmt.then_branch().map(|s| s.syntax().clone()),
-                    then_entry,
+                    when_true || maybe_constant,
                 );
                 let else_state = match if_stmt.else_branch() {
-                    Some(else_branch) => {
-                        let else_entry = if constant == Some(true) {
-                            true
-                        } else {
-                            entry || maybe_constant
-                        };
-                        self.branch(Some(else_branch.syntax().clone()), else_entry)
-                    }
-                    None => entry || maybe_constant,
+                    Some(else_branch) => self.branch(
+                        Some(else_branch.syntax().clone()),
+                        when_false || maybe_constant,
+                    ),
+                    None => when_false || maybe_constant,
                 };
-                self.assigned = match constant {
-                    Some(true) => then_state,
-                    Some(false) => else_state,
-                    None => then_state && else_state,
-                };
+                self.assigned = then_state && else_state;
             }
             SyntaxKind::WHILE_STMT => {
                 let Some(while_stmt) = ast::WhileStmt::cast(node.clone()) else {
                     return;
                 };
                 let endless = is_constant_true(while_stmt.condition(), self.bool_constants);
-                if let Some(condition) = while_stmt.condition() {
-                    self.expr(condition.syntax());
-                }
-                let entry = self.assigned;
-                self.branch(while_stmt.body().map(|s| s.syntax().clone()), entry);
+                let (when_true, when_false) = match while_stmt.condition() {
+                    Some(condition) => self.condition(condition.syntax()),
+                    None => (self.assigned, self.assigned),
+                };
+                self.branch(while_stmt.body().map(|s| s.syntax().clone()), when_true);
                 // 条件为假时循环体一次都不执行；`while (true)` 只能经 break 离开
-                self.assigned = entry || endless;
+                self.assigned = when_false || endless;
             }
             SyntaxKind::DO_WHILE_STMT => {
                 let Some(do_while) = ast::DoWhileStmt::cast(node.clone()) else {
@@ -859,9 +961,12 @@ impl DefiniteAssignment<'_> {
                 if let Some(body) = do_while.body() {
                     self.expr(body.syntax());
                 }
-                if let Some(condition) = do_while.condition() {
-                    self.expr(condition.syntax());
-                }
+                let when_false = match do_while.condition() {
+                    Some(condition) => self.condition(condition.syntax()).1,
+                    None => self.assigned,
+                };
+                // 循环在条件为假时结束
+                self.assigned = when_false;
             }
             SyntaxKind::FOR_STMT => {
                 let Some(for_stmt) = ast::ForStmt::cast(node.clone()) else {
@@ -874,13 +979,14 @@ impl DefiniteAssignment<'_> {
                     None => true,
                     condition => is_constant_true(condition, self.bool_constants),
                 };
-                if let Some(condition) = for_stmt.condition() {
-                    self.expr(condition.syntax());
-                }
-                let entry = self.assigned;
-                let after_body = self.branch(for_stmt.body().map(|s| s.syntax().clone()), entry);
+                let (when_true, when_false) = match for_stmt.condition() {
+                    Some(condition) => self.condition(condition.syntax()),
+                    None => (self.assigned, self.assigned),
+                };
+                let after_body =
+                    self.branch(for_stmt.body().map(|s| s.syntax().clone()), when_true);
                 self.branch(for_stmt.update().map(|u| u.syntax().clone()), after_body);
-                self.assigned = entry || endless;
+                self.assigned = when_false || endless;
             }
             SyntaxKind::FOREACH_STMT => {
                 // 最后一个子语句是循环体，之前的是变量声明和被遍历的表达式
@@ -937,6 +1043,28 @@ impl DefiniteAssignment<'_> {
                     None => false,
                 };
                 self.assigned = state || finally_state;
+            }
+            SyntaxKind::ASSERT_STMT => {
+                // 断言可以被禁用，条件和消息可能根本不求值：里面的读取照常检查，
+                // 但赋值不能让变量在之后算作已赋值（JLS §16.2.2）
+                let entry = self.assigned;
+                if let Some(assert_stmt) = ast::AssertStmt::cast(node.clone()) {
+                    let condition = assert_stmt.condition();
+                    if let Some(condition) = condition.clone() {
+                        self.expr(condition.syntax());
+                    }
+                    // 条件恒为真时消息不可达
+                    if !is_constant_true(condition, self.bool_constants) {
+                        if let Some(message) = assert_stmt.message() {
+                            self.expr(message.syntax());
+                        }
+                    }
+                } else {
+                    for child in node.children() {
+                        self.expr(&child);
+                    }
+                }
+                self.assigned = entry;
             }
             // 局部类里的代码有自己的规则，不进去
             SyntaxKind::CLASS_DECL

@@ -225,6 +225,33 @@ impl<'a> MaybeAssigned<'a> {
                     assigned: state.assigned,
                 }
             }
+            SyntaxKind::ASSERT_STMT => {
+                // 断言可以被禁用：条件里的赋值只在启用时发生，之后的“可能已赋值”
+                // 按启用和禁用两条路径合并。消息只在条件为假时求值，随后抛出
+                // AssertionError，走不到后面的代码，所以它里面的赋值不参与合并
+                let Some(assert_stmt) = ast::AssertStmt::cast(node.clone()) else {
+                    return self.expr_children(node, state);
+                };
+                let entry = state;
+                let condition = assert_stmt.condition();
+                let constant = condition.clone().and_then(constant_condition);
+                let after_condition = match condition {
+                    Some(condition) => self.expr(condition.syntax(), state),
+                    None => state,
+                };
+                // 条件恒为真时消息不可达
+                if constant != Some(true) {
+                    if let Some(message) = assert_stmt.message() {
+                        self.expr(message.syntax(), after_condition);
+                    }
+                }
+                // 条件恒为假时，启用断言的路径一定抛出；只剩禁用断言的路径
+                if constant == Some(false) {
+                    entry
+                } else {
+                    entry.merge(after_condition)
+                }
+            }
             // 局部类、匿名类里的代码有自己的规则，不进去
             SyntaxKind::CLASS_DECL
             | SyntaxKind::INTERFACE_DECL
@@ -602,9 +629,12 @@ impl<'a> MaybeAssigned<'a> {
         };
         let mut merged = try_state;
         for catch in try_stmt.catch_clauses() {
+            // catch 可能在 try 体执行到一半时进来：入口状态要把 try 的“可能已赋值”并进来，
+            // 否则 `try { x = 1; } catch (...) { x = 2; }` 里的重复赋值会漏报
+            let catch_entry = entry.merge(try_state);
             let catch_state = match catch.body() {
-                Some(body) => self.stmt(body.syntax(), entry),
-                None => entry,
+                Some(body) => self.stmt(body.syntax(), catch_entry),
+                None => catch_entry,
             };
             merged = merged.merge(catch_state);
         }

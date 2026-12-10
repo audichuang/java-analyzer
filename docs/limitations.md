@@ -18,6 +18,12 @@ reported. The gaps below are known and deliberate trade-offs or not yet implemen
   reported.
 - **Generic inference**: type parameters that cannot be inferred stay unknown (no error, but some
   completions may be missing).
+- **Duplicate top-level classes** are compared per compile context: the same module and the same
+  kind of source root (main vs test / generated) count as one javac invocation, and files outside
+  any known source root count as one context together. Generated sources are leniently grouped
+  with test roots, so a generated class that collides with a handwritten main-source class is not
+  reported. Top-level type declarations in compact source files are members of the implicit class
+  there and are not lowered, so their duplicates are not reported.
 - **Explicit constructor invocations** outside a constructor body (in a method, initializer block
   or lambda, including nested classes) are reported, but a call nested inside a statement of a
   constructor body (`if (cond) this();`, a `switch` expression arm, a field initializer like

@@ -20,10 +20,10 @@
 
 use base_db::{Db, SourceFile};
 use hir::{
-    all_super_tys, class_data, class_header, is_accessible, is_accessible_via, is_subtype,
-    lower_modifiers, method_sig, type_param_bounds, BodyId, ClassId, ClassKind, Definition,
-    GenericOwner, InferenceResult, MethodId, Modifiers, Name, PrimitiveType, Resolution, Semantics,
-    Subst, Ty, Visibility, Wildcard,
+    all_super_tys, class_data, class_header, is_accessible, is_accessible_via,
+    is_constructor_accessible, is_subtype, lower_modifiers, method_sig, type_param_bounds, BodyId,
+    ClassId, ClassKind, Definition, GenericOwner, InferenceResult, MethodId, Modifiers, Name,
+    PrimitiveType, Resolution, Semantics, Subst, Ty, Visibility, Wildcard,
 };
 use rustc_hash::{FxHashMap, FxHashSet};
 use syntax::{
@@ -1601,6 +1601,122 @@ fn multicatch_subclass_checks(
             break;
         }
     }
+}
+
+/// `new C(..)` 选中的构造器访问不到：private、包外访问包私有构造器，以及包外访问
+/// protected 构造器（JLS 6.6.2.2：只有声明匿名类的实例创建表达式例外）。
+fn constructor_access(
+    db: &dyn Db,
+    sema: &Semantics<'_>,
+    file: SourceFile,
+    node: &SyntaxNode,
+    result: &InferenceResult,
+    out: &mut Vec<Diagnostic>,
+) {
+    for new in node.descendants().filter_map(ast::NewExpr::cast) {
+        let Some(ast::Type::ClassType(ty)) = new.ty() else {
+            continue;
+        };
+        let Some(name) = ty.name_ref() else {
+            continue;
+        };
+        let name_range = name.syntax().text_range();
+        let Some(Resolution::Method(ctor)) = result.resolution(name_range) else {
+            continue;
+        };
+        let Some((flags, true)) = method_flags(db, *ctor) else {
+            continue;
+        };
+        let Some(header) = class_header(db, ctor.class) else {
+            continue;
+        };
+        // Lombok 生成的构造器不在这里判断
+        if uses_lombok(db, ctor.class) {
+            continue;
+        }
+        let Some(args) = new.arg_list() else {
+            continue;
+        };
+        if !constructor_selection_is_certain(db, result, &args, *ctor) {
+            continue;
+        }
+        // 实参不适用时 javac 报的是 "no suitable constructor"，不是访问错误
+        if result.diagnostics().iter().any(|diag| {
+            matches!(diag.kind, hir::InferDiagnosticKind::ArgumentMismatch { .. })
+                && (diag.range == name_range || diag.range == args.syntax().text_range())
+        }) {
+            continue;
+        }
+        let Some(from) = class_at(sema, file, new.syntax()) else {
+            continue;
+        };
+        // JLS 6.6.2.2：声明匿名类的实例创建表达式可以访问包外的 protected 构造器
+        let via_subclass = new.body().is_some();
+        if enclosing_classes(db, sema, file, new.syntax(), from)
+            .into_iter()
+            .any(|class| is_constructor_accessible(db, flags, ctor.class, class, via_subclass))
+        {
+            continue;
+        }
+        let owner = header.name.to_string();
+        let message = match flags.visibility() {
+            Visibility::Private => base_db::tr!(
+                "`{owner}()` 是 `{owner}` 的私有构造器，这里不能访问",
+                "`{owner}()` has private access in `{owner}`"
+            ),
+            Visibility::Package => base_db::tr!(
+                "`{owner}()` 在 `{owner}` 中不是 public 的，不能在包外访问",
+                "`{owner}()` is not public in `{owner}`; cannot be accessed from outside package"
+            ),
+            Visibility::Protected => base_db::tr!(
+                "`{owner}()` 是 `{owner}` 的 protected 构造器，这里不能访问",
+                "`{owner}()` has protected access in `{owner}`"
+            ),
+            Visibility::Public => continue,
+        };
+        out.push(error(
+            name_range,
+            DiagnosticCode::InaccessibleMember,
+            message,
+        ));
+    }
+}
+
+/// `new` 的构造器选择是确定的：实参类型都已知、个数和形参相同、实参都能赋给形参，按个数
+/// 能对上的候选只有它。否则重载决议可能选到别的构造器，访问判断不可信。
+fn constructor_selection_is_certain(
+    db: &dyn Db,
+    result: &InferenceResult,
+    args: &ast::ArgList,
+    ctor: MethodId,
+) -> bool {
+    let Some(info) = result.call_info(args.syntax().text_range()) else {
+        return false;
+    };
+    if info.chosen != Some(ctor) {
+        return false;
+    }
+    let arg_exprs: Vec<ast::Expr> = args.args().collect();
+    let sig = method_sig(db, ctor);
+    if arg_exprs.len() != sig.params.len() {
+        return false;
+    }
+    if !arg_exprs.iter().zip(&sig.params).all(|(arg, param)| {
+        result
+            .type_of(arg.syntax().text_range())
+            .is_some_and(|ty| !ty.contains_unknown() && hir::is_assignable(db, ty, param))
+    }) {
+        return false;
+    }
+    let mut fitting = info.candidates.iter().filter(|candidate| {
+        let sig = method_sig(db, candidate.id);
+        if sig.varargs {
+            arg_exprs.len() + 1 >= sig.params.len()
+        } else {
+            sig.params.len() == arg_exprs.len()
+        }
+    });
+    fitting.next().is_some_and(|candidate| candidate.id == ctor) && fitting.next().is_none()
 }
 
 /// `break` / `continue` 不在循环（`break` 也可以在 switch 语句）里，或者标签不存在。
@@ -3583,11 +3699,16 @@ fn switch_dominance(
         let mut dominators: Vec<Ty> = Vec::new();
         let mut default_label: Option<TextRange> = None;
         let mut unconditional: Option<TextRange> = None;
+        // 已经出现过 `case null`（含 `case null, default`）：后面的 null 标签是重复，由别的检查负责
+        let mut seen_null = false;
         for case in block.cases() {
             let Some(label) = case.label() else {
                 break;
             };
             let guarded = label.guard().is_some();
+            // 这个标签之前已经有 `default`：后面的模式 / null 标签永远匹配不到（javac: pattern.dominated）。
+            // `default` 自己的标签不算，同一条 `case null, default` 里的 null 也不算。
+            let after_default = default_label.is_some();
             if label
                 .syntax()
                 .children_with_tokens()
@@ -3625,6 +3746,11 @@ fn switch_dominance(
                     continue;
                 }
                 let range = pattern.syntax().text_range();
+                // default 之后出现的模式（带不带守卫都一样）永远匹配不到
+                if after_default {
+                    out.push(dominated(range));
+                    continue;
+                }
                 if dominators
                     .iter()
                     .any(|d| is_unconditional(db, &ty, d) == Some(true))
@@ -3652,6 +3778,11 @@ fn switch_dominance(
             }
             for expr in label.exprs() {
                 if expr.syntax().text() == "null" {
+                    // `default` 之后的 null 标签也匹配不到；重复的 null 由重复标签检查负责
+                    if !seen_null && after_default {
+                        out.push(dominated(expr.syntax().text_range()));
+                    }
+                    seen_null = true;
                     continue;
                 }
                 // 枚举常量的简单名不一定有类型记录，它的类型就是选择器的类型
@@ -4643,6 +4774,7 @@ fn declaration_checks(view: &View<'_>, out: &mut Vec<Diagnostic>) {
         }
         if let Some(decl) = ast::TypeDecl::cast(node.clone()) {
             type_decl_modifier_checks(&decl, out);
+            remaining_modifier_checks(&node, out);
             // 局部类（及其成员类）：class_of_decl 拿不到，按声明节点找
             let is_local = node
                 .ancestors()
@@ -4720,6 +4852,7 @@ fn declaration_checks(view: &View<'_>, out: &mut Vec<Diagnostic>) {
             }
         } else if let Some(method) = ast::MethodDecl::cast(node.clone()) {
             method_modifier_checks(&method, out);
+            remaining_modifier_checks(&node, out);
             let id = member_method_id(sema, file, &node);
             if let (Some(id), Some(name)) = (id, method.name()) {
                 let override_range = override_annotation_range(db, sema, file, &method);
@@ -4727,6 +4860,9 @@ fn declaration_checks(view: &View<'_>, out: &mut Vec<Diagnostic>) {
             }
         } else if let Some(ctor) = ast::ConstructorDecl::cast(node.clone()) {
             constructor_modifier_checks(&ctor, out);
+            remaining_modifier_checks(&node, out);
+        } else if node.kind() == SyntaxKind::FIELD_DECL {
+            remaining_modifier_checks(&node, out);
         }
     }
 }
@@ -5028,6 +5164,146 @@ fn modifier_not_allowed_message(modifier: &str) -> String {
         "modifier {} not allowed here",
         modifier
     )
+}
+
+/// #270 里剩下的几种确定错误。已有的 `type_decl_modifier_checks` /
+/// `method_modifier_checks` 保持原样；这里只补：字段上的 `final` + `volatile`、方法上的
+/// `transient`、访问修饰符冲突，以及顶层类型上不允许的 `static` / `private` / `protected`。
+///
+/// 每个声明最多一条（javac 对一个声明也只报一条）：同一范围已经有 `IllegalModifiers`
+/// 就不再报，避免和已有检查重复。字段有多个变量声明符时按 javac 的习惯逐个报。
+fn remaining_modifier_checks(node: &SyntaxNode, out: &mut Vec<Diagnostic>) {
+    if let Some(decl) = ast::TypeDecl::cast(node.clone()) {
+        let Some(list) = decl.modifier_list() else {
+            return;
+        };
+        let range = decl
+            .name()
+            .map(|name| name.syntax().text_range())
+            .unwrap_or_else(|| list.syntax().text_range());
+        if illegal_modifier_reported(out, range) {
+            return;
+        }
+        // 顶层类型只允许 public / abstract / final / strictfp（以及不写访问修饰符）；
+        // 成员类、局部类的 static / private / protected 照常合法。
+        if node
+            .parent()
+            .is_some_and(|p| p.kind() == SyntaxKind::COMPILATION_UNIT)
+        {
+            let message = [
+                (SyntaxKind::STATIC_KW, "static"),
+                (SyntaxKind::PRIVATE_KW, "private"),
+                (SyntaxKind::PROTECTED_KW, "protected"),
+            ]
+            .into_iter()
+            .find(|(kind, _)| list.has(*kind))
+            .map(|(_, name)| modifier_not_allowed_message(name));
+            if let Some(message) = message {
+                out.push(error(range, DiagnosticCode::IllegalModifiers, message));
+                return;
+            }
+        }
+        if let Some(message) = access_pair_message(&list) {
+            out.push(error(range, DiagnosticCode::IllegalModifiers, message));
+        }
+    } else if let Some(method) = ast::MethodDecl::cast(node.clone()) {
+        let Some(list) = method.modifier_list() else {
+            return;
+        };
+        let range = method
+            .name()
+            .map(|name| name.syntax().text_range())
+            .unwrap_or_else(|| list.syntax().text_range());
+        if illegal_modifier_reported(out, range) {
+            return;
+        }
+        if list.has(SyntaxKind::TRANSIENT_KW) {
+            out.push(error(
+                range,
+                DiagnosticCode::IllegalModifiers,
+                modifier_not_allowed_message("transient"),
+            ));
+            return;
+        }
+        if let Some(message) = access_pair_message(&list) {
+            out.push(error(range, DiagnosticCode::IllegalModifiers, message));
+        }
+    } else if let Some(ctor) = ast::ConstructorDecl::cast(node.clone()) {
+        let Some(list) = ctor.modifier_list() else {
+            return;
+        };
+        let range = ctor
+            .name()
+            .map(|name| name.syntax().text_range())
+            .unwrap_or_else(|| list.syntax().text_range());
+        if illegal_modifier_reported(out, range) {
+            return;
+        }
+        if list.has(SyntaxKind::TRANSIENT_KW) {
+            out.push(error(
+                range,
+                DiagnosticCode::IllegalModifiers,
+                modifier_not_allowed_message("transient"),
+            ));
+            return;
+        }
+        if let Some(message) = access_pair_message(&list) {
+            out.push(error(range, DiagnosticCode::IllegalModifiers, message));
+        }
+    } else if let Some(field) = ast::FieldDecl::cast(node.clone()) {
+        let Some(list) = field.modifier_list() else {
+            return;
+        };
+        let message = if let Some(message) = access_pair_message(&list) {
+            Some(message)
+        } else if list.has(SyntaxKind::FINAL_KW) && list.has(SyntaxKind::VOLATILE_KW) {
+            Some(illegal_combination_message("final", "volatile"))
+        } else {
+            None
+        };
+        let Some(message) = message else {
+            return;
+        };
+        let mut ranges: Vec<_> = field
+            .declarators()
+            .filter_map(|d| d.name().map(|name| name.syntax().text_range()))
+            .collect();
+        if ranges.is_empty() {
+            ranges.push(list.syntax().text_range());
+        }
+        for range in ranges {
+            if illegal_modifier_reported(out, range) {
+                continue;
+            }
+            out.push(error(
+                range,
+                DiagnosticCode::IllegalModifiers,
+                message.clone(),
+            ));
+        }
+    }
+}
+
+fn illegal_modifier_reported(out: &[Diagnostic], range: TextRange) -> bool {
+    out.iter()
+        .any(|d| d.code == DiagnosticCode::IllegalModifiers && d.range == range)
+}
+
+/// 访问修饰符冲突，按 public → protected → private 的顺序只取一对（#270）。
+/// 单个访问修饰符本身不在这里报。
+fn access_pair_message(list: &ast::ModifierList) -> Option<String> {
+    let public = list.has(SyntaxKind::PUBLIC_KW);
+    let protected = list.has(SyntaxKind::PROTECTED_KW);
+    let private = list.has(SyntaxKind::PRIVATE_KW);
+    if public && protected {
+        Some(illegal_combination_message("public", "protected"))
+    } else if public && private {
+        Some(illegal_combination_message("public", "private"))
+    } else if protected && private {
+        Some(illegal_combination_message("protected", "private"))
+    } else {
+        None
+    }
 }
 
 /// 显式的 `extends` / `implements` 类型（JLS 8.1.4、9.1.2）：
@@ -5514,15 +5790,18 @@ fn body_checks(view: &View<'_>, out: &mut Vec<Diagnostic>) {
         inner_class_instantiation(db, sema, file, &node, &result, out);
         type_qualified_instance_members(db, &node, &result, out);
         abstract_instantiations(db, &node, &result, out);
+        constructor_access(db, sema, file, &node, &result, out);
         misplaced_jumps(&node, out);
         misplaced_returns(&node, out);
         misplaced_constructor_calls(&node, out);
         not_a_statement(&node, out);
+        crate::lambda_rules::lambda_rules(db, file, &node, out);
         crate::switch_rules::switch_rules(db, file, &node, out);
         duplicate_case_labels(&node, out);
         duplicate_labels(&node, out);
         constant_case_labels(db, &node, &result, out);
         constructor_invocations(db, body, &node, &result, out);
+        crate::constructor_rules::constructor_rules(db, file, &node, out);
         switch_exhaustiveness(db, sema, file, &node, &result, out);
         switch_dominance(db, sema, file, &node, &result, out);
         switch_selector(db, file, &node, &result, out);

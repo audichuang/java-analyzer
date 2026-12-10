@@ -890,16 +890,71 @@ impl InferCtx<'_> {
                 .map(|t| self.lower_ty(&t)),
             _ => None,
         };
-        if let (Some(operand), Some(tested)) = (&operand, &tested) {
-            // 基本类型的 instanceof 是较新的语言特性，只看引用类型
-            if matched.is_reference() && tested.is_reference() {
-                self.check_castable(operand, &matched, tested);
+        if let Some(tested) = &tested {
+            if let Ty::TypeParam(target) = tested {
+                // `x instanceof T`：只有操作数的静态类型本身就是 T 或 T 的子类型变量
+                // （`U extends T`）才合法；具体类即使是 T 的上界也不行（javac 对
+                // `Integer instanceof N`、`Object instanceof T` 都报错）。
+                let target = *target;
+                let covered = match &matched {
+                    Ty::TypeParam(param) => self.type_param_covers(*param, target),
+                    _ => false,
+                };
+                // 类型变量之间拿不准的（`t instanceof U`）先放过，宁可漏报
+                let certain = !matched.contains_unknown() && !matches!(matched, Ty::TypeParam(_));
+                if !covered && certain && !self.suppress_unresolved {
+                    let range =
+                        it.ty()
+                            .map(|t| t.syntax().text_range())
+                            .or_else(|| match it.pattern() {
+                                Some(ast::Pattern::TypePattern(p)) => {
+                                    p.ty().map(|t| t.syntax().text_range())
+                                }
+                                _ => None,
+                            });
+                    if let Some(range) = range {
+                        self.diagnostic(
+                            range,
+                            InferDiagnosticKind::InstanceofTypeParam {
+                                ty: tested.display(self.db),
+                            },
+                        );
+                    }
+                }
+            } else if let Some(operand) = &operand {
+                // 基本类型的 instanceof 是较新的语言特性，只看引用类型
+                if matched.is_reference() && tested.is_reference() {
+                    self.check_castable(operand, &matched, tested);
+                }
             }
         }
         if let Some(pattern) = it.pattern() {
             self.bind_pattern(&pattern, &matched);
         }
         Ty::BOOLEAN
+    }
+
+    /// 类型变量 `param` 是不是 `target` 本身，或上界链上有 `target`（`U extends T`）。
+    /// 链太长（循环上界）时按“涵盖”处理，不下结论。
+    fn type_param_covers(&self, param: hir_def::TypeParamId, target: hir_def::TypeParamId) -> bool {
+        let mut current = param;
+        for _ in 0..16 {
+            if current == target {
+                return true;
+            }
+            let next = crate::lower::type_param_bounds(self.db, current)
+                .iter()
+                .find_map(|bound| match bound {
+                    Ty::TypeParam(p) => Some(*p),
+                    _ => None,
+                });
+            match next {
+                Some(next) if next != current => current = next,
+                Some(_) => return false,
+                None => return false,
+            }
+        }
+        true
     }
 
     #[inline(never)]
@@ -3032,6 +3087,30 @@ impl InferCtx<'_> {
                     operands: format!("{}, {}", lhs.display(self.db), rhs.display(self.db)),
                 },
             );
+            return;
+        }
+        // JLS 15.26.2：`E1 op= E2` 等价于 `E1 = (T) ((E1) op (E2))`，T 是 E1 的类型。
+        // 左边是包装类时，这个转换只能把运算结果装箱（`Integer i; i += 1`），不能把更宽的
+        // 基本类型装箱成它（`Integer i; i += 1L`）；基本类型左边仍保留复合赋值的隐式收窄
+        // （`int x; x += 1L` 合法）。这里判断的是二元运算的结果，不是右边的表达式：
+        // 装箱变量上的复合赋值没有常量表达式那条收窄规则（`Short s; s += 1` javac 也拒绝）。
+        if matches!(lhs, Ty::Class(..)) && lhs.unboxed(self.db).is_some() && !lhs.contains_unknown()
+        {
+            let db = self.db;
+            let result = self.binary_result(Some(binary), lhs, rhs);
+            if !result.is_unknown()
+                && !result.contains_unknown()
+                && !crate::subtype::is_assignable(db, &result, lhs)
+            {
+                self.diagnostic(
+                    expr.rhs()
+                        .map_or(expr.syntax().text_range(), |e| e.syntax().text_range()),
+                    InferDiagnosticKind::TypeMismatch {
+                        expected: lhs.display(db),
+                        actual: result.display(db),
+                    },
+                );
+            }
         }
     }
 
@@ -3407,14 +3486,17 @@ impl InferCtx<'_> {
                 },
                 None => false,
             },
-            (Ty::Class(..), Ty::Class(..)) => {
+            (Ty::Class(_, from_args), Ty::Class(_, to_args)) => {
                 let (Some(a), Some(b)) = (self.reliable_class(from), self.reliable_class(to))
                 else {
                     return false;
                 };
                 let (raw_a, raw_b) = (Ty::class(a), Ty::class(b));
                 if is_subtype(db, &raw_a, &raw_b) || is_subtype(db, &raw_b, &raw_a) {
-                    return false;
+                    // 同一个泛型类的两套类型实参：不变的位置上确定对不上时不可转换
+                    // （`List<String>` 和 `List<Integer>`）。通配符、未知类型、类型变量
+                    // 和原始类型都不下结论。
+                    return a == b && self.type_args_definitely_distinct(from_args, to_args);
                 }
                 let (Some(data_a), Some(data_b)) = (class_header(db, a), class_header(db, b))
                 else {
@@ -3429,6 +3511,27 @@ impl InferCtx<'_> {
             }
             _ => false,
         }
+    }
+
+    /// 同一个泛型类的两套类型实参确定互不相容：某个不变位置上两边都不是通配符，也没有
+    /// 未知类型或类型变量，并且谁也不包含谁（`String` 和 `Integer`）。有一边是另一边的
+    /// 子类型时仍然可能是合法的向下转换，不报。
+    fn type_args_definitely_distinct(&self, from: &[Ty], to: &[Ty]) -> bool {
+        if from.is_empty() || to.is_empty() || from.len() != to.len() {
+            // 原始类型：未经检查的转换
+            return false;
+        }
+        let db = self.db;
+        from.iter().zip(to).any(|(a, b)| {
+            !a.is_wildcard()
+                && !b.is_wildcard()
+                && !a.contains_unknown()
+                && !b.contains_unknown()
+                && !mentions_type_param(a)
+                && !mentions_type_param(b)
+                && !is_subtype(db, a, b)
+                && !is_subtype(db, b, a)
+        })
     }
 
     /// 引用的是 catch 形参：多重 catch 的形参类型是并集类型，推断里只用最小上界近似。

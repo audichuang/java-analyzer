@@ -493,11 +493,19 @@ pub(crate) fn uninitialized_final_fields(view: &View<'_>, out: &mut Vec<Diagnost
                     let Some(block) = ctor.body() else {
                         continue;
                     };
-                    // `this(...)` 委托给别的构造器；构造器序言里的赋值顺序不同：都不判断
-                    if block_delegates(&block) || block_has_prologue(&block) {
+                    // 构造器序言里的赋值顺序不同：不判断
+                    if block_has_prologue(&block) {
                         continue;
                     }
-                    analysis.run(block.syntax(), assigned);
+                    // 直接写在构造器体里的 `this(...)` 委托给别的构造器：被委托的构造器负责
+                    // 给 blank final 赋值，所以委托之后字段已经可能赋过值，再赋值就是重复。
+                    // 写在 if / else 分支里的委托只走其中一条路径，不能当作入口已赋值。
+                    let entry = if delegates_unconditionally(&block) {
+                        true
+                    } else {
+                        assigned
+                    };
+                    analysis.run(block.syntax(), entry);
                 }
             }
             for &range in analysis.reports() {
@@ -517,12 +525,22 @@ pub(crate) fn uninitialized_final_fields(view: &View<'_>, out: &mut Vec<Diagnost
     }
 }
 
-/// 构造器以 `this(...)` 开头：初始化交给被委托的构造器。
+/// 构造器里有 `this(...)` 委托（`super(...)` 不算）：初始化交给被委托的构造器。
 fn block_delegates(block: &ast::Block) -> bool {
+    block
+        .syntax()
+        .descendants()
+        .filter_map(ast::ExplicitConstructorCall::cast)
+        .any(|call| !call.is_super())
+}
+
+/// `this(...)` 直接写在构造器体里（不是 if / else 之类分支里的语句）：一定执行，
+/// 之后的代码可以认为 blank final 都已赋值。
+fn delegates_unconditionally(block: &ast::Block) -> bool {
     block.statements().any(|stmt| {
         matches!(&stmt, ast::Stmt::ExprStmt(it)
             if matches!(it.expr(), Some(ast::Expr::ExplicitConstructorCall(call))
-                if call.syntax().first_child().is_some_and(|c| c.kind() == SyntaxKind::THIS_EXPR)))
+                if !call.is_super()))
     })
 }
 
