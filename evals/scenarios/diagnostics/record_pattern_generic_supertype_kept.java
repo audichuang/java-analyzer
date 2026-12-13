@@ -23,9 +23,21 @@ class Main {
             Integer i = /*@mismatch*/x;
         }
     }
+    void listAssign(A<java.util.List<String>> o) {
+        if (o instanceof Box(var x)) {
+            java.util.List<Integer> y = /*@listassign*/x;
+        }
+    }
+
+    java.util.List<Integer> listReturn(A<java.util.List<String>> o) {
+        if (o instanceof Box(var x)) return /*@listreturn*/x;
+        return null;
+    }
 }
 //? diag unresolved-method super
 //? diag unresolved-method raw
 //? diag unresolved-method free
 //? diag type-mismatch mismatch
+//? diag type-mismatch listassign
+//? diag type-mismatch listreturn
 //? diag exact

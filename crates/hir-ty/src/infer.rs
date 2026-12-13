@@ -2711,10 +2711,14 @@ impl<'a> InferCtx<'a> {
                     Some(t) if !lower_type(&t).is_var() => (self.lower_ty(&t), false),
                     _ => (matched.clone(), true),
                 };
+                // 选择器确定、记录实参不含通配符和原始类型时，`var` 的类型就是 javac 的类型，
+                // 和写明类型一样算确定
+                let written_var = it.ty().is_some_and(|t| lower_type(&t).is_var());
+                let certain = written_var && selector_certain && !ty.contains_unknown();
                 if let Some(name) = it.name() {
                     if name.text() != "_" {
                         let id = self.declare(&name, ty, LocalKind::Pattern);
-                        if inferred {
+                        if inferred && !certain {
                             self.uncertain_locals.insert(id);
                         }
                     }
@@ -2749,9 +2753,16 @@ impl<'a> InferCtx<'a> {
                             } else {
                                 args
                             };
-                            if effective.is_empty()
+                            let raw = effective.is_empty()
                                 && class_header(self.db, *class)
-                                    .is_some_and(|d| !d.type_params.is_empty())
+                                    .is_some_and(|d| !d.type_params.is_empty());
+                            // `Subst::for_class` 不做捕获转换：通配符实参代进组件后不是 javac 的类型
+                            if raw
+                                || effective.iter().any(|arg| {
+                                    contains_wildcard(arg)
+                                        || arg.contains_unknown()
+                                        || self.mentions_raw(arg)
+                                })
                             {
                                 components_certain = false;
                             }

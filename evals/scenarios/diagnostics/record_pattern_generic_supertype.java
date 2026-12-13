@@ -52,6 +52,21 @@ class Main {
         }
         return 0;
     }
+    record Wrap<T>(Box<String> inner, T tag) {}
+
+    void wildcardSelector(Box<? extends Number> b) {
+        if (b instanceof Box(var v)) {
+            Number n = v;
+            System.out.println(n);
+        }
+    }
+
+    void rawOuter(Object o) {
+        if (o instanceof Wrap(Box(var s), var tag)) {
+            Object y = s;
+            System.out.println(y + "" + tag);
+        }
+    }
 }
 //? diag none
 //? hover x ~ "String x"
