@@ -2547,8 +2547,9 @@ impl<'a> InferCtx<'a> {
                 let scrutinee = it
                     .scrutinee()
                     .map_or(Ty::Unknown, |e| self.infer_expr(&e, None));
+                let certain = it.scrutinee().is_some_and(|e| self.type_is_certain(&e));
                 if let Some(block) = it.block() {
-                    self.infer_switch_block(&block, &scrutinee, false);
+                    self.infer_switch_block(&block, &scrutinee, certain, false);
                 }
             }
             ast::Stmt::LabeledStmt(it) => {
@@ -2614,7 +2615,13 @@ impl<'a> InferCtx<'a> {
     }
 
     /// `is_expr` 为真时收集各分支的结果（压在 `yield_tys` 栈顶）。
-    fn infer_switch_block(&mut self, block: &ast::SwitchBlock, scrutinee: &Ty, is_expr: bool) {
+    fn infer_switch_block(
+        &mut self,
+        block: &ast::SwitchBlock,
+        scrutinee: &Ty,
+        scrutinee_certain: bool,
+        is_expr: bool,
+    ) {
         // 旧式 `case X:` 的各组语句同属一个块：前面分支里声明的变量后面还能用
         let shared_scope = block.cases().any(|case| !case.is_arrow());
         if shared_scope {
@@ -2629,7 +2636,7 @@ impl<'a> InferCtx<'a> {
                     self.infer_case_constant(&expr, scrutinee);
                 }
                 for pattern in label.patterns() {
-                    self.bind_pattern(&pattern, scrutinee);
+                    self.bind_pattern(&pattern, scrutinee, scrutinee_certain);
                 }
                 if let Some(guard) = label.guard().and_then(|g| g.expr()) {
                     // guard 必须是 boolean（JLS 14.11.1）；和 if 条件一样检查，未知类型不报
@@ -2696,7 +2703,8 @@ impl<'a> InferCtx<'a> {
     }
 
     /// 给模式里的绑定变量定型。`matched` 是被匹配值的类型。
-    fn bind_pattern(&mut self, pattern: &ast::Pattern, matched: &Ty) {
+    /// `selector_certain`：`matched` 来自类型完全确定的选择器（[`Self::type_is_certain`]）。
+    fn bind_pattern(&mut self, pattern: &ast::Pattern, matched: &Ty, selector_certain: bool) {
         match pattern {
             ast::Pattern::TypePattern(it) => {
                 let (ty, inferred) = match it.ty() {
@@ -2725,8 +2733,11 @@ impl<'a> InferCtx<'a> {
                         if data.kind == ClassKind::Record {
                             is_record = true;
                             let selector_super = if args.is_empty() {
-                                find_super(self.db, matched, *class)
-                                    .or_else(|| self.record_type_from_selector(*class, matched))
+                                find_super(self.db, matched, *class).or_else(|| {
+                                    selector_certain
+                                        .then(|| self.record_type_from_selector(*class, matched))
+                                        .flatten()
+                                })
                             } else {
                                 None
                             };
@@ -2816,7 +2827,7 @@ impl<'a> InferCtx<'a> {
                     if is_record {
                         self.check_component_pattern(&sub, &component);
                     }
-                    self.bind_pattern(&sub, &component);
+                    self.bind_pattern(&sub, &component, selector_certain);
                 }
             }
             ast::Pattern::UnnamedPattern(_) => {}
@@ -2825,16 +2836,18 @@ impl<'a> InferCtx<'a> {
 
     /// 选择器是记录类的父类型时（`A<String> o` 配 `record Box<T>(T value) implements A<T>`
     /// 的 `Box(var x)`），由 `Box<T>` 向上到选择器的类反推 `T`（JLS 18.5.5），做法同菱形按
-    /// 目标类型推断。选择器的类型实参是通配符（要捕获转换）、或有类型参数推不出来时不推，
+    /// 目标类型推断。只在选择器类型完全确定时调用；推不出来或投影不回选择器时不推，
     /// 组件照原始类型擦除。
     fn record_type_from_selector(&self, class: ClassId, matched: &Ty) -> Option<Ty> {
-        let Ty::Class(_, selector_args) = matched else {
+        let Ty::Class(selector_class, selector_args) = matched else {
             return None;
         };
+        // 通配符要捕获转换，类型变量和原始类型的投影规则不同：这些都不推
         if selector_args.is_empty()
-            || selector_args
-                .iter()
-                .any(|arg| arg.is_wildcard() || arg.contains_unknown())
+            || contains_wildcard(matched)
+            || matched.contains_unknown()
+            || matched.mentions_params_where(&|_| true)
+            || self.mentions_raw(matched)
         {
             return None;
         }
@@ -2843,7 +2856,23 @@ impl<'a> InferCtx<'a> {
         let mut inference = crate::method_resolution::Inference::new(vec![owner]);
         inference.unify_with_expected(self.db, &generic, matched);
         let inferred = generic.subst(&inference.bindings);
-        (!inferred.mentions_params_of(owner)).then_some(inferred)
+        if inferred.mentions_params_of(owner) {
+            return None;
+        }
+        // 推出的类型要能投影回选择器本身（实参逐个相等），并满足类型参数声明的上界
+        if find_super(self.db, &inferred, *selector_class).as_ref() != Some(matched) {
+            return None;
+        }
+        let in_bounds = inferred.type_args().iter().enumerate().all(|(idx, arg)| {
+            let param = TypeParamId {
+                owner,
+                idx: idx as u32,
+            };
+            crate::lower::type_param_bounds(self.db, param)
+                .iter()
+                .all(|bound| is_subtype(self.db, arg, &bound.subst(&inference.bindings)))
+        });
+        in_bounds.then_some(inferred)
     }
 
     /// 记录模式的分量模式写了明确的类型时，它必须和组件类型能相互转换：

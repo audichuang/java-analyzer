@@ -1476,8 +1476,9 @@ impl InferCtx<'_> {
                     .scrutinee()
                     .map_or(Ty::Unknown, |e| self.infer_expr(&e, None));
                 self.yield_tys.push(Vec::new());
+                let certain = it.scrutinee().is_some_and(|e| self.type_is_certain(&e));
                 if let Some(block) = it.block() {
-                    self.infer_switch_block(&block, &scrutinee, true);
+                    self.infer_switch_block(&block, &scrutinee, certain, true);
                 }
                 let results = self.yield_tys.pop().unwrap_or_default();
                 if let Some(boxed) = self.boxed_switch_result(&results) {
@@ -1740,7 +1741,8 @@ impl InferCtx<'_> {
             }
         }
         if let Some(pattern) = it.pattern() {
-            self.bind_pattern(&pattern, &matched);
+            let certain = operand.as_ref().is_some_and(|e| self.type_is_certain(e));
+            self.bind_pattern(&pattern, &matched, certain);
         }
         Ty::BOOLEAN
     }
