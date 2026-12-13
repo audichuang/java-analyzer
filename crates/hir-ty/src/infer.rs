@@ -2727,6 +2727,9 @@ impl<'a> InferCtx<'a> {
                 // `Box<String> b instanceof Box(var v)` 里的 `v` 是 String。
                 let mut components: Vec<Ty> = Vec::new();
                 let mut is_record = false;
+                // 原始类型的记录模式（选择器也推不出类型实参）：javac 擦除全部组件类型，这里的
+                // 组件类型不可靠，嵌套模式不能再拿它反推
+                let mut components_certain = selector_certain;
                 let mut not_record = false;
                 if let Ty::Class(class, args) = &record_ty {
                     if let Some(data) = class_data(self.db, *class) {
@@ -2746,6 +2749,12 @@ impl<'a> InferCtx<'a> {
                             } else {
                                 args
                             };
+                            if effective.is_empty()
+                                && class_header(self.db, *class)
+                                    .is_some_and(|d| !d.type_params.is_empty())
+                            {
+                                components_certain = false;
+                            }
                             let subst = crate::ty::Subst::for_class(self.db, *class, effective);
                             components = data
                                 .fields
@@ -2827,7 +2836,7 @@ impl<'a> InferCtx<'a> {
                     if is_record {
                         self.check_component_pattern(&sub, &component);
                     }
-                    self.bind_pattern(&sub, &component, selector_certain);
+                    self.bind_pattern(&sub, &component, components_certain);
                 }
             }
             ast::Pattern::UnnamedPattern(_) => {}
