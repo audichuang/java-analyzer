@@ -2726,6 +2726,7 @@ impl<'a> InferCtx<'a> {
                             is_record = true;
                             let selector_super = if args.is_empty() {
                                 find_super(self.db, matched, *class)
+                                    .or_else(|| self.record_type_from_selector(*class, matched))
                             } else {
                                 None
                             };
@@ -2820,6 +2821,29 @@ impl<'a> InferCtx<'a> {
             }
             ast::Pattern::UnnamedPattern(_) => {}
         }
+    }
+
+    /// 选择器是记录类的父类型时（`A<String> o` 配 `record Box<T>(T value) implements A<T>`
+    /// 的 `Box(var x)`），由 `Box<T>` 向上到选择器的类反推 `T`（JLS 18.5.5），做法同菱形按
+    /// 目标类型推断。选择器的类型实参是通配符（要捕获转换）、或有类型参数推不出来时不推，
+    /// 组件照原始类型擦除。
+    fn record_type_from_selector(&self, class: ClassId, matched: &Ty) -> Option<Ty> {
+        let Ty::Class(_, selector_args) = matched else {
+            return None;
+        };
+        if selector_args.is_empty()
+            || selector_args
+                .iter()
+                .any(|arg| arg.is_wildcard() || arg.contains_unknown())
+        {
+            return None;
+        }
+        let owner = hir_def::GenericOwner::Class(class);
+        let generic = this_ty(self.db, class);
+        let mut inference = crate::method_resolution::Inference::new(vec![owner]);
+        inference.unify_with_expected(self.db, &generic, matched);
+        let inferred = generic.subst(&inference.bindings);
+        (!inferred.mentions_params_of(owner)).then_some(inferred)
     }
 
     /// 记录模式的分量模式写了明确的类型时，它必须和组件类型能相互转换：
