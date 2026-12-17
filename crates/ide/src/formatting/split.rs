@@ -35,6 +35,13 @@ pub(super) fn joined_line_breaks(
 ) -> Vec<TextEdit> {
     use SyntaxKind::*;
     let newline = if text.contains("\r\n") { "\r\n" } else { "\n" };
+    // 单独的 `\r` 也是换行，下面按 `\n` 分行就对不上：不拆
+    if text
+        .match_indices('\r')
+        .any(|(i, _)| !text[i + 1..].starts_with('\n'))
+    {
+        return Vec::new();
+    }
     // 旧式 `case` 里的裸块（另起一行，或跟在别的语句后面）按 `case` 标签所在的行缩进，
     // 拆开后对不上：整个 `case` 和它的标签所在的行都不拆
     let mut frozen: Vec<(TextRange, TextSize)> = Vec::new();
@@ -145,15 +152,7 @@ pub(super) fn joined_line_breaks(
                 label_gap,
             );
         } else if let Some(modifiers) = ast::ModifierList::cast(node.clone()) {
-            let wraps = match node.parent().map(|p| p.kind()) {
-                Some(kind) if is_type_decl(kind) => true,
-                // 没有关键字修饰符时可能是紧挨着类型（构造器的名字）的 type-use 注解
-                Some(METHOD_DECL | FIELD_DECL | CONSTRUCTOR_DECL) => {
-                    modifiers.keywords().next().is_some()
-                }
-                _ => false,
-            };
-            if !wraps {
+            if !wraps_annotations(&modifiers) {
                 continue;
             }
             for element in node.children_with_tokens() {
@@ -175,18 +174,41 @@ pub(super) fn joined_line_breaks(
         }
     }
     let errors = parse.errors();
+    // 合并、排好序的 `case` 范围和标签，每个拆点二分查找（`frozen` 按起点排好）
+    let mut cases: Vec<TextRange> = Vec::new();
+    for (case, _) in &frozen {
+        match cases.last_mut() {
+            Some(last) if case.start() <= last.end() => *last = last.cover(*case),
+            _ => cases.push(*case),
+        }
+    }
+    let mut labels: Vec<TextSize> = frozen.iter().map(|(_, label)| *label).collect();
+    labels.sort_unstable();
     // 同一行上的拆点共用对这一行的判断：一行很长时不能每个拆点都把整行扫一遍
     let line_starts: Vec<usize> = std::iter::once(0)
         .chain(text.match_indices('\n').map(|(i, _)| i + 1))
         .collect();
+    let line_of = |offset: TextSize| line_starts.partition_point(|&s| s <= usize::from(offset)) - 1;
+    // 有语法错误、错误节点或错误 token 的行整行不拆：解析器可能把错误记在别的行上
+    let mut broken = vec![false; line_starts.len()];
+    if !errors.is_empty() {
+        let mut mark = |first: TextSize, last: TextSize| {
+            broken[line_of(first)..=line_of(last)].fill(true);
+        };
+        for error in errors {
+            mark(error.range.start(), error.range.end());
+        }
+        for element in parse.syntax_node().descendants_with_tokens() {
+            let range = element.text_range();
+            if matches!(element.kind(), ERROR | ERROR_TOKEN) && !range.is_empty() {
+                mark(range.start(), range.end() - TextSize::from(1));
+            }
+        }
+    }
     let mut line_ok: HashMap<usize, bool> = HashMap::new();
     let accepted: Vec<(TextRange, Option<TextRange>)> = before
         .iter()
         .filter_map(|(token, only_if)| {
-            let at = token.text_range().start();
-            if frozen.iter().any(|(case, _)| case.contains(at)) {
-                return None;
-            }
             let prev = prev_non_whitespace(token)?;
             // 紧跟在注释后面的不拆
             if prev.kind().is_comment() {
@@ -196,16 +218,22 @@ pub(super) fn joined_line_breaks(
             if text[gap].contains('\n') || range.is_some_and(|r| !r.contains_range(gap)) {
                 return None;
             }
-            let index = line_starts.partition_point(|&s| s <= usize::from(gap.start())) - 1;
+            let at = token.text_range().start();
+            let i = cases.partition_point(|case| case.start() <= at);
+            if i > 0 && cases[i - 1].contains(at) {
+                return None;
+            }
+            let index = line_of(gap.start());
             let ok = *line_ok.entry(index).or_insert_with(|| {
                 let end = line_starts
                     .get(index + 1)
                     .map_or(text.len(), |&next| next - 1);
                 let line = TextRange::new((line_starts[index] as u32).into(), (end as u32).into());
-                // 续行的缩进跟着原来那一行走，拆开后对不上：这一行延续到下一行时整行不拆
-                !(errors.iter().any(|e| e.range.intersect(line).is_some())
-                    || frozen.iter().any(|(_, label)| line.contains(*label))
-                    || continues_on_next_line(token, line))
+                let i = labels.partition_point(|&label| label < line.start());
+                // 续行的缩进跟着原来那一行走，拆开后对不上：续行和延续到下一行的行整行不拆
+                !(broken[index]
+                    || labels.get(i).is_some_and(|&label| line.contains(label))
+                    || continues_across_lines(token, line))
             });
             ok.then_some((gap, *only_if))
         })
@@ -245,6 +273,89 @@ pub(super) fn joined_line_breaks(
     edits
 }
 
+/// `joined_line_breaks` 的拆点都在同一行上相邻的两个 token 之间（中间只有不含换行的空白），前一个
+/// 不是注释，后一个是块、类体、`switch` 块里有内容时的 `}`，或者开始一个成员、语句、`case`、顶层
+/// 声明（这时前一个是 `;`、`{`、`}` 或 `:`），或者跟在要换行的注解后面。token 依次传进来，`prev`
+/// 是满足上面条件的前一个 token（没有就是 `None`）；全都不是时整个拆行流程可以跳过。只有
+/// `annotation` 不为空（它记着修饰符里最近一个注解）、`@`、`}` 和前一个是 `;`、`{`、`}`、`:`
+/// 的 token 需要传进来。
+pub(super) fn may_split_before(
+    prev: Option<&SyntaxToken>,
+    token: &SyntaxToken,
+    annotation: &mut Option<SyntaxNode>,
+) -> bool {
+    use SyntaxKind::*;
+    let kind = token.kind();
+    let splits = match prev.map(|p| p.kind()) {
+        // 拆点后面的 token 不是注释；前面是 `{` 的 `}`、紧跟在 `case X:` 后面的 `{` 不拆
+        None | Some(L_CURLY) if kind == R_CURLY => false,
+        _ if kind.is_trivia() => false,
+        Some(COLON) if kind == L_CURLY => false,
+        Some(_) if kind == R_CURLY => token
+            .parent()
+            .is_some_and(|p| matches!(p.kind(), CLASS_BODY | BLOCK | SWITCH_BLOCK)),
+        Some(SEMICOLON | L_CURLY | R_CURLY | COLON) => token
+            .parent_ancestors()
+            .take_while(|n| n.text_range().start() == token.text_range().start())
+            .any(|n| {
+                n.parent().is_some_and(|p| {
+                    matches!(
+                        p.kind(),
+                        COMPILATION_UNIT | CLASS_BODY | BLOCK | SWITCH_BLOCK | SWITCH_CASE
+                    )
+                })
+            }),
+        // 后面紧接着另一个注解时不再查修饰符（一行上很多注解时不用每个都查一遍）
+        Some(_) => annotation.as_ref().is_some_and(|annotation| {
+            prev.is_some_and(|p| p.text_range().end() == annotation.text_range().end())
+                && (kind == AT || wraps_before_keywords(annotation))
+        }),
+        None => false,
+    };
+    if annotation
+        .as_ref()
+        .is_some_and(|a| token.text_range().start() >= a.text_range().end())
+    {
+        *annotation = None;
+    }
+    if kind == AT {
+        if let Some(found) = token.parent().filter(|p| {
+            p.kind() == ANNOTATION && p.parent().is_some_and(|m| m.kind() == MODIFIER_LIST)
+        }) {
+            // 外层的注解还没结束（注解参数里匿名类成员、lambda 形参的注解）：少见，交给完整的判断
+            if annotation.is_some() {
+                return true;
+            }
+            *annotation = Some(found);
+        }
+    }
+    splits
+}
+
+/// 修饰符里的注解 `annotation` 是否要另起一行：在关键字修饰符前面，而且修饰的声明要拆注解。
+fn wraps_before_keywords(annotation: &SyntaxNode) -> bool {
+    annotation
+        .parent()
+        .and_then(ast::ModifierList::cast)
+        .is_some_and(|m| {
+            wraps_annotations(&m)
+                && m.keywords()
+                    .next()
+                    .is_none_or(|k| k.text_range().start() > annotation.text_range().start())
+        })
+}
+
+/// 方法、字段、构造器、类型声明前面的注解是否各占一行：没有关键字修饰符时可能是紧挨着类型
+/// （构造器的名字）的 type-use 注解，不拆。
+fn wraps_annotations(modifiers: &ast::ModifierList) -> bool {
+    use SyntaxKind::*;
+    match modifiers.syntax().parent().map(|p| p.kind()) {
+        Some(kind) if is_type_decl(kind) => true,
+        Some(METHOD_DECL | FIELD_DECL | CONSTRUCTOR_DECL) => modifiers.keywords().next().is_some(),
+        _ => false,
+    }
+}
+
 /// 选区 `range` 在插入 `breaks` 之后的文本里的位置（`breaks` 都完全落在选区里或选区外）。
 /// 起点上的空白（可能为空）换成的换行算在选区里，选区仍从原来那一行开始。
 pub(super) fn range_after_breaks(range: TextRange, breaks: &[TextEdit]) -> TextRange {
@@ -262,13 +373,24 @@ pub(super) fn range_after_breaks(range: TextRange, breaks: &[TextEdit]) -> TextR
 /// `line` 的最后一段是否延续到下一行：行尾没有结束语句 / 声明，行里有没闭合的 `(` / `[`
 /// （形参、实参之间的逗号对 `terminates` 来说也算结束），或者行首、行尾在跨行的 token（块注释、
 /// 文本块）里（同 `wrap::line_breaks`）。
-fn continues_on_next_line(token: &SyntaxToken, line: TextRange) -> bool {
+/// 这一行延续到下一行，或者从上一行延续下来（行首在一个没结束的语句里，以 `{` 开头的除外）。
+fn continues_across_lines(token: &SyntaxToken, line: TextRange) -> bool {
     let mut current = token.clone();
     while let Some(prev) = current.prev_token() {
         if prev.text_range().end() <= line.start() {
             break;
         }
         current = prev;
+    }
+    let first = std::iter::successors(Some(current.clone()), |t| t.next_token())
+        .take_while(|t| t.text_range().start() < line.end())
+        .find(|t| !t.kind().is_trivia());
+    let continued = first
+        .filter(|first| first.kind() != SyntaxKind::L_CURLY)
+        .and_then(|first| syntax::algo::prev_non_trivia_token(&first))
+        .is_some_and(|prev| prev.kind() == SyntaxKind::COMMA || !terminates(&prev));
+    if continued {
+        return true;
     }
     let spans = |t: &SyntaxToken| {
         t.kind() != SyntaxKind::WHITESPACE

@@ -176,6 +176,7 @@ pub(super) fn wrap_long_lines(
             range.map(|r| r.resolve(&broken)),
             options,
             true,
+            None,
         );
         current = apply(&broken, edits);
     }
