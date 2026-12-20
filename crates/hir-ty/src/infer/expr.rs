@@ -1476,7 +1476,9 @@ impl InferCtx<'_> {
                     .scrutinee()
                     .map_or(Ty::Unknown, |e| self.infer_expr(&e, None));
                 self.yield_tys.push(Vec::new());
-                let certain = it.scrutinee().is_some_and(|e| self.type_is_certain(&e));
+                let certain = it
+                    .scrutinee()
+                    .is_some_and(|e| self.pattern_selector_certain(&e));
                 if let Some(block) = it.block() {
                     self.infer_switch_block(&block, &scrutinee, certain, true);
                 }
@@ -1741,7 +1743,9 @@ impl InferCtx<'_> {
             }
         }
         if let Some(pattern) = it.pattern() {
-            let certain = operand.as_ref().is_some_and(|e| self.type_is_certain(e));
+            let certain = operand
+                .as_ref()
+                .is_some_and(|e| self.pattern_selector_certain(e));
             self.bind_pattern(&pattern, &matched, certain);
         }
         Ty::BOOLEAN
@@ -8099,7 +8103,7 @@ pub(crate) fn has_declared_type(expr: &ast::Expr) -> bool {
 }
 
 /// 局部类、匿名类以及它们里面的成员类：二进制名里 `$` 后面跟着数字。
-fn is_local_class(db: &dyn base_db::Db, class: hir_def::ClassId) -> bool {
+pub(super) fn is_local_class(db: &dyn base_db::Db, class: hir_def::ClassId) -> bool {
     class_header(db, class).is_none_or(|d| {
         d.binary_name
             .split('$')

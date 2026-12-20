@@ -803,6 +803,8 @@ pub(crate) struct InferCtx<'a> {
     /// 类型来自推断、可能不准的局部变量（`var`、隐式类型的 lambda 形参、`var` 模式等），
     /// 不拿它们的类型对参数化类型下结论
     uncertain_locals: FxHashSet<LocalId>,
+    /// 用 `var`（或 Lombok 的 `val`）声明、类型由初始化式推出的局部变量
+    inferred_type_locals: FxHashSet<LocalId>,
     /// 当前检查的目标类型本身可能不准（比如赋值的左边是 `var` 变量）
     pub(crate) target_uncertain: bool,
     /// 下一次 `finish_call` 的接收者（由调用方在推断实参之前设置）
@@ -870,6 +872,7 @@ impl<'a> InferCtx<'a> {
             local_type_names: FxHashMap::default(),
             pattern_scopes: pattern_scope::PatternScopes::default(),
             uncertain_locals: FxHashSet::default(),
+            inferred_type_locals: FxHashSet::default(),
             target_uncertain: false,
             call_receiver: CallReceiver::Uncertain,
             lambda_params_certain: false,
@@ -2264,6 +2267,9 @@ impl<'a> InferCtx<'a> {
             }
             if let Some(name) = declarator.name() {
                 let id = self.declare(&name, ty, kind);
+                if is_var {
+                    self.inferred_type_locals.insert(id);
+                }
                 if is_var && !init_certain {
                     self.uncertain_locals.insert(id);
                 }
@@ -2547,7 +2553,9 @@ impl<'a> InferCtx<'a> {
                 let scrutinee = it
                     .scrutinee()
                     .map_or(Ty::Unknown, |e| self.infer_expr(&e, None));
-                let certain = it.scrutinee().is_some_and(|e| self.type_is_certain(&e));
+                let certain = it
+                    .scrutinee()
+                    .is_some_and(|e| self.pattern_selector_certain(&e));
                 if let Some(block) = it.block() {
                     self.infer_switch_block(&block, &scrutinee, certain, false);
                 }
@@ -2703,7 +2711,7 @@ impl<'a> InferCtx<'a> {
     }
 
     /// 给模式里的绑定变量定型。`matched` 是被匹配值的类型。
-    /// `selector_certain`：`matched` 来自类型完全确定的选择器（[`Self::type_is_certain`]）。
+    /// `selector_certain`：`matched` 来自可信的选择器（[`Self::pattern_selector_certain`]）。
     fn bind_pattern(&mut self, pattern: &ast::Pattern, matched: &Ty, selector_certain: bool) {
         match pattern {
             ast::Pattern::TypePattern(it) => {
@@ -2714,7 +2722,10 @@ impl<'a> InferCtx<'a> {
                 // 选择器确定、记录实参不含通配符和原始类型时，`var` 的类型就是 javac 的类型，
                 // 和写明类型一样算确定
                 let written_var = it.ty().is_some_and(|t| lower_type(&t).is_var());
-                let certain = written_var && selector_certain && !ty.contains_unknown();
+                let certain = written_var
+                    && selector_certain
+                    && !ty.contains_unknown()
+                    && !self.mentions_local_class(&ty);
                 if let Some(name) = it.name() {
                     if name.text() != "_" {
                         let id = self.declare(&name, ty, LocalKind::Pattern);
@@ -2739,6 +2750,10 @@ impl<'a> InferCtx<'a> {
                     if let Some(data) = class_data(self.db, *class) {
                         if data.kind == ClassKind::Record {
                             is_record = true;
+                            // 局部记录可能是名字解析拿错的、已结束块里的同名类：组件类型不可靠
+                            if expr::is_local_class(self.db, *class) {
+                                components_certain = false;
+                            }
                             let selector_super = if args.is_empty() {
                                 find_super(self.db, matched, *class).or_else(|| {
                                     selector_certain
@@ -2859,6 +2874,10 @@ impl<'a> InferCtx<'a> {
     /// 目标类型推断。只在选择器类型完全确定时调用；推不出来或投影不回选择器时不推，
     /// 组件照原始类型擦除。
     fn record_type_from_selector(&self, class: ClassId, matched: &Ty) -> Option<Ty> {
+        // 局部类的名字解析不看块的作用域（已结束块里的同名局部类会遮蔽成员类）：不推，照原始类型擦除
+        if expr::is_local_class(self.db, class) {
+            return None;
+        }
         let Ty::Class(selector_class, selector_args) = matched else {
             return None;
         };
@@ -2868,6 +2887,7 @@ impl<'a> InferCtx<'a> {
             || matched.contains_unknown()
             || matched.mentions_params_where(&|_| true)
             || self.mentions_raw(matched)
+            || self.mentions_local_class(matched)
         {
             return None;
         }
@@ -2893,6 +2913,42 @@ impl<'a> InferCtx<'a> {
                 .all(|bound| is_subtype(self.db, arg, &bound.subst(&inference.bindings)))
         });
         in_bounds.then_some(inferred)
+    }
+
+    /// 记录模式的选择器类型能不能拿来反推记录实参、让 `var` 绑定算确定：只信写明类型的形参和
+    /// 局部变量。调用、字段和 `var` 变量的类型可能要经过未检查转换或原始接收者擦除，这里算出
+    /// 的不一定是 javac 的类型。
+    fn pattern_selector_certain(&self, expr: &ast::Expr) -> bool {
+        let ast::Expr::NameExpr(it) = expr else {
+            return false;
+        };
+        let Some(Resolution::Local(local)) = it
+            .name_ref()
+            .and_then(|name| self.result.resolution(name.syntax().text_range()))
+        else {
+            return false;
+        };
+        let data = &self.result.locals[*local as usize];
+        matches!(data.kind, LocalKind::Param | LocalKind::Local)
+            && !self.inferred_type_locals.contains(local)
+            && !self.uncertain_locals.contains(local)
+            && !self.mentions_local_class(&data.ty)
+    }
+
+    /// 类型里有局部类或匿名类：局部类的名字解析不看块的作用域，可能拿到已结束块里的同名类。
+    fn mentions_local_class(&self, ty: &Ty) -> bool {
+        match ty {
+            Ty::Class(class, args) => {
+                expr::is_local_class(self.db, *class)
+                    || args.iter().any(|a| self.mentions_local_class(a))
+            }
+            Ty::Array(element) => self.mentions_local_class(element),
+            Ty::Wildcard(crate::ty::Wildcard::Extends(b) | crate::ty::Wildcard::Super(b)) => {
+                self.mentions_local_class(b)
+            }
+            Ty::Intersection(parts) => parts.iter().any(|p| self.mentions_local_class(p)),
+            _ => false,
+        }
     }
 
     /// 记录模式的分量模式写了明确的类型时，它必须和组件类型能相互转换：

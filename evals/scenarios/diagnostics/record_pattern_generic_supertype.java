@@ -54,6 +54,22 @@ class Main {
     }
     record Wrap<T>(Box<String> inner, T tag) {}
 
+    record R<T>(Object v) implements A<T> {}
+
+    record Data(List<String> data) {}
+
+    List<String> componentsFromEndedLocal(Object o) {
+        { record Data(List<Integer> data) {} }
+        if (o instanceof Data(var x)) return x;
+        return null;
+    }
+
+    Object shadowedByEndedLocal(A<String> o) {
+        { record R<T>(T v) implements A<T> {} }
+        if (o instanceof R(var x)) return (Integer) x;
+        return null;
+    }
+
     void wildcardSelector(Box<? extends Number> b) {
         if (b instanceof Box(var v)) {
             Number n = v;

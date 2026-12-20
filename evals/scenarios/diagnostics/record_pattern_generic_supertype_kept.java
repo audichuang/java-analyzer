@@ -18,6 +18,13 @@ class Main {
         return 0;
     }
 
+    static A<String> fromList(java.util.List<String> list) { return null; }
+
+    int unchecked(java.util.List raw) {
+        if (fromList(raw) instanceof Box(var x)) return x./*@unchecked*/length();
+        return 0;
+    }
+
     void mismatch(A<String> o) {
         if (o instanceof Box(var x)) {
             Integer i = /*@mismatch*/x;
@@ -37,6 +44,7 @@ class Main {
 //? diag unresolved-method super
 //? diag unresolved-method raw
 //? diag unresolved-method free
+//? diag unresolved-method unchecked
 //? diag type-mismatch mismatch
 //? diag type-mismatch listassign
 //? diag type-mismatch listreturn
