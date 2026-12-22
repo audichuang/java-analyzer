@@ -1359,26 +1359,45 @@ fn uninitialized_reads(
         let Some(declarator) = declarator else {
             continue;
         };
-        if declarator.initializer().is_some() {
-            continue;
-        }
-        // 只处理直接写在块里的 `T x;`（for 的初始化部分、switch 分支里的声明不处理）
-        let Some(decl) = declarator
-            .syntax()
-            .parent()
-            .filter(|p| p.kind() == SyntaxKind::LOCAL_VAR_DECL)
-        else {
-            continue;
-        };
-        if decl.parent().is_none_or(|p| p.kind() != SyntaxKind::BLOCK) {
-            continue;
-        }
-
-        let refs: FxHashSet<TextRange> = result
-            .resolutions()
-            .filter(|(_, resolution)| matches!(resolution, hir::Resolution::Local(id) if *id as usize == idx))
-            .map(|(range, _)| range)
-            .collect();
+        let is_read = |resolution: &hir::Resolution| matches!(resolution, hir::Resolution::Local(id) if *id as usize == idx);
+        // 有初值的变量只在自己的初值里可能还没赋值（`int x = x + 1;`）
+        let (nodes, refs): (Vec<SyntaxNode>, FxHashSet<TextRange>) =
+            if let Some(init) = declarator.initializer() {
+                let refs = init
+                    .syntax()
+                    .descendants()
+                    .filter(|n| n.kind() == SyntaxKind::NAME_REF)
+                    .map(|n| n.text_range())
+                    .filter(|range| result.resolution(*range).is_some_and(is_read))
+                    .collect();
+                (vec![init.syntax().clone()], refs)
+            } else {
+                // 只处理直接写在块里的 `T x;`（for 的初始化部分、switch 分支里的声明不处理）
+                let Some(decl) = declarator
+                    .syntax()
+                    .parent()
+                    .filter(|p| p.kind() == SyntaxKind::LOCAL_VAR_DECL)
+                else {
+                    continue;
+                };
+                if decl.parent().is_none_or(|p| p.kind() != SyntaxKind::BLOCK) {
+                    continue;
+                }
+                let refs = result
+                    .resolutions()
+                    .filter(|(_, resolution)| is_read(resolution))
+                    .map(|(range, _)| range)
+                    .collect();
+                // 同一条声明里靠后的声明符（`int a, b = a;`），然后是后面的语句
+                let nodes = decl
+                    .children()
+                    .filter(|c| c.text_range().start() > declarator.syntax().text_range().end())
+                    .chain(std::iter::successors(decl.next_sibling(), |stmt| {
+                        stmt.next_sibling()
+                    }))
+                    .collect();
+                (nodes, refs)
+            };
         if refs.is_empty() {
             continue;
         }
@@ -1393,17 +1412,8 @@ fn uninitialized_reads(
             labeled_breaks: Vec::new(),
             jumps: Vec::new(),
         };
-        // 同一条声明里靠后的声明符（`int a, b = a;`）
-        for later in decl
-            .children()
-            .filter(|c| c.text_range().start() > declarator.syntax().text_range().end())
-        {
-            analysis.expr(&later);
-        }
-        let mut next = decl.next_sibling();
-        while let Some(stmt) = next {
-            analysis.expr(&stmt);
-            next = stmt.next_sibling();
+        for node in &nodes {
+            analysis.expr(node);
         }
         for range in analysis.bad_reads {
             out.push(Diagnostic {

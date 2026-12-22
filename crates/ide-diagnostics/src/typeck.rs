@@ -739,6 +739,7 @@ fn not_effectively_final(
         if let Some(id) = local_of(&name) {
             if resolved_between(&name, result.local(id).decl_range)
                 && !may_be_unreachable(db, result, body, &target)
+                && !thrown_away_in_own_initializer(&target, result.local(id).decl_range)
             {
                 assigned.insert(id);
             }
@@ -831,6 +832,23 @@ fn not_effectively_final(
             message.to_owned(),
         ));
     }
+}
+
+/// 变量在自己的初值里赋值、随后抛出异常（`int x = c ? 1 : switch (n) { default -> { x = 2; throw e; } }`）：
+/// 初值算完时没有赋过别的值，变量仍然是 effectively final。
+fn thrown_away_in_own_initializer(target: &SyntaxNode, decl_range: TextRange) -> bool {
+    let mut throws = false;
+    for node in target.ancestors() {
+        if node.text_range().contains_range(decl_range) {
+            return throws && node.kind() == SyntaxKind::VARIABLE_DECLARATOR;
+        }
+        throws |= node.kind() == SyntaxKind::BLOCK
+            && node
+                .children()
+                .last()
+                .is_some_and(|last| last.kind() == SyntaxKind::THROW_STMT);
+    }
+    false
 }
 
 /// try-with-resources 的表达式形式（JLS §14.20.3）：只能是对 final / effectively final

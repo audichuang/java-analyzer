@@ -2112,6 +2112,12 @@ impl InferCtx<'_> {
         {
             return Value::Ty(Ty::Unknown);
         }
+        if let Some(local) = self.own_initializer_local(name_ref, &name) {
+            self.result
+                .resolutions
+                .insert(range, Resolution::Local(local));
+            return Value::Ty(self.result.locals[local as usize].ty.clone());
+        }
         if self.can_report_unqualified(false) {
             self.diagnostic(range, InferDiagnosticKind::UnresolvedName { name });
         }

@@ -9022,6 +9022,78 @@ class Main {
         assert_eq!(assigns, ["f", "f"], "{diags:?}");
     }
 
+    /// 局部变量的作用域包含自己的初值（JLS §6.3）：赋值合法，赋值前读取报未初始化。
+    #[test]
+    fn local_used_in_its_own_initializer() {
+        let diags = check(
+            r#"
+class Main {
+    int field;
+    static void run(Runnable r) {}
+    void valid(boolean c, int n) {
+        int a = a = 1;
+        int b = (b = 1) + b;
+        int d = c ? (d = 1) : (d = 2);
+        int e = c && (e = 1) > 0 ? e : 2;
+        int f = switch (n) { case 1 -> f = 5; default -> { f = 3; yield f; } };
+        for (int i = i = 0; i < 3; i++) { }
+        int g = 1, h = h = g;
+        run(() -> { int x = x = 1; });
+        int thrown = c ? 1 : switch (n) { case 1 -> 7; default -> { thrown = 2; throw new RuntimeException(); } };
+        run(() -> { int x = thrown; });
+        int field = field = 1;
+    }
+    void invalid(boolean c, int n) {
+        int j = j + 1;
+        int k = k += 1;
+        int l = c ? (l = 1) : l;
+        int m = \u006d;
+        for (int o = o + 1; o < 3; o++) { }
+        switch (n) { case 1: int p = p; break; default: }
+        run(() -> { int q = q; });
+        int r = r = "s";
+        int s = s = 1;
+        run(() -> { int x = s; });
+        Runnable t = () -> t.run();
+        var u = u = 1;
+        final int v = v = 1;
+    }
+}
+"#,
+        );
+        let errors: Vec<(DiagnosticCode, &str)> = diags
+            .iter()
+            .filter(|(code, _)| {
+                matches!(
+                    code,
+                    DiagnosticCode::UninitializedVariable
+                        | DiagnosticCode::UnresolvedName
+                        | DiagnosticCode::TypeMismatch
+                        | DiagnosticCode::NotEffectivelyFinal
+                )
+            })
+            .map(|(code, text)| (*code, text.as_str()))
+            .collect();
+        assert_eq!(
+            errors,
+            [
+                (DiagnosticCode::UninitializedVariable, "j"),
+                (DiagnosticCode::UninitializedVariable, "k"),
+                (DiagnosticCode::UninitializedVariable, "l"),
+                (DiagnosticCode::UninitializedVariable, "\\u006d"),
+                (DiagnosticCode::UninitializedVariable, "o"),
+                (DiagnosticCode::UninitializedVariable, "p"),
+                (DiagnosticCode::UninitializedVariable, "q"),
+                (DiagnosticCode::TypeMismatch, "\"s\""),
+                (DiagnosticCode::NotEffectivelyFinal, "s"),
+                (DiagnosticCode::UnresolvedName, "t"),
+                (DiagnosticCode::UnresolvedName, "u"),
+                (DiagnosticCode::UnresolvedName, "v"),
+            ],
+            "{diags:?}"
+        );
+    }
+
     /// 断言里的赋值不算数（#290）：之后重复赋值照报，只靠断言赋值的构造器仍算没初始化；
     /// 消息只在条件为假时求值并抛出，之后的状态按“断言没执行”算。
     #[test]

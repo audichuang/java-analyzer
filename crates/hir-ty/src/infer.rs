@@ -805,6 +805,8 @@ pub(crate) struct InferCtx<'a> {
     /// 类型来自推断、可能不准的局部变量（`var`、隐式类型的 lambda 形参、`var` 模式等），
     /// 不拿它们的类型对参数化类型下结论
     uncertain_locals: FxHashSet<LocalId>,
+    /// 正在推断初值的局部变量声明（由外到内）和声明的类型，见 [`Self::own_initializer_local`]
+    declaring: Vec<(ast::VariableDeclarator, Ty)>,
     /// 当前检查的目标类型本身可能不准（比如赋值的左边是 `var` 变量）
     pub(crate) target_uncertain: bool,
     /// 下一次 `finish_call` 的接收者（由调用方在推断实参之前设置）
@@ -874,6 +876,7 @@ impl<'a> InferCtx<'a> {
             local_type_names: FxHashMap::default(),
             pattern_scopes: pattern_scope::PatternScopes::default(),
             uncertain_locals: FxHashSet::default(),
+            declaring: Vec::new(),
             target_uncertain: false,
             call_receiver: CallReceiver::Uncertain,
             lambda_params_certain: false,
@@ -1070,6 +1073,45 @@ impl<'a> InferCtx<'a> {
             scope.insert(scope_key(text), id);
         }
         id
+    }
+
+    /// 局部变量的作用域包含自己的初值（JLS §6.3）：`int x = x = 1;`。
+    /// 只给别处都找不到的名字用；有同名字段时仍然解析到字段。lambda 和类体里引用正在声明的
+    /// 变量、`final` 和 `var` 变量在初值里引用自己，javac 都不接受，照旧报找不到。
+    fn own_initializer_local(&mut self, name_ref: &ast::NameRef, name: &Name) -> Option<LocalId> {
+        let (declarator, ty) = self
+            .declaring
+            .iter()
+            .rev()
+            .find(|(declarator, _)| declarator.name().is_some_and(|n| n.text() == *name))?;
+        let deferred = name_ref
+            .syntax()
+            .ancestors()
+            .take_while(|node| node != declarator.syntax())
+            .any(|node| {
+                matches!(
+                    node.kind(),
+                    SyntaxKind::LAMBDA_EXPR | SyntaxKind::CLASS_BODY
+                )
+            });
+        if deferred {
+            return None;
+        }
+        let decl_range = declarator.name()?.syntax().text_range();
+        let ty = ty.clone();
+        if let Some(&id) = self.result.local_decls.get(&decl_range) {
+            return Some(id);
+        }
+        // 先登记，推断完初值后 `declare` 复用同一个 id 并放进作用域
+        let id = self.result.locals.len() as LocalId;
+        self.result.locals.push(LocalData {
+            name: name.clone(),
+            ty,
+            decl_range,
+            kind: LocalKind::Local,
+        });
+        self.result.local_decls.insert(decl_range, id);
+        Some(id)
     }
 
     /// 匿名类 / 局部类自己声明的方法。
@@ -2279,7 +2321,17 @@ impl<'a> InferCtx<'a> {
                 if is_var {
                     self.no_target_expr = Some(init.syntax().text_range());
                 }
+                let binds_itself = !is_var
+                    && !decl
+                        .modifier_list()
+                        .is_some_and(|m| m.has(SyntaxKind::FINAL_KW));
+                if binds_itself {
+                    self.declaring.push((declarator.clone(), declared.clone()));
+                }
                 let actual = self.infer_expr(&init, expected);
+                if binds_itself {
+                    self.declaring.pop();
+                }
                 if is_var {
                     init_certain = self.type_is_certain(&init);
                     // `var x = new T() { ... }`：变量的类型是匿名类本身；没有登记成类的匿名类

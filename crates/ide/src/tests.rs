@@ -1610,6 +1610,18 @@ fn rename_local_variable() {
 }
 
 #[test]
+fn rename_local_variable_used_in_its_own_initializer() {
+    let fx = fixture(
+        "class Main {\n    int f() {\n        int x = $0x = 1;\n        return x;\n    }\n}\n",
+    );
+    let change = crate::rename::rename(&fx.db, position(&fx), "total").unwrap();
+    assert_eq!(
+        apply_change(&fx, &change)[0].1,
+        "class Main {\n    int f() {\n        int total = total = 1;\n        return total;\n    }\n}\n"
+    );
+}
+
+#[test]
 fn rename_method_updates_overrides_and_callers() {
     let fx = fixture(
         r#"
