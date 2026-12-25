@@ -181,6 +181,8 @@ struct RawPom {
     deps: Vec<RawDep>,
     /// 激活的 profile 里也声明了依赖，已经并进 `deps`
     profile_deps: bool,
+    /// 有 profile 按 `<activation><file>` 激活：读出来的内容取决于正在构建的模块在哪个目录
+    file_profiles: bool,
     managed: Vec<RawDep>,
     source_dir: Option<String>,
     test_source_dir: Option<String>,
@@ -818,13 +820,25 @@ fn read_raw_pom_as(path: &Path, role: PomRole) -> Option<RawPom> {
     read_raw_pom_at(path, role, Some(0))
 }
 
+/// POM 所在的目录。
+fn pom_dir(path: &Path) -> &Path {
+    path.parent().unwrap_or(Path::new("."))
+}
+
 /// `depth`：补全 parent 坐标时往上读了几层本地父 POM（防止互相指向的 POM 无限递归）；
 /// `None` 时不补。
 fn read_raw_pom_at(path: &Path, role: PomRole, depth: Option<u32>) -> Option<RawPom> {
-    parse_raw_pom(path, &xml::read(path)?, role, depth)
+    parse_raw_pom(path, &xml::read(path)?, role, depth, pom_dir(path))
 }
 
-fn parse_raw_pom(path: &Path, content: &str, role: PomRole, depth: Option<u32>) -> Option<RawPom> {
+/// `basedir`：正在构建的模块的目录，`<activation><file>` 按它判断。读父 POM 时是子模块的目录，不是父 POM 的。
+fn parse_raw_pom(
+    path: &Path,
+    content: &str,
+    role: PomRole,
+    depth: Option<u32>,
+    basedir: &Path,
+) -> Option<RawPom> {
     let root = xml::parse(content)?;
     if root.name != "project" {
         return None;
@@ -869,7 +883,6 @@ fn parse_raw_pom(path: &Path, content: &str, role: PomRole, depth: Option<u32>) 
         }
     }
     if let Some(profiles) = root.child("profiles") {
-        let dir = path.parent().unwrap_or(Path::new("."));
         // 和 Maven 一样，没写 `<id>` 的 profile 的 id 是 `default`
         let profiles: Vec<(&XmlNode, String)> = profiles
             .children_named("profile")
@@ -878,6 +891,9 @@ fn parse_raw_pom(path: &Path, content: &str, role: PomRole, depth: Option<u32>) 
                 (profile, id)
             })
             .collect();
+        pom.file_profiles = profiles
+            .iter()
+            .any(|(profile, _)| profile.path(&["activation", "file"]).is_some());
         // `-P` 只作用于工程自己的 POM；`!id` 停用的 profile 不管激活条件和 `activeByDefault` 都不生效。
         // 每个 profile 带上是否被 `-P` 激活
         let profiles: Vec<(&XmlNode, bool)> = match role {
@@ -900,7 +916,7 @@ fn parse_raw_pom(path: &Path, content: &str, role: PomRole, depth: Option<u32>) 
                 *explicit
                     || profile
                         .child("activation")
-                        .is_some_and(|activation| activation_matches(activation, dir, role))
+                        .is_some_and(|activation| activation_matches(activation, basedir, role))
             })
             .map(|(profile, _)| *profile)
             .collect();
@@ -1530,6 +1546,8 @@ struct Effective {
     artifact: String,
     version: String,
     dir: PathBuf,
+    /// 它或它的父 POM 有 [`RawPom::file_profiles`]
+    file_profiles: bool,
     properties: FxHashMap<String, String>,
     deps: Vec<RawDep>,
     managed: ManagedTable,
@@ -1906,7 +1924,9 @@ struct Resolver {
     /// reactor 里的模块：坐标 → pom.xml 路径
     reactor: FxHashMap<Coord, PathBuf>,
     /// (pom.xml 路径, 按什么身份读) → 有效 POM：几种读法的用户属性优先级和 `-P` 不同
-    cache: FxHashMap<(PathBuf, PomRole), Option<Arc<Effective>>>,
+    ///
+    /// 第三项只在 POM 或它的父 POM 有 [`RawPom::file_profiles`] 时有：正在构建的模块的目录
+    cache: FxHashMap<(PathBuf, PomRole, Option<PathBuf>), Option<Arc<Effective>>>,
     messages: Vec<String>,
     missing: FxHashSet<MissingArtifact>,
     /// 遇到缺件的次数（同一个构件重复算）：判断某个模块有没有缺件用
@@ -2152,10 +2172,15 @@ impl Resolver {
     /// 它带进来的依赖全都没了，也不报缺件。工程自己的 POM 和找工程用的仍照 [`xml::read`]。
     /// 和 Maven 一样只给工作区里的 POM 补全 parent 缺的坐标，本地仓库里的不补。
     fn read_raw_pom_as(&self, path: &Path, role: PomRole) -> Option<RawPom> {
+        self.read_raw_pom_in(path, role, pom_dir(path))
+    }
+
+    /// `basedir` 见 [`parse_raw_pom`]。
+    fn read_raw_pom_in(&self, path: &Path, role: PomRole, basedir: &Path) -> Option<RawPom> {
         if path.starts_with(&self.repo) {
-            parse_raw_pom(path, &xml::read_lossy(path)?, role, None)
+            parse_raw_pom(path, &xml::read_lossy(path)?, role, None, basedir)
         } else {
-            read_raw_pom_as(path, role)
+            parse_raw_pom(path, &xml::read(path)?, role, Some(0), basedir)
         }
     }
 
@@ -2242,7 +2267,7 @@ impl Resolver {
 
     /// 工程自己的有效 POM（reactor 模块和它们的父 POM）。
     fn effective(&mut self, pom_path: &Path, depth: u32) -> Option<Arc<Effective>> {
-        self.effective_as(pom_path, depth, PomRole::Project)
+        self.effective_as(pom_path, depth, PomRole::Project, pom_dir(pom_path))
     }
 
     fn effective_as(
@@ -2250,6 +2275,7 @@ impl Resolver {
         pom_path: &Path,
         depth: u32,
         role: PomRole,
+        basedir: &Path,
     ) -> Option<Arc<Effective>> {
         // 没有 `-P` 和 `settings.xml` 的属性时导入的 BOM 和工程自己的 POM 读出来一样，共用缓存
         let role = match role {
@@ -2261,13 +2287,23 @@ impl Resolver {
             }
             role => role,
         };
-        let key = (pom_path.to_path_buf(), role);
+        let mut key = (pom_path.to_path_buf(), role, None);
+        if let Some(cached) = self.cache.get(&key) {
+            return cached.clone();
+        }
+        key.2 = Some(basedir.to_path_buf());
         if let Some(cached) = self.cache.get(&key) {
             return cached.clone();
         }
         // 先占位，遇到循环的父子关系时直接返回 None
         self.cache.insert(key.clone(), None);
-        let result = self.compute_effective(pom_path, depth, role).map(Arc::new);
+        let result = self
+            .compute_effective(pom_path, depth, role, basedir)
+            .map(Arc::new);
+        if !result.as_ref().is_some_and(|eff| eff.file_profiles) {
+            self.cache.remove(&key);
+            key.2 = None;
+        }
         self.cache.insert(key, result.clone());
         result
     }
@@ -2277,12 +2313,13 @@ impl Resolver {
         pom_path: &Path,
         depth: u32,
         role: PomRole,
+        basedir: &Path,
     ) -> Option<Effective> {
         if depth > 32 {
             return None;
         }
-        let raw = self.read_raw_pom_as(pom_path, role)?;
-        let dir = pom_path.parent().unwrap_or(Path::new(".")).to_path_buf();
+        let raw = self.read_raw_pom_in(pom_path, role, basedir)?;
+        let dir = pom_dir(pom_path).to_path_buf();
 
         let parent = raw.parent.as_ref().and_then(|p| {
             let relative = p.relative_path.as_deref().unwrap_or("../pom.xml");
@@ -2313,7 +2350,11 @@ impl Resolver {
                 );
                 self.repo_pom(&coord.group, &coord.artifact, &version)
             };
-            let parent = self.effective_as(&path, depth + 1, role);
+            let basedir = match role {
+                PomRole::Project | PomRole::Module => basedir,
+                PomRole::Import | PomRole::Descriptor => pom_dir(&path),
+            };
+            let parent = self.effective_as(&path, depth + 1, role, basedir);
             if parent.is_none() && !local_matches && !path.is_file() {
                 self.missing.insert(MissingArtifact {
                     group: p.group.clone(),
@@ -2347,7 +2388,9 @@ impl Resolver {
             ..Effective::default()
         };
         eff.files.push(pom_path.to_path_buf());
+        eff.file_profiles = raw.file_profiles;
         if let Some(parent) = &parent {
+            eff.file_profiles |= parent.file_profiles;
             eff.files.extend(parent.files.iter().cloned());
             eff.properties = parent.properties.clone();
             eff.raw_deps = parent.raw_deps.clone();
@@ -2465,7 +2508,7 @@ impl Resolver {
                 PomRole::Project | PomRole::Module | PomRole::Import => PomRole::Import,
                 PomRole::Descriptor => PomRole::Descriptor,
             };
-            match self.effective_as(&path, depth + 1, bom_role) {
+            match self.effective_as(&path, depth + 1, bom_role, pom_dir(&path)) {
                 Some(imported) => {
                     eff.incomplete |= imported.incomplete;
                     if imported.invalid {
@@ -2659,7 +2702,7 @@ impl Resolver {
         } else {
             PomRole::Descriptor
         };
-        let Some(dep_pom) = self.effective_as(&pom_path, 0, role) else {
+        let Some(dep_pom) = self.effective_as(&pom_path, 0, role, pom_dir(&pom_path)) else {
             return;
         };
         if dep_pom.invalid {
@@ -4849,6 +4892,64 @@ mod tests {
     /// 激活的 profile 里的 `<dependencyManagement>` / `<dependencies>` 和工程本身的声明是同一个构件时，
     /// 用 profile 里的那条（`org.xmlunit:xmlunit-parent` 在按 JDK 激活的 profile 里
     /// 覆盖了 `mockito-core` 的受管版本），不是留下工程本身的那条。
+    /// 父 POM 里按 `<file>` 激活的 profile 看的是正在构建的模块的目录，和用 Maven 3.9 的
+    /// `help:active-profiles` 看到的一样
+    #[test]
+    fn file_activation_in_a_parent_pom_uses_the_directory_of_the_module() {
+        let dir = temp_dir("profile-basedir");
+        let profile = |id: &str, file: &str| {
+            format!(
+                "<profile><id>{id}</id><activation><file>{file}</file></activation>\
+                 <properties><{id}>on</{id}></properties></profile>"
+            )
+        };
+        write(
+            &dir.join("pom.xml"),
+            &format!(
+                "<project><groupId>g</groupId><artifactId>parent</artifactId><version>1</version>\
+                 <packaging>pom</packaging><profiles>{}{}{}{}\
+                 <profile><id>default</id><activation><activeByDefault>true</activeByDefault>\
+                 </activation><properties><default>on</default></properties></profile>\
+                 </profiles></project>",
+                profile("exists", "<exists>marker</exists>"),
+                profile("missing", "<missing>marker</missing>"),
+                profile("based", "<exists>${basedir}/marker</exists>"),
+                profile("root", "<exists>root-only</exists>"),
+            ),
+        );
+        write(&dir.join("root-only"), "");
+        write(&dir.join("with/marker"), "");
+        for name in ["with", "without"] {
+            // 中间再隔一层没有 profile 的父 POM
+            write(
+                &dir.join(format!("{name}/pom.xml")),
+                &format!(
+                    "<project><parent><groupId>g</groupId><artifactId>middle</artifactId>\
+                     <version>1</version><relativePath>../middle/pom.xml</relativePath></parent>\
+                     <artifactId>{name}</artifactId></project>"
+                ),
+            );
+        }
+        write(
+            &dir.join("middle/pom.xml"),
+            "<project><parent><groupId>g</groupId><artifactId>parent</artifactId>\
+             <version>1</version></parent><artifactId>middle</artifactId>\
+             <packaging>pom</packaging></project>",
+        );
+        let mut resolver = resolver(dir.join("repo"));
+        let mut active = |pom: &str| -> Vec<&str> {
+            let eff = resolver.effective(&dir.join(pom), 0).unwrap();
+            ["exists", "missing", "based", "root", "default"]
+                .into_iter()
+                .filter(|id| eff.properties.contains_key(*id))
+                .collect()
+        };
+        assert_eq!(active("pom.xml"), ["missing", "root"]);
+        assert_eq!(active("with/pom.xml"), ["exists", "based"]);
+        assert_eq!(active("without/pom.xml"), ["missing"]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn active_profile_overrides_same_dependency_declarations() {
         let dir = temp_dir("profile-managed");
