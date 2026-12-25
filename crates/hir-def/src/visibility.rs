@@ -22,6 +22,7 @@ use base_db::{
     Workspace,
 };
 use rustc_hash::{FxHashMap, FxHashSet};
+use smol_str::SmolStr;
 
 use crate::{
     class_header, class_in_origin, file_scope, has_copies, lookup_class, package_classes,
@@ -89,10 +90,40 @@ const RANK_DEPENDENCY: u32 = 1 << 23;
 const RANK_UNRESTRICTED: u32 = 1 << 24;
 const RANK_SHARED: u32 = 1 << 25;
 
+impl VisibilityIndex {
+    /// 模块 `module`（`test`：测试代码）编译时 `binary_name` 是哪一份。
+    fn first_copy(
+        &self,
+        db: &dyn Db,
+        platform: Platform,
+        module: ModuleId,
+        test: bool,
+        binary_name: &str,
+    ) -> Option<ClassOrigin> {
+        let sight = &self.modules.get(module.0 as usize)?[test as usize];
+        let index = source_class_index(db, platform);
+        let class_paths = workspace(db).class_paths(db);
+        let origins = index
+            .declarations(binary_name)
+            .map(|(file, idx)| ClassOrigin::Source { file, idx })
+            .chain(
+                class_paths
+                    .containers_of(platform.index(), binary_name)
+                    .map(|container| ClassOrigin::Binary { container }),
+            );
+        let (_, best) = origins
+            .filter_map(|origin| Some((sight.rank(db, module, test, origin)?, origin)))
+            .min_by_key(|(rank, _)| *rank)?;
+        Some(best)
+    }
+}
+
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct VisibilityIndex {
     /// 每个模块两份：`[主代码, 测试代码]`
     modules: Vec<[Sight; 2]>,
+    /// 依赖库的类路径容器 → 类路径上有它的 `(模块, 是否测试代码)`
+    container_users: FxHashMap<u32, Vec<(ModuleId, bool)>>,
 }
 
 /// 每个模块能看到什么。取决于工程图、类路径和哪些模块里有文件；文件增删后结果通常不变，
@@ -219,7 +250,14 @@ fn visibility_index(db: &dyn Db, ws: Workspace) -> Arc<VisibilityIndex> {
                 && sight.containers.is_superset(all_containers);
             sight
         };
-        index.modules.push([sight(false), sight(true)]);
+        let sights = [sight(false), sight(true)];
+        for (sight, test) in sights.iter().zip([false, true]) {
+            for container in sight.container_ranks.keys() {
+                let users = index.container_users.entry(*container).or_default();
+                users.push((ModuleId(idx as u32), test));
+            }
+        }
+        index.modules.push(sights);
     }
     Arc::new(index)
 }
@@ -337,7 +375,9 @@ pub fn lookup_class_from(
                 .and_then(|c| {
                     class_in_origin(db, binary_name, ClassOrigin::Binary { container: c })
                 })
-                .or_else(|| crate::binary_class(db, platform, binary_name)),
+                .or_else(|| {
+                    container.and_then(|c| lookup_class_beside(db, platform, c, binary_name))
+                }),
             _ => None,
         };
         return Some(declared.or_else(library).unwrap_or(primary));
@@ -358,19 +398,58 @@ pub fn lookup_class_from(
         }
     }
     let visibility = visibility_index(db, workspace(db));
-    let sight = &visibility.modules.get(module.0 as usize)?[test as usize];
-    let origins = index
-        .declarations(binary_name)
-        .map(|(file, idx)| ClassOrigin::Source { file, idx })
-        .chain(
-            class_paths
-                .containers_of(platform.index(), binary_name)
-                .map(|container| ClassOrigin::Binary { container }),
-        );
-    let (_, best) = origins
-        .filter_map(|origin| Some((sight.rank(db, module, test, origin)?, origin)))
-        .min_by_key(|(rank, _)| *rank)?;
+    let best = visibility.first_copy(db, platform, module, test, binary_name)?;
     class_in_origin(db, binary_name, best)
+}
+
+/// 类路径容器 `container` 里的类引用的 `binary_name` 是哪一份：用到这个容器的模块编译时看到的那一份。
+/// 几个模块看到的不是同一份时，一个 `ClassId` 表达不了，取主副本。
+pub(crate) fn lookup_class_beside(
+    db: &dyn Db,
+    platform: Platform,
+    container: u32,
+    binary_name: &str,
+) -> Option<ClassId> {
+    if !has_copies(db, platform, binary_name) {
+        return lookup_class(db, platform, binary_name);
+    }
+    copy_beside(db, workspace(db), container, SmolStr::new(binary_name))
+        .or_else(|| lookup_class(db, platform, binary_name))
+}
+
+/// 用到类路径容器 `container` 的模块里有没有看得到 `class` 的。没有模块用到它（JDK 等）时不限制。
+pub(crate) fn seen_beside(db: &dyn Db, container: u32, class: ClassId) -> bool {
+    let visibility = visibility_index(db, workspace(db));
+    let Some(users) = visibility.container_users.get(&container) else {
+        return true;
+    };
+    users
+        .iter()
+        .any(|(module, test)| visibility.modules[module.0 as usize][*test as usize].sees(db, class))
+}
+
+#[salsa::tracked]
+fn copy_beside(
+    db: &dyn Db,
+    ws: Workspace,
+    container: u32,
+    binary_name: SmolStr,
+) -> Option<ClassId> {
+    let (platform, _) = ws.class_paths(db).locate(container)?;
+    let platform = Platform::from_index(platform);
+    let visibility = visibility_index(db, ws);
+    let mut seen = visibility
+        .container_users
+        .get(&container)?
+        .iter()
+        .filter_map(|(module, test)| {
+            visibility.first_copy(db, platform, *module, *test, &binary_name)
+        });
+    let first = seen.next()?;
+    if seen.any(|other| other != first) {
+        return None;
+    }
+    class_in_origin(db, &binary_name, first)
 }
 
 /// 二进制名为 `binary_name` 的顶层类和 `from` 一起编译，或者由它依赖的模块编译（见

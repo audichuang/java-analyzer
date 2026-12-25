@@ -1409,7 +1409,9 @@ fn unresolved_qualified_names(
             },
             Prefix::Package(package, true) => {
                 let qualified = format!("{package}/{text}");
-                if let Some(class) = hir::lookup_class(db, platform, &qualified) {
+                let class = hir::lookup_class_from(db, Some(file), &qualified)
+                    .or_else(|| hir::lookup_class(db, platform, &qualified));
+                if let Some(class) = class {
                     Prefix::Class(class)
                 } else if package_exists(db, platform, &qualified) {
                     Prefix::Package(qualified, true)

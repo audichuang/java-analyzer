@@ -6613,6 +6613,191 @@ fn unimported_types_complete_from_the_module_library_version() {
     assert_eq!(classes, [("RequestBody", Some(" (web)"))]);
 }
 
+/// 依赖库里的类引用另一个库的类时，用的是编译这个模块时类路径上的那个版本，不是整个工作区的第一份。
+/// 几个模块看到不同版本时照旧取主副本。
+#[test]
+fn library_classes_refer_to_the_version_their_module_sees() {
+    use std::{
+        path::{Path, PathBuf},
+        sync::Arc,
+    };
+
+    use base_db::{
+        Dependency, DependencyTarget, LibraryData, LibraryId, ModuleData, ModuleId, ProjectGraph,
+        Scope, SourceRootKind,
+    };
+    use classfile::{access, ClassContainer, ClassPath};
+
+    use crate::{AnalysisHost, Change, DiagnosticsConfig, FileChange, FileId, FileKind};
+
+    struct Jar {
+        path: PathBuf,
+        classes: Vec<(&'static str, Vec<u8>)>,
+    }
+
+    impl ClassContainer for Jar {
+        fn display_name(&self) -> String {
+            self.path.display().to_string()
+        }
+        fn path(&self) -> &Path {
+            &self.path
+        }
+        fn class_names(&self) -> Vec<String> {
+            self.classes
+                .iter()
+                .map(|(name, _)| (*name).to_owned())
+                .collect()
+        }
+        fn read_class(&self, binary_name: &str) -> Option<Vec<u8>> {
+            let (_, bytes) = self.classes.iter().find(|(name, _)| *name == binary_name)?;
+            Some(bytes.clone())
+        }
+    }
+
+    // 只有一个公有静态字段的公有类
+    fn class(name: &str, superclass: &str, field: &str, descriptor: &str) -> Vec<u8> {
+        let mut out = vec![0xCA, 0xFE, 0xBA, 0xBE, 0, 0, 0, 52, 0, 7];
+        for (text, class_of) in [(name, 1), (superclass, 3)] {
+            out.push(1);
+            out.extend((text.len() as u16).to_be_bytes());
+            out.extend(text.as_bytes());
+            out.extend([7, 0, class_of]);
+        }
+        for text in [field, descriptor] {
+            out.push(1);
+            out.extend((text.len() as u16).to_be_bytes());
+            out.extend(text.as_bytes());
+        }
+        out.extend(access::PUBLIC.to_be_bytes());
+        out.extend([0, 2, 0, if name == "java/lang/Object" { 0 } else { 4 }]);
+        out.extend([0, 0, 0, 1]); // interfaces, fields
+        out.extend((access::PUBLIC | access::STATIC).to_be_bytes());
+        out.extend([0, 5, 0, 6, 0, 0]); // name, descriptor, attributes
+        out.extend([0; 4]); // methods, attributes
+        out
+    }
+
+    const OBJECT: &str = "java/lang/Object";
+    let uses = |ext: &'static str, sub: &'static str| {
+        vec![
+            (ext, class(ext, OBJECT, "ITEM", "Llib/Item;")),
+            (sub, class(sub, "lib/Item", "own", "I")),
+        ]
+    };
+    let jars = vec![
+        (
+            "/repo/core-1.jar",
+            vec![("lib/Item", class("lib/Item", OBJECT, "first", "I"))],
+        ),
+        (
+            "/repo/core-2.jar",
+            vec![("lib/Item", class("lib/Item", OBJECT, "second", "I"))],
+        ),
+        ("/repo/ext.jar", uses("ext/Ext", "ext/Sub")),
+        ("/repo/shared.jar", uses("shared/Ext", "shared/Sub")),
+    ];
+    let module = |name: &str, libraries: &[u32]| ModuleData {
+        name: name.to_owned(),
+        root: PathBuf::from(format!("/{name}")),
+        source_roots: Vec::new(),
+        compilations: Default::default(),
+        language_level: None,
+        api_release: None,
+        test_language_level: None,
+        preview: false,
+        dependencies: libraries
+            .iter()
+            .map(|&id| Dependency {
+                target: DependencyTarget::Library(LibraryId(id)),
+                scope: Scope::Compile,
+            })
+            .collect(),
+        output_dirs: Vec::new(),
+        encoding: None,
+        replaced_jars: Vec::new(),
+        transitive_dependencies: false,
+    };
+    let project = ProjectGraph {
+        modules: vec![module("old", &[0, 3]), module("new", &[1, 2, 3])],
+        libraries: jars
+            .iter()
+            .map(|(path, _)| LibraryData {
+                name: (*path).to_owned(),
+                jar: PathBuf::from(path),
+                sources: None,
+            })
+            .collect(),
+        ..ProjectGraph::default()
+    };
+    let jdk = ("/jdk", vec![(OBJECT, class(OBJECT, OBJECT, "unused", "I"))]);
+    let containers = jars
+        .into_iter()
+        .chain([jdk])
+        .map(|(path, classes)| {
+            Arc::new(Jar {
+                path: PathBuf::from(path),
+                classes,
+            }) as Arc<dyn ClassContainer>
+        })
+        .collect();
+
+    let sources = [
+        (
+            "/old/Old.java",
+            0,
+            "class Old { int a = shared.Ext.ITEM.first; int b = shared.Sub.first; }",
+        ),
+        (
+            "/new/New.java",
+            1,
+            "class New { int a = ext.Ext.ITEM.second; int b = ext.Sub.second; \
+             int c = ext.Ext.ITEM.first; int d = lib.Item.second; }",
+        ),
+        (
+            "/new/Shared.java",
+            1,
+            "class Shared { int a = shared.Ext.ITEM.first; }",
+        ),
+    ];
+    let mut host = AnalysisHost::new();
+    host.apply_change(Change {
+        files: sources
+            .iter()
+            .enumerate()
+            .map(|(id, &(path, module, text))| {
+                let kind = FileKind::Workspace {
+                    module: Some(ModuleId(module)),
+                    root: SourceRootKind::Main,
+                };
+                let change = FileChange::at_path(path, Arc::from(text), kind);
+                (FileId(id as u32), Some(change))
+            })
+            .collect(),
+        project: Some(Arc::new(project)),
+        class_paths: Some(Arc::new(base_db::ClassPaths::single(ClassPath::build(
+            containers,
+        )))),
+        ..Change::default()
+    });
+    let analysis = host.analysis();
+    let unresolved = |file: u32| -> Vec<&str> {
+        analysis
+            .diagnostics(FileId(file), &DiagnosticsConfig::default())
+            .unwrap()
+            .into_iter()
+            .filter(|d| d.code == ide_diagnostics::DiagnosticCode::UnresolvedField)
+            .map(|d| {
+                let text = sources[file as usize].2;
+                let end = usize::from(d.range.end());
+                &text[text[..end].rfind(" = ").unwrap() + 3..end]
+            })
+            .collect()
+    };
+    assert!(unresolved(0).is_empty(), "{:?}", unresolved(0));
+    assert_eq!(unresolved(1), ["ext.Ext.ITEM.first"]);
+    assert!(unresolved(2).is_empty(), "{:?}", unresolved(2));
+}
+
 /// 光标处某个快速修复的所有候选：（标签，应用后的文件文本）。
 fn assists_with_id(fx: &Fixture, id: &str) -> Vec<(String, String)> {
     let (_, file_id, offset) = fx.position();

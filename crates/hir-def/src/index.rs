@@ -602,8 +602,12 @@ pub fn binary_class(db: &dyn Db, platform: Platform, binary_name: &str) -> Optio
 pub fn sibling_class(db: &dyn Db, of: ClassId, binary_name: &str) -> Option<ClassId> {
     match class_origin(db, of)? {
         origin @ ClassOrigin::Source { .. } => class_in_origin(db, binary_name, origin),
-        origin @ ClassOrigin::Binary { .. } => class_in_origin(db, binary_name, origin)
-            .or_else(|| lookup_class(db, Platform::of_class(db, of), binary_name)),
+        origin @ ClassOrigin::Binary { container } => class_in_origin(db, binary_name, origin)
+            .or_else(|| {
+                let platform = Platform::of_class(db, of);
+                crate::visibility::lookup_class_beside(db, platform, container, binary_name)
+                    .filter(|class| crate::visibility::seen_beside(db, container, *class))
+            }),
     }
 }
 

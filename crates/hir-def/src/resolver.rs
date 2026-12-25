@@ -22,7 +22,10 @@ use crate::{
     },
     platform::Platform,
     signatures::{class_header, file_scope, method_type_param},
-    visibility::{borrowed_class, borrows_sources, lookup_class_from, sees_class},
+    visibility::{
+        borrowed_class, borrows_sources, lookup_class_beside, lookup_class_from, sees_class,
+    },
+    ClassOrigin,
 };
 
 /// 解析类型名时所处的位置。
@@ -676,7 +679,12 @@ pub fn lookup_class_in_scope(db: &dyn Db, scope: &TypeScope, binary_name: &str) 
     match scope.file {
         Some(file) => lookup_class_from(db, Some(file), binary_name)
             .or_else(|| lookup_class(db, platform, binary_name)),
-        None => lookup_class(db, platform, binary_name),
+        None => match scope.class.and_then(|class| class_origin(db, class)) {
+            Some(ClassOrigin::Binary { container }) => {
+                lookup_class_beside(db, platform, container, binary_name)
+            }
+            _ => lookup_class(db, platform, binary_name),
+        },
     }
 }
 
