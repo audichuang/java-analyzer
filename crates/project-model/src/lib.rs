@@ -4,6 +4,7 @@ mod eclipse;
 mod gradle;
 mod jdk;
 mod maven;
+mod maven_output;
 mod maven_settings;
 mod runtime;
 mod sources;
@@ -143,6 +144,8 @@ pub struct LoadedProject {
     pub graph: ProjectGraph,
     /// 导入过程中需要告诉用户的问题（缺失的依赖、失败的命令 …）
     pub messages: Vec<String>,
+    /// 合并完所有的根之后才写进 `messages`
+    maven_notes: maven::MavenNotes,
     /// 这些文件变化后需要重新导入
     pub build_files: Vec<PathBuf>,
     /// 解析不到的依赖构件，合并多个工作区根时用来链接另一个根里的模块
@@ -645,6 +648,7 @@ fn load_root(
     let mut coordinates = Vec::new();
     let mut versions = FxHashMap::default();
     let mut toolchain_jdk = None;
+    let mut maven_notes = maven::MavenNotes::default();
     let (kind, mut graph) = if !config.modules.is_empty() {
         (
             ProjectKind::Manual,
@@ -654,6 +658,7 @@ fn load_root(
         match maven {
             Some(import) => {
                 messages.extend(import.messages);
+                maven_notes = import.notes;
                 for module in &import.modules {
                     build_files.push(module.root.join("pom.xml"));
                 }
@@ -728,6 +733,7 @@ fn load_root(
         kind,
         graph,
         messages,
+        maven_notes,
         build_files,
         unresolved,
         coordinates,
@@ -983,6 +989,9 @@ pub fn load_window_projects(windows: &[Vec<PathBuf>], options: &LoadOptions) -> 
         }
     }
     warn_if_jdk_too_old(&merged.graph, &merged.platforms);
+    let notes = std::mem::take(&mut merged.maven_notes);
+    merged.messages.extend(notes.into_messages());
+    merged.messages = maven::distinct(merged.messages);
     merged
 }
 
@@ -1328,6 +1337,7 @@ fn load_and_merge(roots: &[PathBuf], options: &LoadOptions) -> (LoadedProject, V
             kind: ProjectKind::Plain,
             graph: ProjectGraph::default(),
             messages: Vec::new(),
+            maven_notes: maven::MavenNotes::default(),
             build_files: Vec::new(),
             unresolved: Vec::new(),
             coordinates: Vec::new(),
@@ -1369,11 +1379,8 @@ fn load_and_merge(roots: &[PathBuf], options: &LoadOptions) -> (LoadedProject, V
                 merged.coordinates.push((module, group, artifact));
             }
         }
-        for message in project.messages {
-            if !merged.messages.contains(&message) {
-                merged.messages.push(message);
-            }
-        }
+        merged.messages.extend(project.messages);
+        merged.maven_notes.merge(project.maven_notes);
         merged.versions.extend(project.versions);
         merged.build_files.extend(project.build_files);
         merged.requested_jdk = merged.requested_jdk.max(project.requested_jdk);
@@ -2910,6 +2917,27 @@ mod tests {
         );
         let (modules, runs) = import();
         assert!(modules == 3 && runs > 2, "{modules} {runs}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 同一个依赖写了两遍、都没有版本号：只提示一次。
+    #[test]
+    fn identical_messages_are_reported_once() {
+        let dir = std::env::temp_dir().join(format!("ja-same-message-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let dependency = "<dependency><groupId>g</groupId><artifactId>a</artifactId></dependency>";
+        std::fs::write(
+            dir.join("pom.xml"),
+            format!(
+                "<project><groupId>g</groupId><artifactId>app</artifactId><version>1</version>\
+                 <dependencies>{dependency}{dependency}</dependencies></project>"
+            ),
+        )
+        .unwrap();
+        let project = load_project(&dir, &LoadOptions::default());
+        let about = |m: &&String| m.contains("g:a ");
+        assert_eq!(project.messages.iter().filter(about).count(), 1);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -29,9 +29,10 @@ use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::{
     jdk::parse_feature_version,
+    maven_output::reported_error,
     maven_settings::{
         maven_command, maven_wrapper, resolved_setup, run_maven, run_maven_for_output,
-        settings_profiles, ResolvedSetup, SettingsProfiles,
+        run_maven_for_reason, settings_profiles, ResolvedSetup, SettingsProfiles,
     },
     xml::{self, XmlNode},
 };
@@ -47,7 +48,91 @@ pub struct MavenImport {
     pub toolchain_jdk: Option<u32>,
     /// 模块目录 → 模块自己的版本
     pub versions: FxHashMap<PathBuf, String>,
+    pub(crate) notes: MavenNotes,
     facts: CombineFacts,
+}
+
+/// 缺的构件和失败的 Maven 运行：同一次导入的所有工程合起来各提示一条。
+#[derive(Debug, Default)]
+pub(crate) struct MavenNotes {
+    /// 本地仓库里没有的构件
+    missing: Vec<String>,
+    /// Maven 没有给出依赖的模块
+    failed: Vec<String>,
+    /// Maven 说的失败原因
+    reasons: Vec<String>,
+}
+
+impl MavenNotes {
+    /// 提示里最多列几个构件、几个模块、几个原因
+    const ARTIFACTS: usize = 10;
+    const MODULES: usize = 5;
+    const REASONS: usize = 3;
+
+    pub(crate) fn merge(&mut self, other: MavenNotes) {
+        self.missing.extend(other.missing);
+        self.failed.extend(other.failed);
+        self.reasons.extend(other.reasons);
+    }
+
+    pub(crate) fn into_messages(self) -> Vec<String> {
+        let mut messages = Vec::new();
+        let missing = distinct(self.missing);
+        if missing.len() > Self::ARTIFACTS {
+            tracing::info!("本地仓库里没有：{}", missing.join("、"));
+        }
+        match missing.as_slice() {
+            [] => {}
+            [key] => messages.push(base_db::tr!(
+                "本地仓库里没有 {key}",
+                "{key} is not in the local repository"
+            )),
+            _ => messages.push(base_db::tr!(
+                "本地仓库里没有这 {} 个依赖：\n{}",
+                "{} dependencies are not in the local repository:\n{}",
+                missing.len(),
+                shortened(&missing, Self::ARTIFACTS, "\n")
+            )),
+        }
+        let failed = distinct(self.failed);
+        if failed.len() > Self::MODULES {
+            tracing::info!("调用 mvn 解析依赖失败的模块：{}", failed.join("、"));
+        }
+        if !failed.is_empty() {
+            let mut message = base_db::tr!(
+                "调用 mvn 解析 {} 的依赖失败",
+                "Running mvn to resolve the dependencies of {} failed",
+                shortened(&failed, Self::MODULES, ", ")
+            );
+            let reasons = distinct(self.reasons);
+            if !reasons.is_empty() {
+                message.push_str(":\n");
+                message.push_str(&shortened(&reasons, Self::REASONS, "\n"));
+            }
+            messages.push(message);
+        }
+        messages
+    }
+}
+
+/// 去掉重复的，保持顺序。
+pub(crate) fn distinct(mut items: Vec<String>) -> Vec<String> {
+    let mut seen = FxHashSet::default();
+    items.retain(|item| seen.insert(item.clone()));
+    items
+}
+
+fn shortened(items: &[String], limit: usize, separator: &str) -> String {
+    let mut text = items[..items.len().min(limit)].join(separator);
+    if items.len() > limit {
+        text.push_str(separator);
+        text.push_str(&base_db::tr!(
+            "……还有 {} 个",
+            "… and {} more",
+            items.len() - limit
+        ));
+    }
+    text
 }
 
 /// 判断一个工程能不能和别的工程合并运行 `dependency:list` 要用的事实（见 [`can_share_run`]）。
@@ -1953,6 +2038,8 @@ struct Resolver {
     cache: FxHashMap<(PathBuf, PomRole), Option<Arc<Effective>>>,
     messages: Vec<String>,
     missing: FxHashSet<MissingArtifact>,
+    /// `missing` 里要提示的，写成给用户看的样子
+    missing_names: Vec<String>,
     /// 遇到缺件的次数（同一个构件重复算）：判断某个模块有没有缺件用
     missing_hits: usize,
     /// 见 [`CombineFacts::repository_modules`]
@@ -2048,6 +2135,7 @@ impl Resolver {
         self.relocations.clear();
         self.messages.clear();
         self.missing.clear();
+        self.missing_names.clear();
         self.missing_hits = 0;
         self.repository_modules.clear();
         self.imported_managed.clear();
@@ -2780,10 +2868,7 @@ impl Resolver {
             if missing.kind == "pom" { "pom" } else { "jar" }
         );
         if self.missing.insert(missing) {
-            self.messages.push(base_db::tr!(
-                "本地仓库里没有 {key}",
-                "{key} is not in the local repository"
-            ));
+            self.missing_names.push(key);
         }
     }
 
@@ -3523,12 +3608,12 @@ fn parse_listed_dependency(line: &str) -> Option<ListedDependency> {
 }
 
 /// 在整个 reactor 上运行一次 Maven，让它自己解析各模块的依赖（会联网下载缺失的构件）。
-/// 返回模块目录 → 依赖列表（已经是仲裁过的完整传递闭包）；Maven 没有给出结果的模块不在里面。
+/// 返回模块目录 → 依赖列表（已经是仲裁过的完整传递闭包），Maven 没有给出结果的模块不在里面；以及失败的原因。
 fn reactor_dependency_lists(
     root_pom: &Path,
     module_dirs: &[PathBuf],
     setup: &ResolvedSetup,
-) -> DependencyLists {
+) -> (DependencyLists, Option<String>) {
     let root_dir = root_pom.parent().unwrap_or(Path::new("."));
     remove_dependency_lists(module_dirs);
     // `-fae`：一个模块失败了也接着算其他模块
@@ -3538,11 +3623,11 @@ fn reactor_dependency_lists(
     command
         .arg("dependency:build-classpath")
         .arg(format!("-Dmdep.outputFile={DEPENDENCY_CLASSPATH_FILE}"));
-    run_maven(
+    let failure = run_maven_for_reason(
         &mut command,
         "本地仓库里还缺构件，让 Maven 解析各模块的依赖",
     );
-    read_dependency_lists(module_dirs)
+    (read_dependency_lists(module_dirs), failure)
 }
 
 fn remove_dependency_lists(module_dirs: &[PathBuf]) {
@@ -3724,6 +3809,8 @@ struct Listing {
     lists: Option<DependencyLists>,
     /// 结果来自合并运行时，确认了解析不出来的那些模块的目录；单独运行时是空的
     confirmed: Vec<PathBuf>,
+    /// 这次导入里 Maven 失败的原因。不留到下次导入：那时可能已经改好了
+    failure: Option<String>,
 }
 
 /// 没有为 `import` 里缺件的哪个模块问过 Maven 时，合并运行的结果不能用。
@@ -3757,13 +3844,21 @@ impl ResolvedRoot<'_> {
                 import_once(&self.poms, &setup.repo, Some(lists)).0
             };
             if listing.lists.is_none() {
-                listing.set(run_alone(), Vec::new());
+                let (lists, failure) = run_alone();
+                listing.set(lists, Vec::new());
+                listing.failure = failure;
             }
             self.import = import(listing.lists.get_or_insert_default());
             // 后面的工程下载了东西之后，缺件的模块可能变多
             if !covers(&listing.confirmed, &self.import) {
-                listing.set(run_alone(), Vec::new());
+                let (lists, failure) = run_alone();
+                listing.set(lists, Vec::new());
+                listing.failure = failure;
                 self.import = import(listing.lists.get_or_insert_default());
+            }
+            // 列出了依赖之后才失败的（build-classpath）不用提示
+            if !self.import.notes.failed.is_empty() {
+                self.import.notes.reasons.extend(listing.failure.take());
             }
         }
         tracing::info!(
@@ -3926,6 +4021,7 @@ fn resolve_root<'a>(root: &'a MavenRoot, setup: &ResolvedSetup) -> Option<Resolv
         snapshot,
         lists,
         confirmed: confirmed.unwrap_or_default(),
+        failure: None,
     };
     done(poms, import, Some(listing))
 }
@@ -4100,6 +4196,7 @@ fn confirm_failures(
             continue;
         };
         let missing = missing_in_output(&output);
+        let failure = reported_error(output.lines());
         for (index, root) in group {
             let confirmed = root.import.facts.incomplete_modules.iter().all(|module| {
                 let siblings = missing_siblings(*index, module, coordinates);
@@ -4110,6 +4207,7 @@ fn confirm_failures(
                 let modules = &root.import.facts.incomplete_modules;
                 let modules = modules.iter().map(|m| m.dir.clone()).collect();
                 listing.set(DependencyLists::default(), modules);
+                listing.failure = failure.clone();
             }
         }
     }
@@ -4359,8 +4457,8 @@ fn write_file(path: &Path, text: &str) -> bool {
 
 static TEMPORARY_COUNTER: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 
-/// 给临时 POM 用的目录，还没有创建。
-fn temporary_dir(purpose: &str) -> PathBuf {
+/// 临时目录或文件的路径，还没有创建。
+pub(crate) fn temporary_dir(purpose: &str) -> PathBuf {
     std::env::temp_dir().join(format!(
         "java-analyzer-{purpose}-{}-{}",
         std::process::id(),
@@ -4381,6 +4479,7 @@ fn import_once(
         cache: FxHashMap::default(),
         messages: Vec::new(),
         missing: FxHashSet::default(),
+        missing_names: Vec::new(),
         missing_hits: 0,
         repository_modules: FxHashSet::default(),
         missing_direct: Vec::new(),
@@ -4515,11 +4614,7 @@ fn import_once(
             }
         }
         if let Some(None) = listed {
-            resolver.messages.push(base_db::tr!(
-                "调用 mvn 解析 {} 的依赖失败",
-                "Running mvn to resolve the dependencies of {} failed",
-                eff.artifact
-            ));
+            import.notes.failed.push(eff.artifact.clone());
         }
         for dep in resolved
             .into_iter()
@@ -4639,6 +4734,7 @@ fn import_once(
     bundle_users.dedup();
     crate::inherit_module_dependencies(&mut import.modules, &bundle_users);
     import.messages = resolver.messages;
+    import.notes.missing = resolver.missing_names;
     import.facts.repository_modules = resolver.repository_modules;
     import.facts.unreadable |= resolver.missing_bom;
     (import, resolver.missing)
@@ -4850,6 +4946,7 @@ mod tests {
             cache: FxHashMap::default(),
             messages: Vec::new(),
             missing: FxHashSet::default(),
+            missing_names: Vec::new(),
             missing_hits: 0,
             repository_modules: FxHashSet::default(),
             missing_direct: Vec::new(),
@@ -7523,6 +7620,81 @@ mod tests {
             .collect()
     }
 
+    /// 每个工程各自提示时，同一批缺件会出现好几次：合起来只有一条清单、一条失败的运行。
+    #[test]
+    fn missing_artifacts_and_failed_runs_are_one_message_each() {
+        let dir = temp_dir("one-message");
+        let repo = dir.join("repo");
+        root(&dir, "base", "");
+        root(&dir, "core", &needs(&dep("base", "")));
+        root(&dir, "app", &needs(&(dep("base", "") + &dep("core", ""))));
+        root(&dir, "solo", &needs(&dep("absent", "")));
+        let output = not_found("core", &["base"]) + &not_found("app", &["base", "core"]);
+        let solo = (Vec::new(), "[ERROR] offline\n".to_owned());
+        let maven = FakeMaven::new(vec![("solo", solo)], (Vec::new(), output));
+        let messages = || {
+            let roots = ["app", "core", "base", "solo"].map(|root| MavenRoot {
+                pom: dir.join(root).join("pom.xml"),
+                jdk_version: None,
+                use_cli: true,
+            });
+            let setup = ResolvedSetup {
+                repo: repo.clone(),
+                settings: None,
+                profiles: Vec::new(),
+            };
+            let mut notes = MavenNotes::default();
+            for import in super::import_with(&roots, &setup).into_iter().flatten() {
+                assert!(import.messages.is_empty(), "{:?}", import.messages);
+                notes.merge(import.notes);
+            }
+            notes.into_messages()
+        };
+        let first = messages();
+        assert_eq!(
+            first[0],
+            "本地仓库里没有这 3 个依赖：\ng:base:1 (jar)\ng:core:1 (jar)\ng:absent:1 (jar)"
+        );
+        assert!(
+            first[1].starts_with("调用 mvn 解析 app, core, solo 的依赖失败:\n"),
+            "{}",
+            first[1]
+        );
+        let reasons: Vec<&str> = first[1].split("Maven 报告的第一个错误：").skip(1).collect();
+        // 合并运行的和单独运行的
+        assert_eq!(reasons.len(), 2, "{}", first[1]);
+        assert!(reasons[0].contains("project g:core:jar:1"), "{}", first[1]);
+        assert!(reasons[0].ends_with("in central …\n"), "{}", first[1]);
+        assert_eq!(reasons[1], "offline");
+        assert_eq!(first.len(), 2);
+        // 重新导入时沿用上次的结果，不再运行 Maven；那个错误可能已经改好了，不再重复
+        maven.runs();
+        let again = messages();
+        assert_eq!(again[0], first[0]);
+        assert_eq!(again[1], "调用 mvn 解析 app, core, solo 的依赖失败");
+        assert!(maven.runs().is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn long_lists_in_messages_are_shortened() {
+        let names = |n: usize| (1..=n).map(|i| format!("g:a{i}:1 (jar)")).collect();
+        let one = MavenNotes {
+            missing: names(1),
+            ..MavenNotes::default()
+        };
+        assert_eq!(one.into_messages(), ["本地仓库里没有 g:a1:1 (jar)"]);
+        let many = MavenNotes {
+            missing: names(14),
+            failed: names(7),
+            reasons: Vec::new(),
+        };
+        let messages = many.into_messages();
+        assert!(messages[0].contains("14 个"), "{}", messages[0]);
+        assert!(messages[0].ends_with("g:a10:1 (jar)\n……还有 4 个"));
+        assert!(messages[1].contains("g:a5:1 (jar), ……还有 2 个 的依赖失败"));
+    }
+
     fn root(dir: &Path, artifact: &str, body: &str) {
         let text = format!(
             "<project><groupId>g</groupId><artifactId>{artifact}</artifactId><version>1</version>{body}</project>"
@@ -10026,7 +10198,7 @@ The following files have been resolved:\n\
              <version>1</version></dependency></dependencies>",
         );
         assert!(libs.is_empty());
-        assert_eq!(resolver.messages, ["本地仓库里没有 g:a:1 (jar)"]);
+        assert_eq!(resolver.missing_names, ["g:a:1 (jar)"]);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -10048,13 +10220,13 @@ The following files have been resolved:\n\
         );
         assert!(libs.is_empty());
         assert_eq!(
-            resolver.messages,
+            resolver.missing_names,
             [
-                "本地仓库里没有 g:a:1:left (jar)",
-                "本地仓库里没有 g:a:1:right (jar)",
-                "本地仓库里没有 g:b:1 (jar)",
+                "g:a:1:left (jar)",
+                "g:a:1:right (jar)",
+                "g:b:1 (jar)",
                 // 和写 `<classifier>tests</classifier>` 的是同一个文件，提示也一样（多个根合并时按文字去重）
-                "本地仓库里没有 g:c:1:tests (jar)",
+                "g:c:1:tests (jar)",
             ]
         );
         let _ = std::fs::remove_dir_all(&dir);
@@ -10071,10 +10243,7 @@ The following files have been resolved:\n\
              <version>1.0-SNAPSHOT</version><type>pom</type></dependency></dependencies>",
         );
         assert!(libs.is_empty());
-        assert_eq!(
-            resolver.messages,
-            ["本地仓库里没有 g:bundle:1.0-SNAPSHOT (pom)"]
-        );
+        assert_eq!(resolver.missing_names, ["g:bundle:1.0-SNAPSHOT (pom)"]);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -10309,11 +10478,11 @@ The following files have been resolved:\n\
         assert_eq!(missing, ["(1.0,2.0)"]);
         assert!(
             resolver
-                .messages
+                .missing_names
                 .iter()
                 .any(|m| m.contains("g:lib:(1.0,2.0)")),
             "{:?}",
-            resolver.messages
+            resolver.missing_names
         );
         let _ = std::fs::remove_dir_all(&dir);
     }
