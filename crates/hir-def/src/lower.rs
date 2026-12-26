@@ -173,7 +173,10 @@ pub fn lower_file_with(
     } = ctx;
     let mut classes: Vec<ClassData> = classes.into_iter().flatten().collect();
     for (what, flags) in [
-        (Known::Constructors, Modifiers::LOMBOK_KNOWN_CONSTRUCTORS),
+        (
+            Known::Constructors,
+            Modifiers::LOMBOK_KNOWN_CONSTRUCTORS | Modifiers::LOMBOK_FIELD_OPTIONS,
+        ),
         (
             Known::Members,
             Modifiers::LOMBOK_KNOWN_MEMBERS | Modifiers::LOMBOK_KNOWN_BUILDER,
@@ -428,6 +431,12 @@ impl Ctx<'_> {
         if known(Known::Constructors) {
             data.flags.insert(Modifiers::LOMBOK_KNOWN_CONSTRUCTORS);
             lombok.only_tolerated = crate::lombok_constructors::only_tolerated_constructors(decl);
+            lombok.move_defaults(|| {
+                crate::lombok_constructors::in_plain_file(decl, Known::Constructors)
+            });
+            if crate::lombok_constructors::has_field_options(decl) {
+                data.flags.insert(Modifiers::LOMBOK_FIELD_OPTIONS);
+            }
         }
         let known_members = known(Known::Members);
         if known_members {

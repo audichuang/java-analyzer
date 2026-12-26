@@ -47,6 +47,7 @@ const ON_CLASS: &[&str] = &[
     "lombok.ToString",
     "lombok.EqualsAndHashCode",
     "lombok.With",
+    "lombok.experimental.FieldDefaults",
     "lombok.extern.apachecommons.CommonsLog",
     "lombok.extern.flogger.Flogger",
     "lombok.extern.java.Log",
@@ -57,13 +58,15 @@ const ON_CLASS: &[&str] = &[
     "lombok.extern.slf4j.XSlf4j",
 ];
 
-/// 字段上认得的注解：`@NonNull` 让字段成为必需的，其余不影响构造器。Bean Validation 的 `@NotNull`
-/// 不在 Lombok 的非空注解清单里。
+/// 字段上认得的注解：`@NonNull` 让字段成为必需的，`@Builder.Default` 的初值会被构建器移走，其余不影响构造器。
+/// Bean Validation 的 `@NotNull` 不在 Lombok 的非空注解清单里。
 const ON_FIELD: &[&str] = &[
     "lombok.NonNull",
     "lombok.Getter",
     "lombok.Setter",
     "lombok.With",
+    "lombok.Singular",
+    "lombok.Builder.Default",
     "lombok.ToString.Exclude",
     "lombok.ToString.Include",
     "lombok.EqualsAndHashCode.Exclude",
@@ -72,10 +75,16 @@ const ON_FIELD: &[&str] = &[
     "javax.validation.constraints.NotNull",
 ];
 
-/// 类上、字段上和方法上不影响构造器的其他注解，只用于 [`Known::Constructors`]。
-const ON_CLASS_FOR_COUNT: &[&str] = &["lombok.experimental.Accessors"];
+/// 类上、字段上和方法上不影响构造器的其他注解，只用于 [`Known::Constructors`]。改字段修饰符的那些，
+/// 合成构造器时已经算进去了。
+const ON_CLASS_FOR_COUNT: &[&str] = &[
+    "lombok.experimental.Accessors",
+    "lombok.experimental.FieldNameConstants",
+];
 const ON_FIELD_FOR_COUNT: &[&str] = &[
     "lombok.experimental.Accessors",
+    "lombok.experimental.NonFinal",
+    "lombok.experimental.PackagePrivate",
     "org.springframework.beans.factory.annotation.Value",
 ];
 const ON_METHOD_FOR_COUNT: &[&str] = &[
@@ -104,17 +113,10 @@ const NOT_NULL_PACKAGES: &[&str] = &[
 /// 只用于 [`Known::Members`]。类上另外认得的注解：这些生成构建器。
 const SUPER_BUILDER: &[&str] = &["lombok.SuperBuilder", "lombok.experimental.SuperBuilder"];
 /// 同上，这些不加成员。
-const ON_CLASS_WITH_BUILDER: &[&str] = &[
-    "lombok.experimental.FieldDefaults",
-    "lombok.extern.jackson.Jacksonized",
-];
+const ON_CLASS_WITH_BUILDER: &[&str] = &["lombok.extern.jackson.Jacksonized"];
 
 /// 同上，字段上另外认得的注解。
-const ON_FIELD_WITH_BUILDER: &[&str] = &[
-    "lombok.Builder.Default",
-    "lombok.Builder.ObtainVia",
-    "lombok.Singular",
-];
+const ON_FIELD_WITH_BUILDER: &[&str] = &["lombok.Builder.ObtainVia"];
 
 /// Lombok 的注解的简单名（嵌套的也算）。叫这些名字而不在上面的清单里的注解都算不认得，
 /// 不管来自哪里。
@@ -640,6 +642,8 @@ pub(crate) fn is_known(class: &ast::TypeDecl, imports: &Imports<'_>, what: Known
     }) {
         return false;
     }
+    // 类上没有构建器时，`@Builder.Default` 不会移走初值
+    let builder_on_class = generating.contains(&"lombok.Builder");
     let unknown = |modifiers: Option<ast::ModifierList>| {
         modifiers.iter().flat_map(|m| m.annotations()).any(|a| {
             let segments = self::segments(&a);
@@ -694,9 +698,13 @@ pub(crate) fn is_known(class: &ast::TypeDecl, imports: &Imports<'_>, what: Known
                     annotation.syntax().parent().as_ref() == modifiers.as_ref().map(|m| m.syntax())
                         && match name {
                             None => for_count && is_known_on_demand(&segments, imports),
-                            Some("lombok.Singular") => has_plain_singular(&annotation, &field),
+                            Some("lombok.Singular") => {
+                                for_count || has_plain_singular(&annotation, &field)
+                            }
                             // 合成时按写出来的 `Builder.Default` 找
-                            Some("lombok.Builder.Default") => segments.len() > 1,
+                            Some("lombok.Builder.Default") => {
+                                segments.len() > 1 && (!for_count || builder_on_class)
+                            }
                             Some(_) => true,
                         }
                 })
@@ -708,7 +716,8 @@ pub(crate) fn is_known(class: &ast::TypeDecl, imports: &Imports<'_>, what: Known
     // 外层类的 `@Accessors` 会改变方法名，没有建模：只放过构造器也确定的类，它们早就在报
     let names_are_known = || {
         !outer_has_accessors(class)
-            || is_known(class, imports, Known::Constructors)
+            || !has_field_options(class)
+                && is_known(class, imports, Known::Constructors)
                 && in_plain_file(class, Known::Constructors)
     };
     plain && uses_lombok && (for_count || names_are_known())
@@ -830,8 +839,25 @@ pub(crate) fn only_tolerated_constructors(class: &ast::TypeDecl) -> bool {
         && in_plain_file(class, Known::Constructors)
 }
 
+/// 见 [`Modifiers::LOMBOK_FIELD_OPTIONS`]。只看名字，用在 [`is_known`] 的类上。
+///
+/// [`Modifiers::LOMBOK_FIELD_OPTIONS`]: crate::data::Modifiers::LOMBOK_FIELD_OPTIONS
+pub(crate) fn has_field_options(class: &ast::TypeDecl) -> bool {
+    has_named(class.modifier_list(), &["FieldDefaults"])
+        || class
+            .body()
+            .into_iter()
+            .flat_map(|body| body.members())
+            .any(|member| match member {
+                ast::Member::FieldDecl(field) => {
+                    has_named(field.modifier_list(), &["Default", "Singular"])
+                }
+                _ => false,
+            })
+}
+
 /// `class` 所在的文件符合 [`file_is_plain`]。
-fn in_plain_file(class: &ast::TypeDecl, what: Known) -> bool {
+pub(crate) fn in_plain_file(class: &ast::TypeDecl, what: Known) -> bool {
     class
         .syntax()
         .ancestors()

@@ -3089,6 +3089,8 @@ fn assist_create_constructor_is_not_offered_for_lombok_constructors() {
     for (class, offered) in [
         ("@lombok.Data class Task { final String name; }", false),
         ("@lombok.Builder class Task { String name; }", false),
+        ("@lombok.Data @lombok.experimental.FieldNameConstants class Task { final String name; }", false),
+        ("@lombok.Data @lombok.experimental.Accessors(chain = true) class Task { final String name; }", false),
         ("@lombok.Data class Task { Task(String name) {} }", true),
         ("class Task { Task(String name) {} }", true),
     ] {

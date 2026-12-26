@@ -655,6 +655,18 @@ impl LombokInput {
             .retain(|method| has(&method.annotations, "Builder"));
     }
 
+    /// `@Builder` 移走 `@Builder.Default` 字段的初值。有这种字段时才问 `certain`：注解确实是 Lombok 的。
+    pub(crate) fn move_defaults(&mut self, certain: impl FnOnce() -> bool) {
+        let mut moved = self
+            .fields
+            .iter_mut()
+            .filter(|f| f.initialized && has_qualified(&f.annotations, "Builder.Default"))
+            .peekable();
+        if moved.peek().is_some() && certain() {
+            moved.for_each(|f| f.initialized = false);
+        }
+    }
+
     fn annotations(&self, idx: usize) -> &[SmolStr] {
         self.fields
             .iter()

@@ -16114,7 +16114,8 @@ import lombok.Data;
             r#"import lombok.*; @Data class A { @NonNull String s; @interface NonNull {} }"#,
             r#"import lombok.*; @Data class A { java.lang.@NonNull String s; }"#,
             // 构建器
-            r#"import lombok.*; @Builder @RequiredArgsConstructor class A { @Builder.Default final String s = ""; }"#,
+            r#"import lombok.*; import lombok.Builder.Default; @Builder class A { @Default final String s = ""; }"#,
+            r#"import lombok.*; @AllArgsConstructor class A { @Builder.Default final String s = ""; }"#,
             r#"import lombok.*; import lombok.experimental.*; @Data @SuperBuilder class A { String s; }"#,
             r#"import lombok.*; @Data class A { String s; @Builder static A of(String s) { return null; } }"#,
             r#"import lombok.*; import lombok.experimental.*; @Builder(builderClassName = "B", builderMethodName = "b") @SuperBuilder class A { String s; }"#,
@@ -16125,8 +16126,7 @@ import lombok.Data;
             r#"import lombok.*; @interface My$NonFinal {} @Value class A { @My$NonFinal String s = ""; }"#,
             r#"import lombok.*; import other.X; @X.Builder @Data class A { String s; }"#,
             // 别的影响字段或构造器的注解
-            r#"import lombok.*; import lombok.experimental.*; @FieldDefaults(makeFinal = true) @RequiredArgsConstructor class A { String s; }"#,
-            r#"import lombok.*; import lombok.experimental.*; @Value class A { @NonFinal String s = ""; }"#,
+            r#"import lombok.*; import lombok.experimental.*; @Data @FieldDefaults(makeFinal = Tags.FINAL) class A { String s; }"#,
             r#"import lombok.*; import lombok.experimental.*; @UtilityClass @AllArgsConstructor class A { String s; }"#,
             r#"import lombok.*; @Data(staticConstructor = "of") @Value class A { String s; }"#,
             // 别的库里同名的注解
@@ -16172,6 +16172,7 @@ package app; {class}
         for class in [
             "import lombok.*; import lombok.experimental.*; @Data class A { String s; @Tolerate A(int i) {} }",
             "import lombok.*; import lombok.experimental.*; @Data @Accessors(chain = true) class A { String s; @Tolerate A(int i) {} }",
+            "import lombok.*; import lombok.experimental.*; @Data @FieldDefaults(level = AccessLevel.PRIVATE) class A { String s; @Tolerate A(int i) {} }",
             "import lombok.Data; import lombok.experimental.Tolerate; import jakarta.validation.constraints.*; @Data class A { @NotNull String s; @Tolerate A(int i) {} }",
             r#"import org.springframework.beans.factory.annotation.Value; @lombok.Data class A { @Value("x") String s; @lombok.experimental.Tolerate A(int i) {} }"#,
         ] {
@@ -16213,6 +16214,15 @@ package app; {class}
             (r#"import lombok.Value; @Value class A { @org.springframework.beans.factory.annotation.Value("x") String s; }"#, 1),
             ("import lombok.*; @Data class A { String s; @SneakyThrows void run() {} @Synchronized void stop() {} }", 0),
             ("import lombok.*; import org.jetbrains.annotations.NotNull; @Data class A { String s; @NotNull String name() { return s; } }", 0),
+            // 字段的修饰符按注解改过之后再数
+            ("import lombok.*; import lombok.experimental.FieldDefaults; @RequiredArgsConstructor @FieldDefaults(level = AccessLevel.PRIVATE, makeFinal = true) class A { String s; }", 1),
+            (r#"import lombok.*; import lombok.experimental.*; @Data @FieldDefaults(makeFinal = true) class A { String s; @NonFinal String t; @PackagePrivate String u = ""; }"#, 1),
+            (r#"import lombok.*; import lombok.experimental.NonFinal; @Value class A { @NonFinal String s = ""; String t = ""; }"#, 1),
+            // 初值移走以后，字段在每个构造器里都要有形参
+            (r#"import lombok.*; @Builder @RequiredArgsConstructor class A { @Builder.Default final String s = ""; }"#, 1),
+            (r#"import lombok.*; @RequiredArgsConstructor @Builder class A { @Builder.Default @NonNull String s = ""; }"#, 1),
+            ("import lombok.*; @Builder class A { @Singular java.util.List<String> names; }", 1),
+            ("import lombok.*; import lombok.experimental.FieldNameConstants; @Data @FieldNameConstants class A { String s; }", 0),
         ] {
             let text = format!(
                 r#"
@@ -16261,6 +16271,54 @@ package app; {class}
             );
             let codes: Vec<_> = check(&text).into_iter().map(|(code, _)| code).collect();
             assert_eq!(codes, [DiagnosticCode::ArgumentMismatch], "{class}");
+        }
+    }
+
+    /// 改字段的注解不影响方法名怎么比：该报的照报，可能是 Lombok 生成的不报。
+    #[test]
+    fn lombok_field_options_keep_method_names_as_they_were() {
+        for (class, call, expected) in [
+            ("class Outer { @lombok.Data @lombok.experimental.FieldDefaults(level = lombok.AccessLevel.PRIVATE) static class A { String settings; } }", "settings", 1),
+            (r#"@lombok.experimental.Accessors(prefix = "long") class Outer { @lombok.Data @lombok.Builder static class A { @lombok.Builder.Default int longName = 1; } }"#, "getName", 0),
+            ("class Outer { @lombok.Data @lombok.Builder static class A { @lombok.Builder.Default int n = 1; } }", "$default$n", 0),
+        ] {
+            let text = format!(
+                r#"
+//- /app/Main.java
+package app;
+class Main {{ void run(Outer.A a) {{ a.{call}(); }} }}
+//- /app/Outer.java
+package app; {class}
+"#
+            );
+            let codes: Vec<_> = check(&text).into_iter().map(|(code, _)| code).collect();
+            assert_eq!(codes, vec![DiagnosticCode::UnresolvedMethod; expected], "{class}");
+        }
+    }
+
+    /// 别处同名的 `@Builder.Default` 不移走初值：类里的构造器不确定时，生成的构造器照原来的算。
+    #[test]
+    fn foreign_builder_default_keeps_the_initial_value() {
+        for class in [
+            r#"import lombok.experimental.*; import other.*; @lombok.Builder @lombok.RequiredArgsConstructor class A { @Builder.Default final String s = ""; A(int i) {} }"#,
+            r#"import lombok.*; @lombok.Builder @RequiredArgsConstructor class A { @Builder.Default final String s = ""; A(int i) {} @interface Builder { @interface Default {} } }"#,
+        ] {
+            let text = format!(
+                r#"
+//- /app/Main.java
+package app;
+class Main {{ Object a = new A(); }}
+//- /app/A.java
+package app; {class}
+//- /other/Builder.java
+package other; public @interface Builder {{ @interface Default {{}} }}
+"#
+            );
+            let mismatches = check(&text)
+                .into_iter()
+                .filter(|(code, _)| *code == DiagnosticCode::ArgumentMismatch)
+                .count();
+            assert_eq!(mismatches, 0, "{class}");
         }
     }
 

@@ -1348,7 +1348,9 @@ fn lombok_surely_lacks_method(db: &dyn base_db::Db, class: ClassId, name: &str) 
     };
     let known = data.flags.contains(Modifiers::LOMBOK_KNOWN_MEMBERS);
     // 构造器也确定的类早就在报
-    let already_reported = known && data.flags.contains(Modifiers::LOMBOK_KNOWN_CONSTRUCTORS);
+    let already_reported = known
+        && data.flags.contains(Modifiers::LOMBOK_KNOWN_CONSTRUCTORS)
+        && !data.flags.contains(Modifiers::LOMBOK_FIELD_OPTIONS);
     // 构建器还带来 `$default$x`、`$fillValuesFrom` 这样的方法，没有建模
     if name.starts_with('$')
         && (data.flags.contains(Modifiers::LOMBOK_KNOWN_BUILDER)
