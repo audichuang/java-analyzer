@@ -15660,6 +15660,7 @@ public interface Logger { void info(String message); }
             [
                 (DiagnosticCode::UnresolvedMethod, "noSuchMethod".to_owned()),
                 (DiagnosticCode::ArgumentMismatch, "helper".to_owned()),
+                (DiagnosticCode::ArgumentMismatch, "setAge".to_owned()),
             ],
             "{diags:?}"
         );
@@ -15732,7 +15733,7 @@ public @interface Delegate {}
         );
         assert_eq!(
             diags,
-            ["setId", "getId", "withId", "User"]
+            ["setId", "getId", "withId", "setId", "User"]
                 .map(|name| (DiagnosticCode::ArgumentMismatch, name.to_owned())),
             "{diags:?}"
         );
@@ -16091,6 +16092,7 @@ import lombok.Data;
             calls,
             [
                 "Mutable",
+                "Required",
                 "Required",
                 "Everything",
                 "Qualified",
