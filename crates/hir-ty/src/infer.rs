@@ -1195,22 +1195,27 @@ impl<'a> InferCtx<'a> {
         // 匿名类 / 局部类的类体里，简单名可以指向从父类型继承来的成员类型
         if self.frames.len() > 1 {
             if let hir_def::TypeRef::Path(segments) = type_ref {
-                if let [segment] = segments.as_slice() {
+                if let ([segment], true) = (segments.as_slice(), segments[0].args.is_empty()) {
                     let inherited =
-                        self.frames
-                            .iter()
-                            .skip(1)
-                            .rev()
-                            .enumerate()
-                            .find_map(|(depth, frame)| match &frame.this_ty {
-                                Ty::Class(class, _) => {
-                                    hir_def::member_type(self.db, *class, &segment.name)
-                                        .map(|member| (member, &frame.this_ty, depth))
-                                }
-                                _ => None,
-                            });
-                    if let (Some((class, site, depth)), true) = (inherited, segment.args.is_empty())
-                    {
+                        |lookup: fn(&dyn Db, ClassId, &str) -> Option<ClassId>| {
+                            self.frames.iter().skip(1).rev().enumerate().find_map(
+                                |(depth, frame)| match &frame.this_ty {
+                                    Ty::Class(class, _) => lookup(self.db, *class, &segment.name)
+                                        .map(|member| (member, &frame.this_ty, depth)),
+                                    _ => None,
+                                },
+                            )
+                        };
+                    let mut found = inherited(hir_def::own_member_type);
+                    if found.is_none() {
+                        let ty = lower_type_ref(self.db, &scope, type_ref);
+                        if !matches!(ty, Ty::Unknown) {
+                            return ty;
+                        }
+                        // 别处都没有，才用别的版本的库里的
+                        found = inherited(hir_def::member_type);
+                    }
+                    if let Some((class, site, depth)) = found {
                         // 更内层的局部类在前：核对声明它的块在不在这一层类体之内
                         let ty = lower_type_ref(self.db, &scope, type_ref);
                         if ty

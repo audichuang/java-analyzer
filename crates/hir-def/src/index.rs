@@ -622,7 +622,31 @@ pub fn sibling_class(db: &dyn Db, of: ClassId, binary_name: &str) -> Option<Clas
 
 /// `class` 自己声明的成员类型 `name`（不看继承来的）。
 pub fn nested_class(db: &dyn Db, class: ClassId, name: &str) -> Option<ClassId> {
-    sibling_class(db, class, &format!("{}${name}", class.binary_name(db)))
+    nested_class_or_stray(db, class, name).map(|(found, _)| found)
+}
+
+/// 和 [`nested_class`] 相同，另外说明找到的是不是另一个版本的库里的：`class` 所在的 jar 里没有这个
+/// 成员类型，而按名字全局找到的那一份旁边有它自己的外层类。`class` 的 class 文件里登记了这个成员时不算，
+/// 只是 jar 里缺了它的 class 文件。
+pub(crate) fn nested_class_or_stray(
+    db: &dyn Db,
+    class: ClassId,
+    name: &str,
+) -> Option<(ClassId, bool)> {
+    let outer = class.binary_name(db);
+    let binary_name = format!("{outer}${name}");
+    let origin = class_origin(db, class)?;
+    if let Some(found) = class_in_origin(db, &binary_name, origin) {
+        return Some((found, false));
+    }
+    if matches!(origin, ClassOrigin::Source { .. }) {
+        return None;
+    }
+    let found = lookup_class(db, Platform::of_class(db, class), &binary_name)?;
+    let stray = class_origin(db, found)
+        .is_some_and(|origin| class_in_origin(db, &outer, origin).is_some())
+        && class_data(db, class).is_none_or(|data| data.nested.iter().all(|nested| nested != name));
+    Some((found, stray))
 }
 
 /// 直接外层的类。

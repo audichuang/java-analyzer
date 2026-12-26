@@ -58,9 +58,10 @@ pub use crate::{
     resolver::{
         borrowed_member_type, borrowed_qualified_type, borrowed_simple_type,
         local_class_declared_later, local_class_owner, lookup_class_in_scope, member_type,
-        on_demand_import_candidates, resolve_import_class_visible, resolve_qualified_class,
-        resolve_qualified_class_from, resolve_qualified_class_visible, resolve_simple_type,
-        resolve_type_param, resolve_type_path, resolve_type_ref_to_class, TypeNs, TypeScope,
+        on_demand_import_candidates, own_member_type, resolve_import_class_visible,
+        resolve_qualified_class, resolve_qualified_class_from, resolve_qualified_class_visible,
+        resolve_simple_type, resolve_type_param, resolve_type_path, resolve_type_ref_to_class,
+        TypeNs, TypeScope,
     },
     signatures::{
         class_at_decl, class_decls, class_header, constructor_indices, field_named, file_scope,
