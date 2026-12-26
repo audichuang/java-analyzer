@@ -53,6 +53,7 @@ pub enum Task {
     FilesChanged(Vec<PathBuf>),
     /// `findUsages` 的库类扫描结束：载入这些库文件再回答请求（`None`：没有要载入的）
     LibraryUsagesPlanned {
+        client: ClientId,
         request: Request,
         plan: Option<library_usages::Plan>,
     },
@@ -63,6 +64,7 @@ pub enum Task {
     },
     /// `gradleReload` 在后台跑完：响应请求，刷新成功的根触发重新导入
     GradleReloaded {
+        client: ClientId,
         id: RequestId,
         outcomes: Vec<lsp_ext::GradleReloadOutcome>,
     },
@@ -407,7 +409,7 @@ pub struct GlobalState {
     /// 记录发起它的客户端，shutdown 时只拒绝该客户端自己的延迟请求
     deferred_requests: Vec<(ClientId, Request)>,
     /// 为 `findUsages` 临时载入数据库的库文件：请求回答之后卸掉
-    library_scans: FxHashMap<RequestId, LibraryScan>,
+    library_scans: FxHashMap<(ClientId, RequestId), LibraryScan>,
     /// 临时载入的库文件被几个搜索用着
     library_loads: FxHashMap<PathBuf, usize>,
 }
@@ -839,6 +841,23 @@ impl GlobalState {
         }
     }
 
+    /// 以 `client` 的身份（它的请求队列、配置和语言）执行 `f`，结束后恢复原状。
+    fn as_client(&mut self, client: ClientId, f: impl FnOnce(&mut Self)) {
+        let previous_client = self.current_client.replace(client);
+        let previous_config = self.config.clone();
+        let previous_lang = base_db::lang();
+        if let Some(config) = self.client_configs.get(&client) {
+            self.config = config.clone();
+        }
+        if let Some(&lang) = self.client_langs.get(&client) {
+            base_db::set_lang(lang);
+        }
+        f(self);
+        self.current_client = previous_client;
+        self.config = previous_config;
+        base_db::set_lang(previous_lang);
+    }
+
     /// 某个客户端自己的配置。
     fn client_config(&self, client: ClientId) -> Option<&Config> {
         self.client_configs
@@ -1126,12 +1145,11 @@ impl GlobalState {
 
     /// 把响应发回发起请求的客户端（工作线程的回复用这个，避免误发到当前客户端）。
     fn respond_to(&mut self, client: ClientId, response: Response) {
+        // 窗口已经断开时没有它的队列，不要重新建一个
         let completed = self
             .req_queues
-            .entry(client)
-            .or_default()
-            .incoming
-            .complete(&response.id);
+            .get_mut(&client)
+            .and_then(|queue| queue.incoming.complete(&response.id));
         if let Some((method, start)) = completed {
             tracing::debug!("{method} 耗时 {:?}", start.elapsed());
             self.send_to(client, Message::Response(response));
@@ -1432,6 +1450,7 @@ impl GlobalState {
                     .ok()
                     .filter(|params| params.scope == lsp_ext::UsagesScope::All)
             {
+                let client = self.current_client.unwrap_or(ClientId(0));
                 let snap = self.snapshot();
                 let lang = snap.lang;
                 let tx = self.task_tx.clone();
@@ -1452,7 +1471,11 @@ impl GlobalState {
                         }
                         Err(_) => None,
                     };
-                    let _ = tx.send(Task::LibraryUsagesPlanned { request, plan });
+                    let _ = tx.send(Task::LibraryUsagesPlanned {
+                        client,
+                        request,
+                        plan,
+                    });
                 });
                 return;
             }
@@ -1461,7 +1484,7 @@ impl GlobalState {
     }
 
     /// 把临时要搜索的库文件载入数据库。已经在数据库里的（用户打开的）不动。
-    fn load_library_files(&mut self, id: &RequestId, plan: library_usages::Plan) {
+    fn load_library_files(&mut self, client: ClientId, id: &RequestId, plan: library_usages::Plan) {
         let mut loaded = Vec::new();
         for path in plan.files {
             let known = self
@@ -1484,7 +1507,7 @@ impl GlobalState {
         }
         self.apply_file_changes();
         self.library_scans.insert(
-            id.clone(),
+            (client, id.clone()),
             LibraryScan {
                 loaded,
                 complete: plan.complete,
@@ -1493,8 +1516,8 @@ impl GlobalState {
     }
 
     /// 回答了 `findUsages`：结果的 `complete` 以库类扫描是否完整为准，再卸掉临时载入的文件。
-    fn finish_library_scan(&mut self, response: &mut Response) {
-        let Some(scan) = self.library_scans.remove(&response.id) else {
+    fn finish_library_scan(&mut self, client: ClientId, response: &mut Response) {
+        let Some(scan) = self.library_scans.remove(&(client, response.id.clone())) else {
             return;
         };
         if let Some(result) = response.result.as_mut().and_then(|r| r.as_object_mut()) {
@@ -1720,6 +1743,7 @@ impl GlobalState {
                     return;
                 }
             };
+        let client = self.current_client.unwrap_or(ClientId(0));
         let id = request.id.clone();
         let tx = self.task_tx.clone();
         let lang = base_db::lang();
@@ -1735,7 +1759,11 @@ impl GlobalState {
                         message: project_model::gradle_reload(root).err(),
                     })
                     .collect();
-                let _ = tx.send(Task::GradleReloaded { id, outcomes });
+                let _ = tx.send(Task::GradleReloaded {
+                    client,
+                    id,
+                    outcomes,
+                });
             });
         if spawned.is_err() {
             self.respond(Response::new_err(
@@ -2908,21 +2936,11 @@ impl GlobalState {
             {
                 continue;
             }
-            let previous_client = self.current_client.replace(client);
-            let previous_config = self.config.clone();
-            let previous_lang = base_db::lang();
-            if let Some(config) = self.client_configs.get(&client) {
-                self.config = config.clone();
-            }
-            if let Some(&lang) = self.client_langs.get(&client) {
-                base_db::set_lang(lang);
-            }
-            if !self.req_queue().incoming.is_completed(&request.id) {
-                self.dispatch(request);
-            }
-            self.current_client = previous_client;
-            self.config = previous_config;
-            base_db::set_lang(previous_lang);
+            self.as_client(client, |state| {
+                if !state.req_queue().incoming.is_completed(&request.id) {
+                    state.dispatch(request);
+                }
+            });
         }
         for (path, client) in std::mem::take(&mut self.pending_skeletons) {
             if self.shutting_down.contains(&client)
@@ -2930,19 +2948,7 @@ impl GlobalState {
             {
                 continue;
             }
-            let previous_client = self.current_client.replace(client);
-            let previous_config = self.config.clone();
-            let previous_lang = base_db::lang();
-            if let Some(config) = self.client_configs.get(&client) {
-                self.config = config.clone();
-            }
-            if let Some(&lang) = self.client_langs.get(&client) {
-                base_db::set_lang(lang);
-            }
-            self.fill_new_file(path);
-            self.current_client = previous_client;
-            self.config = previous_config;
-            base_db::set_lang(previous_lang);
+            self.as_client(client, |state| state.fill_new_file(path));
         }
 
         if self.reload_requested {
@@ -2998,18 +3004,25 @@ impl GlobalState {
     fn on_task(&mut self, task: Task) {
         match task {
             Task::Response(client, mut response) => {
-                self.finish_library_scan(&mut response);
+                self.finish_library_scan(client, &mut response);
                 self.respond_to(client, response);
             }
-            Task::LibraryUsagesPlanned { request, plan } => {
-                // 扫描期间客户端取消了请求：已经回复过，不必再搜
-                if self.req_queue().incoming.is_completed(&request.id) {
+            Task::LibraryUsagesPlanned {
+                client,
+                request,
+                plan,
+            } => {
+                // 扫描期间客户端取消了请求（已经回复过）或者断开了：不必再搜
+                let queue = self.req_queues.get(&client);
+                if queue.is_none_or(|queue| queue.incoming.is_completed(&request.id)) {
                     return;
                 }
-                if let Some(plan) = plan {
-                    self.load_library_files(&request.id, plan);
-                }
-                self.dispatch_now(request);
+                self.as_client(client, |state| {
+                    if let Some(plan) = plan {
+                        state.load_library_files(client, &request.id, plan);
+                    }
+                    state.dispatch_now(request);
+                });
             }
             Task::Diagnostics {
                 url,
@@ -3053,9 +3066,13 @@ impl GlobalState {
                 }
             }
             Task::ProjectLoaded(load) => self.on_project_loaded(*load),
-            Task::GradleReloaded { id, outcomes } => {
+            Task::GradleReloaded {
+                client,
+                id,
+                outcomes,
+            } => {
                 let refreshed = outcomes.iter().any(|o| o.message.is_none());
-                self.respond(Response::new_ok(id.clone(), outcomes));
+                self.respond_to(client, Response::new_ok(id, outcomes));
                 if refreshed {
                     self.start_project_load();
                 }
@@ -3301,6 +3318,75 @@ mod tests {
             .take_changes()
             .iter()
             .any(|change| change.file_id == open_id && matches!(change.kind, ChangeKind::Delete)));
+    }
+
+    /// 请求 id 只在一个窗口里唯一：两个窗口用同一个 id 搜库时，各自的临时文件和完整标记互不影响。
+    #[test]
+    fn library_scans_of_two_windows_may_share_a_request_id() {
+        let dir = std::env::temp_dir().join(format!("ja-library-scans-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let config = Arc::new(Config::new(
+            &lsp_types::ClientCapabilities::default(),
+            &serde_json::Value::Null,
+            None,
+        ));
+        let mut state = GlobalState::empty(config, Default::default());
+        let id = RequestId::from(7);
+        let scans = [(ClientId(1), "One", false), (ClientId(2), "Two", true)];
+        let path = |name: &str| dir.join(format!("{name}.java"));
+        for (client, name, complete) in scans {
+            std::fs::write(path(name), format!("class {name} {{}}")).unwrap();
+            let files = vec![path(name)];
+            state.load_library_files(client, &id, library_usages::Plan { files, complete });
+        }
+        let loaded = |state: &GlobalState, name: &str| {
+            let vfs = state.vfs.read().unwrap();
+            vfs.file_id(&path(name)).is_some_and(|id| vfs.exists(id))
+        };
+        assert!(loaded(&state, "One") && loaded(&state, "Two"));
+
+        let finish = |state: &mut GlobalState, client| {
+            let result = serde_json::json!({ "usages": [], "complete": false });
+            let mut response = Response::new_ok(id.clone(), result);
+            state.finish_library_scan(client, &mut response);
+            response.result.unwrap()["complete"].clone()
+        };
+        assert_eq!(finish(&mut state, ClientId(1)), false);
+        assert!(!loaded(&state, "One") && loaded(&state, "Two"));
+        assert_eq!(finish(&mut state, ClientId(2)), true);
+        assert!(!loaded(&state, "Two"));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// 窗口断开之后后台任务才跑完：不载入库文件，也不留下它的请求队列。
+    #[test]
+    fn background_results_for_a_closed_window_are_dropped() {
+        let config = Arc::new(Config::new(
+            &lsp_types::ClientCapabilities::default(),
+            &serde_json::Value::Null,
+            None,
+        ));
+        let mut state = GlobalState::empty(config, Default::default());
+        let (client, id) = (ClientId(3), RequestId::from(1));
+        state.on_task(Task::LibraryUsagesPlanned {
+            client,
+            request: Request {
+                id: id.clone(),
+                method: lsp_ext::FindUsages::METHOD.to_owned(),
+                params: serde_json::Value::Null,
+            },
+            plan: Some(library_usages::Plan {
+                files: Vec::new(),
+                complete: true,
+            }),
+        });
+        state.on_task(Task::GradleReloaded {
+            client,
+            id,
+            outcomes: Vec::new(),
+        });
+        assert!(state.library_scans.is_empty());
+        assert!(!state.req_queues.contains_key(&client));
     }
 
     #[test]

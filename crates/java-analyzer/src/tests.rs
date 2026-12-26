@@ -8224,6 +8224,97 @@ fn find_usages_in_libraries_searches_unopened_library_classes() {
             || !n.params.to_string().contains("Consumer.java")));
 }
 
+/// 先在后台跑、再回答的请求要回到发起它的窗口。两个窗口的请求 id 相同，各自拿到自己工程的结果。
+#[test]
+fn daemon_answers_requests_that_finish_in_the_background() {
+    let config = "[[module]]\nname = \"app\"\nsources = [\"src\"]\nclasspath = [\"lib/api.jar\", \"lib/api-sources.jar\", \"lib/consumer.jar\", \"lib/consumer-sources.jar\"]\n";
+    let project = |lib: &str| {
+        let main = format!("package app;\n\nclass Main {{\n    int run() {{\n        return {lib}.Same.id();\n    }}\n}}\n");
+        let project =
+            TempProject::new(&[("java-analyzer.toml", config), ("src/app/Main.java", &main)]);
+        let api = format!("package {lib};\npublic class Same {{\n    public static int id() {{ return 1; }}\n}}\n");
+        let consumer = format!("package {lib};\npublic class Consumer{lib} {{\n    public static int id() {{ return Same.id(); }}\n}}\n");
+        let (same, user) = (format!("{lib}/Same"), format!("{lib}/Consumer{lib}"));
+        write_jar(
+            &project.path("lib/api.jar"),
+            &[(
+                &format!("{same}.class"),
+                class_bytes_with_static_method(&same, "id", "()I"),
+            )],
+        );
+        write_jar(
+            &project.path("lib/api-sources.jar"),
+            &[(&format!("{same}.java"), api.into_bytes())],
+        );
+        write_jar(
+            &project.path("lib/consumer.jar"),
+            &[(
+                &format!("{user}.class"),
+                class_bytes_full(&user, 0x0021, &same, &[], Some(("id", "()I", 0x0009))),
+            )],
+        );
+        write_jar(
+            &project.path("lib/consumer-sources.jar"),
+            &[(&format!("{user}.java"), consumer.into_bytes())],
+        );
+        (project, main)
+    };
+    let projects = ["one", "two"].map(|lib| (lib, project(lib)));
+    let daemon = SharedDaemon::start_detached(Duration::from_secs(2));
+    let options = json!({ "downloadSources": false });
+    let mut windows: Vec<_> = projects
+        .into_iter()
+        .map(|(lib, (project, main))| {
+            let client = daemon.connect_with(&project.root, json!({}), options.clone(), None);
+            client.open(&project.url("src/app/Main.java"), &main);
+            (lib, project, main, client)
+        })
+        .collect();
+    for (_, project, main, client) in &mut windows {
+        // 工程导入完、自己的库也能解析之后再比较
+        let params = json!({
+            "textDocument": { "uri": project.url("src/app/Main.java") },
+            "position": position_of(main, "Same", 0, 0),
+        });
+        request_until_found(client, "textDocument/hover", &params);
+    }
+    let next_id = windows.iter().map(|w| w.3.next_id).max().unwrap();
+    for (.., client) in &mut windows {
+        client.next_id = next_id;
+    }
+
+    for (lib, project, main, client) in &mut windows {
+        let result = client.request_raw(
+            "java-analyzer/findUsages",
+            json!({
+                "textDocument": { "uri": project.url("src/app/Main.java") },
+                "position": position_of(main, "id()", 0, 0),
+                "scope": "all",
+                "includeDeclaration": false,
+            }),
+        );
+        let mut files: Vec<_> = result["usages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|usage| usage["location"]["uri"].as_str()?.rsplit('/').next())
+            .map(str::to_owned)
+            .collect();
+        files.sort();
+        let expected = [format!("Consumer{lib}.java"), "Main.java".to_owned()];
+        assert_eq!(files, expected, "{result}");
+        assert_eq!(result["complete"], true);
+    }
+    for (.., client) in &mut windows {
+        let outcomes = client.request_raw("java-analyzer/gradleReload", json!({ "roots": [] }));
+        assert_eq!(outcomes, json!([]));
+    }
+    for (.., client) in windows {
+        client.shutdown();
+    }
+    daemon.join();
+}
+
 /// 依赖库没有源码包、需要反编译时，`scope: "all"` 的后台计划在 rayon 线程上生成桩文件；
 /// 桩文件里的界面文案必须跟发起搜索的客户端语言一致，不能落到线程默认的中文。
 #[test]
