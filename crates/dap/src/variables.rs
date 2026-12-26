@@ -5,9 +5,11 @@ use std::rc::Rc;
 use anyhow::{bail, Context};
 use base_db::{tr, trs};
 use serde_json::{json, Value as Json};
+use syntax::{ast, SyntaxKind};
 
 use crate::{
-    evaluator::{is_subtype, Cx, Val, OBJECT},
+    eval,
+    evaluator::{incomplete, is_subtype, Cx, Val, OBJECT},
     hibernate::{self, Lazy},
     jdwp::{self, signature_to_type_name, simple_name, tag, FieldInfo, Value, Vm},
     session::{FrameRef, Session, VarRef},
@@ -961,6 +963,24 @@ impl Session {
         self.truthy(&cx, &value)
     }
 
+    /// 日志断点消息里的一个 `{表达式}`：`目标 = 值` 写回程序，其余照常求值。
+    fn eval_log_expression(&mut self, cx: &mut Cx, expression: &str) -> anyhow::Result<Val> {
+        let mut expr = eval::parse(expression).map_err(anyhow::Error::msg)?;
+        while let ast::Expr::ParenExpr(paren) = &expr {
+            expr = paren.expr().context(incomplete())?;
+        }
+        match &expr {
+            ast::Expr::AssignExpr(assignment)
+                if assignment
+                    .op_token()
+                    .is_some_and(|op| op.kind() == SyntaxKind::EQ) =>
+            {
+                self.assign_in_program(cx, assignment)
+            }
+            _ => self.eval_value(cx, &expr),
+        }
+    }
+
     /// 日志断点的消息：`{表达式}` 换成求值结果。
     pub(crate) fn interpolate_log_message(&mut self, thread: u64, message: &str) -> String {
         let Ok(vm) = self.vm() else {
@@ -981,13 +1001,15 @@ impl Session {
             };
             let expression = &rest[start + 1..start + len];
             let text = match cx.as_mut() {
-                Some(cx) => match self.eval_text(cx, expression).and_then(|val| match val {
-                    Val::Str(text) => Ok(quote(&text)),
-                    val => {
-                        let (value, signature) = self.materialize(cx, val)?;
-                        Ok(self.describe(&vm, &value, signature.as_deref()).value)
-                    }
-                }) {
+                Some(cx) => match self
+                    .eval_log_expression(cx, expression)
+                    .and_then(|val| match val {
+                        Val::Str(text) => Ok(quote(&text)),
+                        val => {
+                            let (value, signature) = self.materialize(cx, val)?;
+                            Ok(self.describe(&vm, &value, signature.as_deref()).value)
+                        }
+                    }) {
                     Ok(text) => text,
                     Err(err) => format!("<{err:#}>"),
                 },
