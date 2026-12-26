@@ -1396,6 +1396,19 @@ fn lombok_surely_lacks_method(db: &dyn base_db::Db, class: ClassId, name: &str) 
     })
 }
 
+/// Lombok 没有给 `class` 和它的父类型加名为 `name` 的方法。
+fn lombok_adds_no_method(db: &dyn base_db::Db, class: ClassId, name: &str) -> bool {
+    let supers = all_supers(db, class);
+    let mut classes = std::iter::once(class).chain(supers.iter().copied());
+    classes.clone().all(|class| {
+        !class_may_have_lombok_members(db, class) || lombok_surely_lacks_method(db, class, name)
+    }) || classes.all(|class| {
+        // 没用 Lombok 的类不用比字段的名字
+        !class_may_have_lombok_members(db, class) && !has_unmodeled_lombok_members(db, class)
+            || lombok_adds_no_method_like(db, class, name)
+    })
+}
+
 /// 比 [`lombok_surely_lacks_method`] 多认日志注解和别的库的注解，名字则比得更宽：前缀可以来自外层类的
 /// `@Accessors`、`lombok.config` 或者算不出来的常量，所以某个字段的名字以它结尾就不算确定。
 pub(crate) fn lombok_adds_no_method_like(db: &dyn base_db::Db, class: ClassId, name: &str) -> bool {
@@ -1430,32 +1443,6 @@ pub(crate) fn lombok_adds_no_method_like(db: &dyn base_db::Db, class: ClassId, n
         let field = fold(&field.name);
         names.iter().any(|name| field.ends_with(name.as_str()))
     })
-}
-
-/// For unqualified calls, only relax the Lombok guard for logging annotations.
-/// Other Lombok transformations (including on enclosing classes) retain the
-/// conservative behavior of unqualified lookup.
-fn only_logging_lombok(db: &dyn base_db::Db, class: ClassId, name: &str) -> bool {
-    lombok_adds_no_method_like(db, class, name)
-        && std::iter::successors(Some(class), |class| hir_def::outer_class(db, *class)).all(
-            |class| {
-                let Some(data) = class_header(db, class) else {
-                    return false;
-                };
-                let Some(file) = class_source_file(db, class) else {
-                    return true;
-                };
-                let scope = hir_def::file_scope(db, file);
-                data.annotations.iter().all(|annotation| {
-                    !scope.is_lombok_annotation(annotation)
-                        || scope.imports_annotation_from_elsewhere(annotation)
-                        || annotation_path(annotation)
-                            .rsplit(['.', '/', '$'])
-                            .next()
-                            .is_some_and(|name| LOMBOK_LOGS.contains(&name))
-                })
-            },
-        )
 }
 
 /// 类上的 `@Builder` / `@SuperBuilder` 以外，Lombok 没有给类加看不见的静态字段或成员类型。这两个注解不加字段，只加
@@ -2948,14 +2935,10 @@ impl InferCtx<'_> {
         {
             return false;
         }
-        let supers = all_supers(db, *class);
-        let mut classes = std::iter::once(*class).chain(supers.iter().copied());
         if !certain && self.has_super_builder(*class) {
             return false;
         }
-        classes.clone().all(|class| {
-            !class_may_have_lombok_members(db, class) || lombok_surely_lacks_method(db, class, name)
-        }) || classes.all(|class| lombok_adds_no_method_like(db, class, name))
+        lombok_adds_no_method(db, *class, name)
     }
 
     /// `Type.name`、`value.name` 找不到字段和成员类型时能否报错。比 [`Self::can_report_missing_member`]
@@ -2974,7 +2957,8 @@ impl InferCtx<'_> {
             && std::iter::once(class)
                 .chain(all_supers(db, class).iter().copied())
                 .all(|class| {
-                    !class_may_have_lombok_static_members(db, class)
+                    // 日志注解加的字段已经合成了
+                    !has_other_lombok_annotation(db, class, true)
                         || only_builder_adds_static_members(db, class, value.is_some())
                 })
             && match value {
@@ -3124,7 +3108,7 @@ impl InferCtx<'_> {
         self.unqualified_sources_are(ok, false)
     }
 
-    /// Missing unqualified methods in a logging-only class are just as certain
+    /// Missing unqualified methods in a class with Lombok annotations are just as certain
     /// as qualified calls, provided implicit receivers and static imports are complete.
     fn can_report_missing_unqualified_method(&self, name: &str) -> bool {
         if self.can_report_unqualified(true) {
@@ -3135,15 +3119,7 @@ impl InferCtx<'_> {
         }
         let db = self.db;
         self.unqualified_sources_are(
-            |class| {
-                self.hierarchy_is_resolved(class)
-                    && std::iter::once(class)
-                        .chain(all_supers(db, class).iter().copied())
-                        .all(|class| {
-                            !class_may_have_lombok_members(db, class)
-                                || only_logging_lombok(db, class, name)
-                        })
-            },
+            |class| self.hierarchy_is_resolved(class) && lombok_adds_no_method(db, class, name),
             true,
         )
     }
