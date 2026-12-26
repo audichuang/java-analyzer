@@ -17,6 +17,8 @@ pub enum Wildcard {
     Capture {
         upper: Arc<Ty>,
         lower: Option<Arc<Ty>>,
+        /// 推断一次调用时区分各个表达式的捕获变量（每个表达式的值各捕获一次）；别处是 0。
+        id: u32,
     },
 }
 
@@ -81,7 +83,7 @@ impl Ty {
             Ty::Wildcard(Wildcard::Extends(bound) | Wildcard::Super(bound)) => {
                 bound.contains_unknown()
             }
-            Ty::Wildcard(Wildcard::Capture { upper, lower }) => {
+            Ty::Wildcard(Wildcard::Capture { upper, lower, .. }) => {
                 upper.contains_unknown()
                     || lower.as_ref().is_some_and(|lower| lower.contains_unknown())
             }
@@ -149,7 +151,7 @@ impl Ty {
     pub fn wildcard_bound(&self, db: &dyn Db, platform: Platform) -> Ty {
         match self {
             Ty::Wildcard(Wildcard::Extends(bound) | Wildcard::Super(bound)) => (**bound).clone(),
-            Ty::Wildcard(Wildcard::Capture { upper, lower }) => lower
+            Ty::Wildcard(Wildcard::Capture { upper, lower, .. }) => lower
                 .as_deref()
                 .cloned()
                 .unwrap_or_else(|| (**upper).clone()),
@@ -203,10 +205,13 @@ impl Ty {
             Ty::Wildcard(Wildcard::Super(bound)) => {
                 Ty::Wildcard(Wildcard::Super(Arc::new(bound.subst(subst))))
             }
-            Ty::Wildcard(Wildcard::Capture { upper, lower }) => Ty::Wildcard(Wildcard::Capture {
-                upper: Arc::new(upper.subst(subst)),
-                lower: lower.as_ref().map(|lower| Arc::new(lower.subst(subst))),
-            }),
+            Ty::Wildcard(Wildcard::Capture { upper, lower, id }) => {
+                Ty::Wildcard(Wildcard::Capture {
+                    id: *id,
+                    upper: Arc::new(upper.subst(subst)),
+                    lower: lower.as_ref().map(|lower| Arc::new(lower.subst(subst))),
+                })
+            }
             Ty::Intersection(parts) => {
                 Ty::Intersection(parts.iter().map(|p| p.subst(subst)).collect())
             }
@@ -228,12 +233,15 @@ impl Ty {
             Ty::Wildcard(Wildcard::Super(bound)) => {
                 Ty::Wildcard(Wildcard::Super(Arc::new(bound.erase_params_of(owner))))
             }
-            Ty::Wildcard(Wildcard::Capture { upper, lower }) => Ty::Wildcard(Wildcard::Capture {
-                upper: Arc::new(upper.erase_params_of(owner)),
-                lower: lower
-                    .as_ref()
-                    .map(|lower| Arc::new(lower.erase_params_of(owner))),
-            }),
+            Ty::Wildcard(Wildcard::Capture { upper, lower, id }) => {
+                Ty::Wildcard(Wildcard::Capture {
+                    id: *id,
+                    upper: Arc::new(upper.erase_params_of(owner)),
+                    lower: lower
+                        .as_ref()
+                        .map(|lower| Arc::new(lower.erase_params_of(owner))),
+                })
+            }
             Ty::Intersection(parts) => {
                 Ty::Intersection(parts.iter().map(|p| p.erase_params_of(owner)).collect())
             }
@@ -252,7 +260,7 @@ impl Ty {
             Ty::Wildcard(Wildcard::Extends(bound) | Wildcard::Super(bound)) => {
                 bound.mentions_params_of(owner)
             }
-            Ty::Wildcard(Wildcard::Capture { upper, lower }) => {
+            Ty::Wildcard(Wildcard::Capture { upper, lower, .. }) => {
                 upper.mentions_params_of(owner)
                     || lower
                         .as_ref()
@@ -277,7 +285,7 @@ impl Ty {
             Ty::Wildcard(Wildcard::Extends(bound) | Wildcard::Super(bound)) => {
                 bound.mentions_params_where(pred)
             }
-            Ty::Wildcard(Wildcard::Capture { upper, lower }) => {
+            Ty::Wildcard(Wildcard::Capture { upper, lower, .. }) => {
                 upper.mentions_params_where(pred)
                     || lower
                         .as_ref()
@@ -332,7 +340,7 @@ impl Ty {
                 bound.render(db, qualified, out);
             }
             // 捕获变量不是源码里写出来的类型：按它的界显示
-            Ty::Wildcard(Wildcard::Capture { upper, lower }) => match lower {
+            Ty::Wildcard(Wildcard::Capture { upper, lower, .. }) => match lower {
                 Some(lower) => {
                     out.push_str("? super ");
                     lower.render(db, qualified, out);
@@ -663,7 +671,18 @@ fn capture_arg(
         push_upper_bound(db, platform, &mut uppers, (**bound).clone());
     }
     for declared in crate::lower::type_param_bounds(db, id).iter() {
-        push_upper_bound(db, platform, &mut uppers, declared.subst(plain));
+        // 上界是另一个类型参数、它的实参也是通配符时，取那个捕获变量的上界
+        let bound = match declared {
+            Ty::TypeParam(other)
+                if *other != id && plain.get(*other).is_some_and(Ty::is_wildcard) =>
+            {
+                crate::lower::type_param_bounds(db, *other)
+                    .first()
+                    .map_or(Ty::Unknown, |b| b.subst(plain))
+            }
+            declared => declared.subst(plain),
+        };
+        push_upper_bound(db, platform, &mut uppers, bound);
     }
     let upper = match uppers.as_slice() {
         [] => Ty::object(db, platform),
@@ -677,6 +696,7 @@ fn capture_arg(
     Ty::Wildcard(Wildcard::Capture {
         upper: Arc::new(upper),
         lower,
+        id: 0,
     })
 }
 
