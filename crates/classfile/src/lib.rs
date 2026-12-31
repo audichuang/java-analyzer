@@ -365,6 +365,11 @@ impl ClassPath {
         self.class(binary_name).is_some_and(ClassRef::is_shadowed)
     }
 
+    /// Some class is in more than one container.
+    pub fn has_shadowed(&self) -> bool {
+        self.table.has_shadowed()
+    }
+
     /// 类文件的原始字节（反编译要读方法体，[`ClassPath::load`] 不保留这些）。
     pub fn read_class_bytes(&self, binary_name: &str) -> Option<Vec<u8>> {
         let container = self.class(binary_name)?.container();

@@ -913,8 +913,9 @@ impl Analysis {
     ) -> Cancellable<Vec<Diagnostic>> {
         self.with_db(|db| match Self::file(db, file_id) {
             Some(file) => {
-                let diagnostics = ide_diagnostics::whole_file_diagnostics(db, file, config);
-                Self::apply_rules(db, file.dir(db), diagnostics)
+                let found = ide_diagnostics::whole_file_diagnostics(db, file, config);
+                let found = ide_diagnostics::without_version_errors(db, file, found);
+                Self::apply_rules(db, file.dir(db), found)
             }
             None => Vec::new(),
         })
@@ -937,8 +938,9 @@ impl Analysis {
     ) -> Cancellable<Vec<Diagnostic>> {
         self.with_db(|db| match Self::file(db, file_id) {
             Some(file) => {
-                let diagnostics = ide_diagnostics::diagnostics(db, file, config);
-                Self::apply_rules(db, file.dir(db), diagnostics)
+                let found = ide_diagnostics::diagnostics(db, file, config);
+                let found = ide_diagnostics::without_version_errors(db, file, found);
+                Self::apply_rules(db, file.dir(db), found)
             }
             None => Self::config_file(db, file_id)
                 .filter(|_| config.semantic)

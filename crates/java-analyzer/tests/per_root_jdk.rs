@@ -18,6 +18,7 @@ const STATIC: u16 = 0x0008;
 const FINAL: u16 = 0x0010;
 const INTERFACE: u16 = 0x0200;
 const ABSTRACT: u16 = 0x0400;
+const ANNOTATION: u16 = 0x2000;
 
 #[derive(Default)]
 struct ConstantPool {
@@ -67,6 +68,8 @@ struct Class<'a> {
     interfaces: &'a [&'a str],
     access: u16,
     signature: Option<&'a str>,
+    /// Name and descriptor of public fields
+    fields: &'a [(&'a str, &'a str)],
     /// Name, descriptor, access and generic signature
     methods: Vec<(&'a str, &'a str, u16, Option<&'a str>)>,
     /// A method reference in the constant pool: class, name and descriptor
@@ -89,7 +92,11 @@ impl Class<'_> {
             }
             None => u16s(&[0]),
         };
-        let mut members = u16s(&[0, self.methods.len() as u16]);
+        let mut members = u16s(&[self.fields.len() as u16]);
+        for (name, descriptor) in self.fields {
+            members.extend(u16s(&[PUBLIC, pool.utf8(name), pool.utf8(descriptor), 0]));
+        }
+        members.extend(u16s(&[self.methods.len() as u16]));
         for (name, descriptor, access, generic) in &self.methods {
             members.extend(u16s(&[*access, pool.utf8(name), pool.utf8(descriptor)]));
             members.extend(signature(&mut pool, *generic));
@@ -197,6 +204,12 @@ fn fake_jdk(home: &Path, version: u32) {
             ..Default::default()
         },
         Class {
+            name: "java/lang/Override",
+            interfaces: &["java/lang/annotation/Annotation"],
+            access: INTERFACE | ABSTRACT | ANNOTATION,
+            ..Default::default()
+        },
+        Class {
             name: "java/lang/Marker",
             access: INTERFACE,
             ..Default::default()
@@ -283,6 +296,7 @@ impl Workspace {
         let mut command = Command::new(env!("CARGO_BIN_EXE_java-analyzer"));
         command
             .env_remove("JAVA_HOME")
+            .env("LC_ALL", "C")
             .env("HOME", &home)
             .env("XDG_CACHE_HOME", home.join(".cache"))
             .env("PATH", "")
@@ -1073,6 +1087,421 @@ fn same_names_in_different_jars() {
             );
         }
     }
+}
+
+/// A library names a class that each root has in another version: a member that the root's own version has
+/// is no error, and one that no version has still is.
+#[test]
+fn errors_from_another_version_of_a_library_are_dropped() {
+    let ws = workspace("versions");
+    let factory = Class {
+        name: "lib/Factory",
+        methods: vec![("make", "()Llib/Item;", PUBLIC | STATIC, None)],
+        ..Default::default()
+    };
+    ws.jar("factory.jar", &[factory.entry()]);
+    for (name, own) in [("a", "older"), ("b", "newer")] {
+        let item = Class {
+            name: "lib/Item",
+            methods: vec![(own, "()V", PUBLIC, None)],
+            ..Default::default()
+        };
+        let jar = format!("item-{name}.jar");
+        ws.jar(&jar, &[item.entry()]);
+        ws.root(
+            name,
+            17,
+            &["factory.jar", &jar],
+            &format!("class {name} {{ void m() {{\nlib.Factory.make().{own}();\nlib.Factory.make().missing();\n}} }}"),
+        );
+    }
+    for order in [["a", "b"], ["b", "a"]] {
+        let (mut lines, text) = errors(&ws, &order);
+        lines.sort();
+        let places: Vec<&str> = (lines.iter())
+            .map(|line| line.split(": ").next().unwrap())
+            .collect();
+        assert_eq!(places, ["a/src/a.java:3", "b/src/b.java:3"], "{text}");
+    }
+}
+
+/// The second check cannot tell when the copy that the module sees needs a class that the module lacks.
+#[test]
+fn errors_next_to_a_missing_class_are_kept() {
+    let ws = workspace("missing-class");
+    let factory = Class {
+        name: "lib/Factory",
+        methods: vec![
+            ("make", "()Llib/Item;", PUBLIC | STATIC, None),
+            ("extra", "()Llib/Extra;", PUBLIC | STATIC, None),
+        ],
+        ..Default::default()
+    };
+    ws.jar("factory.jar", &[factory.entry()]);
+    let extra = Class {
+        name: "lib/Extra",
+        ..Default::default()
+    };
+    let item = |methods| Class {
+        name: "lib/Item",
+        methods,
+        ..Default::default()
+    };
+    let take = ("take", "(Ljava/lang/String;)V", PUBLIC, None);
+    ws.jar("item-a.jar", &[item(vec![take]).entry(), extra.entry()]);
+    let take = ("take", "(Llib/Nowhere;)V", PUBLIC, None);
+    let newer = ("newer", "(Ljava/lang/Object;)V", PUBLIC, None);
+    ws.jar("item-b.jar", &[item(vec![take, newer]).entry()]);
+    ws.root("a", 17, &["factory.jar", "item-a.jar"], "class a { }");
+    ws.root(
+        "b",
+        17,
+        &["factory.jar", "item-b.jar"],
+        "class b { void m() {\nlib.Factory.make().take(1);\nlib.Factory.make().newer(lib.Factory.extra());\nlib.Factory.make().newer(1);\n} }",
+    );
+    let (mut lines, text) = errors(&ws, &["a", "b"]);
+    lines.sort();
+    let places: Vec<&str> = (lines.iter())
+        .map(|line| line.split(": ").next().unwrap())
+        .collect();
+    assert_eq!(places, ["b/src/b.java:2", "b/src/b.java:3"], "{text}");
+}
+
+/// The places (`line`) of the errors in root `b`, opened together with an empty root `a` that comes first:
+/// `shared` is on both class paths, `a` and `b` are the versions of the same classes that each has.
+/// The classes `lib.Nowhere` (in no jar) and `lib.Extra` (only in that of `a`) are for the caller to name.
+fn errors_with_versions(
+    name: &str,
+    shared: &[Class<'_>],
+    versions: [&[Class<'_>]; 2],
+    source: &str,
+) -> (Vec<String>, String) {
+    let ws = workspace(name);
+    let jar = |name: &str, classes: &[Class<'_>]| {
+        let entries: Vec<_> = classes.iter().map(Class::entry).collect();
+        ws.jar(name, &entries);
+    };
+    jar("shared.jar", shared);
+    jar("a.jar", versions[0]);
+    jar("b.jar", versions[1]);
+    ws.root("a", 15, &["shared.jar", "a.jar"], "class a { }");
+    ws.root("b", 15, &["shared.jar", "b.jar"], source);
+    let (lines, text) = errors(&ws, &["a", "b"]);
+    let mut places: Vec<String> = (lines.iter())
+        .filter(|line| !line.contains("Unchecked call"))
+        .map(|line| line.split(": ").next().unwrap().to_owned())
+        .collect();
+    places.sort();
+    places.dedup();
+    let line = |place: &String| place.strip_prefix("b/src/b.java:").map(str::to_owned);
+    (places.iter().filter_map(line).collect(), text)
+}
+
+/// The classes above a class are the module's copies only, also when an interface comes after `Object`.
+#[test]
+fn an_interface_of_another_version_is_replaced() {
+    let init = ("<init>", "()V", PUBLIC, None);
+    let shared = [Class {
+        name: "lib/Base",
+        interfaces: &["lib/Item"],
+        access: ABSTRACT,
+        methods: vec![init],
+        ..Default::default()
+    }];
+    let item = |method| Class {
+        name: "lib/Item",
+        access: INTERFACE | ABSTRACT,
+        methods: vec![(method, "()V", PUBLIC | ABSTRACT, None)],
+        ..Default::default()
+    };
+    let source = "class b extends lib.Base {
+@Override public void newer() { }
+}
+class c extends lib.Base {
+}";
+    let versions: [&[Class<'_>]; 2] = [&[item("older")], &[item("newer")]];
+    let (lines, text) = errors_with_versions("interface-version", &shared, versions, source);
+    assert_eq!(lines, ["4"], "{text}");
+}
+
+/// Each member of `lib.Item` is once used wrongly next to a class that the module lacks, which javac rejects,
+/// and once in a way that only the other version forbids.
+#[test]
+fn members_that_name_a_missing_class_keep_their_errors() {
+    let public = |name, descriptor, generic| (name, descriptor, PUBLIC, generic);
+    let make = |name, descriptor, generic| (name, descriptor, PUBLIC | STATIC, generic);
+    let object = "(Ljava/lang/Object;)V";
+    let shared = [Class {
+        name: "lib/Factory",
+        methods: vec![
+            make("make", "()Llib/Item;", None),
+            make(
+                "extras",
+                "()Ljava/lang/Box;",
+                Some("()Ljava/lang/Box<Llib/Extra;>;"),
+            ),
+            make("kid", "()Llib/Kid;", None),
+        ],
+        ..Default::default()
+    }];
+    let string = "(Ljava/lang/String;)V";
+    let a = [
+        Class {
+            name: "lib/Extra",
+            ..Default::default()
+        },
+        Class {
+            name: "lib/Kid",
+            ..Default::default()
+        },
+        Class {
+            name: "lib/Item",
+            fields: &[
+                ("bad", "Ljava/lang/String;"),
+                ("good", "Ljava/lang/String;"),
+            ],
+            methods: vec![
+                public("badParam", string, None),
+                public("goodParam", string, None),
+                public("badArgument", string, None),
+                public("goodArgument", string, None),
+            ],
+            ..Default::default()
+        },
+    ];
+    let boxed = "(Ljava/lang/Box;)V";
+    let b = [
+        Class {
+            name: "lib/Kid",
+            parent: Some("lib/Nowhere"),
+            ..Default::default()
+        },
+        Class {
+            name: "lib/Item",
+            fields: &[("bad", "Llib/Nowhere;"), ("good", "Ljava/lang/Integer;")],
+            methods: vec![
+                public("badParam", "(Llib/Nowhere;)V", None),
+                public("goodParam", "(Ljava/lang/Integer;)V", None),
+                public(
+                    "badArgument",
+                    boxed,
+                    Some("(Ljava/lang/Box<Llib/Nowhere;>;)V"),
+                ),
+                public(
+                    "goodArgument",
+                    boxed,
+                    Some("(Ljava/lang/Box<Ljava/lang/String;>;)V"),
+                ),
+                public("newer", object, None),
+            ],
+            ..Default::default()
+        },
+    ];
+    let source = "class b { void m(Integer i, Box<String> box) {
+lib.Factory.make().badParam(i);
+lib.Factory.make().goodParam(i);
+use(lib.Factory.make().bad);
+use(lib.Factory.make().good);
+lib.Factory.make().badArgument(box);
+lib.Factory.make().goodArgument(box);
+lib.Factory.make().newer(lib.Factory.extras());
+lib.Factory.make().newer(box);
+lib.Factory.kid().missing();
+}
+void use(Integer i) { } }";
+    let (lines, text) = errors_with_versions("missing-members", &shared, [&a, &b], source);
+    assert_eq!(lines, ["10", "2", "4", "6", "8"], "{text}");
+}
+
+/// A method that a superclass declares with a class that the module lacks says nothing about the methods
+/// that override it. The other methods of the class are still compared.
+#[test]
+fn declarations_that_override_a_missing_class_keep_their_errors() {
+    let init = ("<init>", "()V", PUBLIC, None);
+    let abstracts = |name, descriptor| (name, descriptor, PUBLIC | ABSTRACT, None);
+    let shared = [
+        Class {
+            name: "lib/Mid",
+            parent: Some("lib/Base"),
+            access: ABSTRACT,
+            methods: vec![init],
+            ..Default::default()
+        },
+        Class {
+            name: "lib/Easy",
+            parent: Some("lib/Plain"),
+            access: ABSTRACT,
+            methods: vec![init],
+            ..Default::default()
+        },
+    ];
+    let base = |name, methods| Class {
+        name,
+        access: ABSTRACT,
+        methods,
+        ..Default::default()
+    };
+    let string = "(Ljava/lang/String;)V";
+    let integer = "(Ljava/lang/Integer;)V";
+    let a = [
+        base(
+            "lib/Base",
+            vec![init, abstracts("run", string), abstracts("stop", string)],
+        ),
+        base("lib/Plain", vec![init, abstracts("stop", string)]),
+    ];
+    let nowhere = "(Llib/Nowhere;)V";
+    let b = [
+        base(
+            "lib/Base",
+            vec![init, abstracts("run", nowhere), abstracts("stop", integer)],
+        ),
+        base("lib/Plain", vec![init, abstracts("stop", integer)]),
+    ];
+    let source = "class b extends lib.Mid {
+@Override public void run(int i) { }
+@Override public void stop(Integer i) { }
+Object field = new lib.Mid() {
+@Override public void run(int i) { }
+@Override public void stop(Integer i) { }
+};
+void m() { Object local = new lib.Mid() {
+@Override public void run(int i) { }
+@Override public void stop(Integer i) { }
+}; }
+}
+class Fine extends lib.Easy {
+@Override public void stop(Integer i) { }
+Object field = new lib.Easy() {
+@Override public void stop(Integer i) { }
+};
+}";
+    let (lines, text) = errors_with_versions("missing-declarations", &shared, [&a, &b], source);
+    // Not those of `Fine`, whose supertypes are complete
+    let expected = ["1", "10", "2", "3", "4", "5", "6", "8", "9"];
+    assert_eq!(lines, expected, "{text}");
+}
+
+/// The class that the module lacks is a type argument of a supertype, the bound of a type parameter, or in an
+/// overload that does not fit. Each time once with a version of the class that is complete.
+#[test]
+fn classes_behind_a_declaration_keep_their_errors() {
+    let init = ("<init>", "()V", PUBLIC, None);
+    let generic = |name, signature, method: &'static str, access| Class {
+        name,
+        signature: Some(signature),
+        access,
+        methods: vec![(
+            method,
+            "(Ljava/lang/Object;)V",
+            access & !INTERFACE | PUBLIC,
+            Some("(TT;)V"),
+        )],
+        ..Default::default()
+    };
+    let make = |name, descriptor| (name, descriptor, PUBLIC | STATIC, None);
+    let simple = "<T:Ljava/lang/Object;>Ljava/lang/Object;";
+    let mid = |name, parent| Class {
+        name,
+        parent: Some(parent),
+        access: ABSTRACT,
+        methods: vec![init],
+        ..Default::default()
+    };
+    let shared = [
+        generic("lib/Handler", simple, "accept", INTERFACE | ABSTRACT),
+        generic("lib/Sink", simple, "add", 0),
+        mid("lib/Mid", "lib/Base"),
+        mid("lib/Easy", "lib/Plain"),
+        Class {
+            name: "lib/Factory",
+            methods: vec![
+                make("bad", "()Llib/Bad;"),
+                make("good", "()Llib/Good;"),
+                make("bounded", "()Llib/Bounded;"),
+                make("free", "()Llib/Free;"),
+                make("sender", "()Llib/Sender;"),
+            ],
+            ..Default::default()
+        },
+    ];
+    let handler = |name, signature| Class {
+        name,
+        interfaces: &["lib/Handler"],
+        access: ABSTRACT,
+        signature: Some(signature),
+        methods: vec![init],
+        ..Default::default()
+    };
+    let sink = |name, signature| Class {
+        name,
+        parent: Some("lib/Sink"),
+        signature: Some(signature),
+        ..Default::default()
+    };
+    let bounded = |name, signature, descriptor| Class {
+        name,
+        signature: Some(signature),
+        methods: vec![("set", descriptor, PUBLIC, Some("(TT;)V"))],
+        ..Default::default()
+    };
+    let sender = |methods| Class {
+        name: "lib/Sender",
+        methods,
+        ..Default::default()
+    };
+    let send = |name, descriptor| (name, descriptor, PUBLIC, None);
+    let (string, integer) = ("(Ljava/lang/String;)V", "(Ljava/lang/Integer;)V");
+    let handles_strings = "Ljava/lang/Object;Llib/Handler<Ljava/lang/String;>;";
+    let handles_integers = "Ljava/lang/Object;Llib/Handler<Ljava/lang/Integer;>;";
+    let of_strings = "<T:Ljava/lang/String;>Ljava/lang/Object;";
+    let a = [
+        handler("lib/Base", handles_strings),
+        handler("lib/Plain", handles_strings),
+        sink("lib/Bad", "Llib/Sink<Ljava/lang/String;>;"),
+        sink("lib/Good", "Llib/Sink<Ljava/lang/String;>;"),
+        bounded("lib/Bounded", of_strings, string),
+        bounded("lib/Free", of_strings, string),
+        sender(vec![send("bad", string), send("good", string)]),
+    ];
+    let b = [
+        handler("lib/Base", "Ljava/lang/Object;Llib/Handler<Llib/Nowhere;>;"),
+        handler("lib/Plain", handles_integers),
+        sink("lib/Bad", "Llib/Sink<Llib/Nowhere;>;"),
+        sink("lib/Good", "Llib/Sink<Ljava/lang/Integer;>;"),
+        bounded(
+            "lib/Bounded",
+            "<T:Llib/Nowhere;>Ljava/lang/Object;",
+            "(Llib/Nowhere;)V",
+        ),
+        bounded(
+            "lib/Free",
+            "<T:Ljava/lang/Integer;>Ljava/lang/Object;",
+            integer,
+        ),
+        sender(vec![
+            send("bad", integer),
+            send("bad", "(Llib/Nowhere;)V"),
+            send("good", integer),
+            send("good", "(Ljava/lang/Thread;)V"),
+        ]),
+    ];
+    let source = "class b { void m(Integer i) {
+lib.Factory.bad().add(i);
+lib.Factory.good().add(i);
+lib.Factory.bounded().set(i);
+lib.Factory.free().set(i);
+lib.Factory.sender().bad(i);
+lib.Factory.sender().good(i);
+} }
+class Bad extends lib.Mid {
+@Override public void accept(Integer i) { }
+}
+class Good extends lib.Easy {
+@Override public void accept(Integer i) { }
+}";
+    let (lines, text) = errors_with_versions("missing-behind", &shared, [&a, &b], source);
+    assert_eq!(lines, ["10", "2", "4", "6", "9"], "{text}");
 }
 
 /// Configuration keys and static members come from the jars of the file's own root, also when

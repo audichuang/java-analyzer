@@ -677,7 +677,12 @@ pub(super) fn change_visibility(ctx: &AssistCtx<'_>, out: &mut Vec<Assist>) {
     let Some((from, _)) = ctx.enclosing_class() else {
         return;
     };
-    if hir::is_accessible(db, flags, owner, Some(from)) {
+    if hir::is_accessible(db, flags, owner, Some(from))
+        || ctx.is_right(
+            name_ref.syntax().text_range(),
+            DiagnosticCode::InaccessibleMember,
+        )
+    {
         return;
     }
     let (Some(owner_data), Some(from_data)) = (class_data(db, owner), class_data(db, from)) else {
@@ -743,7 +748,12 @@ pub(super) fn remove_final(ctx: &AssistCtx<'_>, out: &mut Vec<Assist>) {
             .is_some_and(|t| matches!(t.text(), "++" | "--")),
         _ => false,
     });
-    if !written {
+    if !written
+        || ctx.is_right(
+            name_ref.syntax().text_range(),
+            DiagnosticCode::AssignToFinal,
+        )
+    {
         return;
     }
     let Some(def) = ctx.sema.classify_name_ref(ctx.file, &name_ref) else {
@@ -840,7 +850,9 @@ pub(super) fn change_type_to_match(ctx: &AssistCtx<'_>, out: &mut Vec<Assist>) {
         return;
     };
     let value_ty = hir::denotable(ctx.db, &value_ty);
-    if !writable(&value_ty) {
+    if !writable(&value_ty)
+        || ctx.is_right(value.syntax().text_range(), DiagnosticCode::TypeMismatch)
+    {
         return;
     }
     let parent = value.syntax().parent().unwrap();
@@ -988,7 +1000,10 @@ pub(super) fn make_class_abstract(ctx: &AssistCtx<'_>, out: &mut Vec<Assist>) {
     let Some(data) = class_data(db, class) else {
         return;
     };
-    if data.flags.is_abstract() || data.flags.contains(Modifiers::FINAL) {
+    if data.flags.is_abstract()
+        || data.flags.contains(Modifiers::FINAL)
+        || super::is_implemented(ctx, &decl)
+    {
         return;
     }
     let unimplemented = hir::all_methods(db, ctx.platform(), &hir::this_ty(db, class))

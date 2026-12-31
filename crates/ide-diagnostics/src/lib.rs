@@ -58,6 +58,7 @@ mod module_access;
 mod module_info;
 mod nullness;
 mod optionals;
+mod own_copies;
 mod package_mismatch;
 mod pattern_rules;
 mod pattern_vars;
@@ -2617,6 +2618,8 @@ fn compact_source_diagnostics(db: &dyn Db, file: SourceFile, out: &mut Vec<Diagn
         });
     }
 }
+
+pub use crate::own_copies::{version_errors, without_version_errors};
 
 /// 一个文件的全部诊断，按位置排序。
 /// 文件的诊断。默认配置下的结果按文件缓存在 salsa 里：同一版本的文件上的多次请求

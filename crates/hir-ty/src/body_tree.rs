@@ -12,7 +12,8 @@ use hir_def::{source_map, DeclIdx};
 use syntax::{GreenNode, GreenToken, NodeOrToken, SyntaxKind, SyntaxNode, TextRange, TextSize};
 
 use crate::infer::{
-    body_anchor, body_key, body_syntax, infer_tracked, BodyId, BodyKey, InferenceResult,
+    body_anchor, body_key, body_syntax, infer_tracked, infer_with_own_copies, BodyId, BodyKey,
+    InferenceResult,
 };
 
 /// 一个体的语法树：体所在的成员原样保留，外层只有类型声明的头部。位置从 0 开始。
@@ -106,6 +107,13 @@ impl BodyTree {
     pub fn infer(&self, db: &dyn Db) -> InferenceResult {
         let data = body_key(db, self.body)
             .map_or_else(Arc::default, |key| Arc::clone(infer_tracked(db, key)));
+        InferenceResult::new(data, self.infer_offset)
+    }
+
+    /// [`Self::infer`] with the copies of the classes that the module of the body compiles against.
+    pub fn infer_with_own_copies(&self, db: &dyn Db) -> InferenceResult {
+        let key = body_key(db, self.body);
+        let data = key.map_or_else(Arc::default, |key| infer_with_own_copies(db, key));
         InferenceResult::new(data, self.infer_offset)
     }
 }

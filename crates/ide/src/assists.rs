@@ -80,12 +80,32 @@ struct AssistCtx<'a> {
     range: TextRange,
     /// 请求的窗口看得到的范围：按名字找没有 import 的类时用
     window: WindowScope,
+    /// The diagnostics that touch `range`
+    diagnostics: Vec<ide_diagnostics::Diagnostic>,
+    /// The errors of the file that only come from another version of a library, see [`Self::is_right`]
+    version_errors: Vec<(TextRange, ide_diagnostics::DiagnosticCode)>,
 }
 
 impl AssistCtx<'_> {
     /// 所在文件的平台
     fn platform(&self) -> hir::Platform {
         hir::Platform::of_file(self.db, self.file)
+    }
+
+    /// `target` has the error `code` only because of another version of a library, and is not reported. The
+    /// types that a fix sees still say that it is wrong: every fix of an error asks this about the code that it
+    /// is for.
+    fn is_right(&self, target: TextRange, code: ide_diagnostics::DiagnosticCode) -> bool {
+        if self.version_errors.is_empty() {
+            return false;
+        }
+        let gone = |range| self.version_errors.contains(&(range, code));
+        // The error can be at parts of the target, such as the branches of a conditional expression
+        let found = ide_diagnostics::cached_diagnostics(self.db, self.file);
+        let mut inside = (found.iter())
+            .filter(|d| d.code == code && target.contains_range(d.range))
+            .peekable();
+        gone(target) || (inside.peek().is_some() && inside.all(|d| gone(d.range)))
     }
 
     /// 去掉两端空白的选区。没有选区或者只选了空白时为 `None`。
@@ -955,6 +975,14 @@ fn legacy_field_hash(ty: &str, name: &str) -> String {
     }
 }
 
+/// The class only lacks a method in another version of a library.
+fn is_implemented(ctx: &AssistCtx<'_>, decl: &ast::TypeDecl) -> bool {
+    decl.name().is_some_and(|name| {
+        let code = ide_diagnostics::DiagnosticCode::MissingImplementation;
+        ctx.is_right(name.syntax().text_range(), code)
+    })
+}
+
 /// 非抽象类里还没有实现的抽象方法：生成桩。
 fn implement_methods(ctx: &AssistCtx<'_>, out: &mut Vec<Assist>) {
     let db = ctx.db;
@@ -964,7 +992,7 @@ fn implement_methods(ctx: &AssistCtx<'_>, out: &mut Vec<Assist>) {
     let Some(data) = class_data(db, class) else {
         return;
     };
-    if data.is_interface() {
+    if data.is_interface() || is_implemented(ctx, &decl) {
         return;
     }
     let scope = decl
@@ -1736,6 +1764,18 @@ pub(crate) fn assists(db: &dyn Db, range: FileRange, window: WindowScope) -> Vec
     if !root.text_range().contains_range(range.range) {
         return Vec::new();
     }
+    let found = ide_diagnostics::cached_diagnostics(db, file);
+    let version_errors = ide_diagnostics::version_errors(db, file, &found);
+    let here = |d: &&ide_diagnostics::Diagnostic| {
+        d.range.contains_inclusive(range.range.start())
+            || d.range
+                .intersect(range.range)
+                .is_some_and(|r| !r.is_empty())
+    };
+    let diagnostics = (found.iter().filter(here))
+        .filter(|d| !version_errors.contains(&(d.range, d.code)))
+        .cloned()
+        .collect();
     let ctx = AssistCtx {
         db,
         sema: Semantics::new(db),
@@ -1745,6 +1785,8 @@ pub(crate) fn assists(db: &dyn Db, range: FileRange, window: WindowScope) -> Vec
         root,
         range: range.range,
         window,
+        diagnostics,
+        version_errors,
     };
     let mut out = Vec::new();
     // 每个代码操作单独计时（`JA_DIAG_TIMING`），找慢的操作用
@@ -1757,15 +1799,7 @@ pub(crate) fn assists(db: &dyn Db, range: FileRange, window: WindowScope) -> Vec
     }
     // 由诊断驱动的快速修复：光标处没有任何诊断（缓存的结果）时整组跳过，
     // 免得每次移动光标都把各类检查重新跑一遍
-    let diagnostic_here = ide_diagnostics::cached_diagnostics(db, file)
-        .iter()
-        .any(|d| {
-            d.range.contains_inclusive(range.range.start())
-                || d.range
-                    .intersect(range.range)
-                    .is_some_and(|r| !r.is_empty())
-        });
-    if diagnostic_here {
+    if !ctx.diagnostics.is_empty() {
         run!(
             fixes::handle_exception,
             quick_fixes::remove_unused_symbol,

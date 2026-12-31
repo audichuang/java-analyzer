@@ -97,6 +97,21 @@ impl Platform {
         self.index
     }
 
+    /// [`Platform::of_file`], except that types read from declarations elsewhere name the copies of the
+    /// classes that the module of `file` compiles against. Only for checking an error again: everything
+    /// else compares classes by their number, and the number of a copy differs. Without a seat when no class
+    /// has copies.
+    pub fn with_own_copies(db: &dyn Db, file: SourceFile) -> Platform {
+        let platform = Platform::of_file(db, file);
+        if !crate::index::any_copies(db, platform) {
+            return platform;
+        }
+        Platform {
+            seat: crate::visibility::seat_of(db, file),
+            ..platform
+        }
+    }
+
     /// Itself when it has a seat, else the platform where `class` is declared.
     pub fn or_of_class(self, db: &dyn Db, class: ClassId) -> Platform {
         if self.has_seat() {

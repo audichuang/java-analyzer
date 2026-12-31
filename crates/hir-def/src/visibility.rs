@@ -1197,6 +1197,11 @@ pub fn imports_static_member(db: &dyn Db, file: SourceFile, name: &str) -> bool 
     })
 }
 
+/// [`Platform::with_own_copies`]
+pub(crate) fn seat_of(db: &dyn Db, file: SourceFile) -> u32 {
+    file_place(db, file).map_or(0, |(module, test)| module.0 * 2 + u32::from(test) + 1)
+}
+
 /// The copy of `class` that the module of `platform` compiles against. `class` itself when it sees none, and
 /// on a platform without a module.
 pub fn class_seen_from(db: &dyn Db, platform: Platform, class: ClassId) -> ClassId {
@@ -1208,18 +1213,7 @@ pub fn class_seen_from(db: &dyn Db, platform: Platform, class: ClassId) -> Class
         return class;
     }
     let (module, test) = (ModuleId(place / 2), place % 2 == 1);
-    let visibility = visibility_index(db, workspace(db));
-    let Some(sights) = visibility.modules.get(module.0 as usize) else {
-        return class;
-    };
-    let sight = &sights[usize::from(test)];
-    let index = source_class_index(db, platform);
-    let class_paths = workspace(db).class_paths(db);
-    origins(&index, class_paths, platform, &name)
-        .filter_map(|origin| Some((sight.rank(db, module, test, origin)?, origin)))
-        .min_by_key(|(rank, origin)| (is_misplaced(class_paths, *origin, &name), *rank))
-        .and_then(|(_, origin)| class_in_origin(db, &name, origin))
-        .unwrap_or(class)
+    first_copy_seen_by(db, module, test, platform, &name).unwrap_or(class)
 }
 
 /// [`crate::direct_supers`] as the code of `platform` compiles against them.

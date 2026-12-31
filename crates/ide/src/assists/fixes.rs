@@ -65,7 +65,11 @@ pub(super) fn unresolved_name_at_cursor(ctx: &AssistCtx<'_>) -> Option<ast::Name
         return None;
     }
     let name_ref = token.parent().and_then(ast::NameRef::cast)?;
-    if ctx.sema.classify_name_ref(ctx.file, &name_ref).is_some() {
+    let range = name_ref.syntax().text_range();
+    if ctx.sema.classify_name_ref(ctx.file, &name_ref).is_some()
+        || ctx.is_right(range, ide_diagnostics::DiagnosticCode::UnresolvedMethod)
+        || ctx.is_right(range, ide_diagnostics::DiagnosticCode::UnresolvedField)
+    {
         return None;
     }
     Some(name_ref)
@@ -449,7 +453,8 @@ pub(super) fn imports_for_types(
 pub(super) fn handle_exception(ctx: &AssistCtx<'_>, out: &mut Vec<Assist>) {
     let unhandled = ide_diagnostics::unhandled_exceptions(ctx.db, ctx.file);
     let Some(target) = unhandled.iter().find(|u| {
-        u.range.contains_range(ctx.range) || u.range.contains_inclusive(ctx.range.start())
+        (u.range.contains_range(ctx.range) || u.range.contains_inclusive(ctx.range.start()))
+            && !ctx.is_right(u.range, ide_diagnostics::DiagnosticCode::UnhandledException)
     }) else {
         return;
     };
@@ -682,7 +687,10 @@ pub(super) fn add_cast(ctx: &AssistCtx<'_>, out: &mut Vec<Assist>) {
             (ty, text)
         }
     };
-    if expected.contains_unknown()
+    if ctx.is_right(
+        expr.syntax().text_range(),
+        ide_diagnostics::DiagnosticCode::TypeMismatch,
+    ) || expected.contains_unknown()
         || actual.contains_unknown()
         || matches!(expected, Ty::Void)
         || hir::is_assignable(ctx.db, ctx.platform(), &actual, &expected)
@@ -732,6 +740,12 @@ pub(super) fn add_missing_switch_cases(ctx: &AssistCtx<'_>, out: &mut Vec<Assist
     let Some(block) = switch.children().find_map(ast::SwitchBlock::cast) else {
         return;
     };
+    let keyword = switch.first_token().map(|token| token.text_range());
+    if keyword.is_some_and(|range| {
+        ctx.is_right(range, ide_diagnostics::DiagnosticCode::NonExhaustiveSwitch)
+    }) {
+        return;
+    }
     if block.syntax().text_range().contains_range(ctx.range)
         && ctx.range.start() > block.syntax().text_range().start()
     {
@@ -901,7 +915,13 @@ pub(super) fn replace_with_equals(ctx: &AssistCtx<'_>, out: &mut Vec<Assist>) {
             is_string || boxed_number
         })
     };
-    if !compared_by_value(&lhs) || !compared_by_value(&rhs) {
+    if !compared_by_value(&lhs)
+        || !compared_by_value(&rhs)
+        || ctx.is_right(
+            binary.syntax().text_range(),
+            ide_diagnostics::DiagnosticCode::BadOperand,
+        )
+    {
         return;
     }
     let lhs_text = lhs.syntax().text().to_string();

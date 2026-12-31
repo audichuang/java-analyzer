@@ -10,6 +10,7 @@
 use hir::{class_data, ClassId, ClassKind, Definition, InferDiagnosticKind, Modifiers, Ty};
 use ide_db::imports::ImportAction;
 use ide_db::TextEdit;
+use ide_diagnostics::DiagnosticCode;
 use syntax::{
     ast::{self, AstNode},
     SyntaxKind, TextRange, TextSize,
@@ -337,12 +338,14 @@ pub(super) fn create_constructor(ctx: &AssistCtx<'_>, out: &mut Vec<Assist>) {
     let new_range = new.syntax().text_range();
     let arg_ranges: Vec<_> = args.args().map(|a| a.syntax().text_range()).collect();
     let mismatch = result.diagnostics().any(|(range, kind)| {
-        matches!(
-            kind,
-            InferDiagnosticKind::ArgumentMismatch { .. }
-                | InferDiagnosticKind::UnresolvedMethod { .. }
-        ) && new_range.contains_range(range)
+        let code = match kind {
+            InferDiagnosticKind::ArgumentMismatch { .. } => DiagnosticCode::ArgumentMismatch,
+            InferDiagnosticKind::UnresolvedMethod { .. } => DiagnosticCode::UnresolvedMethod,
+            _ => return false,
+        };
+        new_range.contains_range(range)
             && !arg_ranges.iter().any(|a| a.contains_range(range))
+            && !ctx.is_right(range, code)
     });
     if !mismatch {
         return;
@@ -426,10 +429,13 @@ fn mismatched_call(
         let arg_ranges: Vec<TextRange> = arg_list.args().map(|a| a.syntax().text_range()).collect();
         let mismatch = result.diagnostics().any(|(range, kind)| match kind {
             InferDiagnosticKind::ArgumentMismatch { .. } => {
-                range == name_range || range == arg_list.syntax().text_range()
+                (range == name_range || range == arg_list.syntax().text_range())
+                    && !ctx.is_right(range, DiagnosticCode::ArgumentMismatch)
             }
             // 只有一个候选时报在实参上
-            InferDiagnosticKind::TypeMismatch { .. } => arg_ranges.contains(&range),
+            InferDiagnosticKind::TypeMismatch { .. } => {
+                arg_ranges.contains(&range) && !ctx.is_right(range, DiagnosticCode::TypeMismatch)
+            }
             _ => false,
         });
         mismatch.then_some((call, arg_list))

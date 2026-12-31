@@ -7956,6 +7956,340 @@ class Main extends spring.Holder {
     assert!(errors.is_empty(), "{errors:?}");
 }
 
+/// `members` is a file of a module that sees the new version of `lib`, and the types that `ext` names come
+/// from the old one.
+fn between_two_versions(members: &str) -> Fixture {
+    use base_db::{
+        salsa::Setter, workspace, Dependency, DependencyTarget, FileEntry, FileKind, ModuleData,
+        ModuleId, ProjectGraph, Scope, SourceRootKind,
+    };
+    use std::{path::PathBuf, sync::Arc};
+
+    let mut fx = fixture(&format!(
+        r#"
+//- /old/src/main/java/lib/Item.java
+package lib;
+public class Item {{
+    public void close() throws Exception {{}}
+    public Integer name() {{ return 1; }}
+    public void take(Integer i) {{}}
+    public void put() {{}}
+    public void run() {{}}
+    public Integer value() {{ return 1; }}
+    public String both() throws Exception {{ return ""; }}
+}}
+//- /old/src/main/java/lib/Base.java
+package lib;
+public abstract class Base {{ public abstract void stop(String s); }}
+//- /old/src/main/java/lib/Oops.java
+package lib;
+public class Oops extends Exception {{}}
+//- /new/src/main/java/lib/Oops.java
+package lib;
+public class Oops extends Nowhere {{}}
+//- /old/src/main/java/lib/Two.java
+package lib;
+public interface Two {{ void run(String s); }}
+//- /new/src/main/java/lib/Two.java
+package lib;
+public interface Two {{ void run(Nowhere s); }}
+//- /old/src/main/java/lib/Res.java
+package lib;
+public class Res implements AutoCloseable {{ public void close() throws Exception {{}} }}
+//- /old/src/main/java/lib/Task.java
+package lib;
+public interface Task {{ void run(); }}
+//- /old/src/main/java/lib/Fine.java
+package lib;
+public interface Fine {{ void run(); }}
+//- /new/src/main/java/lib/Res.java
+package lib;
+public class Res implements AutoCloseable {{ public void close() throws Nowhere {{}} }}
+//- /new/src/main/java/lib/Task.java
+package lib;
+public interface Task {{ void run() throws Nowhere; }}
+//- /new/src/main/java/lib/Fine.java
+package lib;
+public interface Fine {{ void run() throws Exception; }}
+//- /new/src/main/java/lib/Item.java
+package lib;
+public class Item {{
+    public void close() {{}}
+    public String name() {{ return ""; }}
+    public void take(String s) {{}}
+    public void put(String s) {{}}
+    public void run(Runnable r) {{}}
+    public int value() {{ return 1; }}
+    public void set(String s) {{}}
+    public void set(Nowhere s) {{}}
+    public void fine(String s) {{}}
+    public Integer both() throws Exception {{ return 1; }}
+}}
+//- /new/src/main/java/lib/Base.java
+package lib;
+public abstract class Base {{ public abstract void stop(Integer i); protected void help() {{}} }}
+//- /ext/src/main/java/ext/Factory.java
+package ext;
+public class Factory {{
+    public static lib.Item make() {{ return null; }}
+    public static lib.Res open() {{ return null; }}
+    public static void task(lib.Task task) {{}}
+    public static void fine(lib.Fine task) {{}}
+    public static void pick(lib.Fine task) {{}}
+    public static void pick(lib.Two task) {{}}
+    public static int choose(lib.Fine task) {{ return 1; }}
+    public static int choose(lib.Two task) {{ return 1; }}
+    public static int chosen(lib.Fine task) {{ return 1; }}
+}}
+//- /ext/src/main/java/ext/Parent.java
+package ext;
+public class Parent {{ public Parent() throws lib.Oops {{}} }}
+//- /ext/src/main/java/ext/Mid.java
+package ext;
+public abstract class Mid extends lib.Base {{}}
+//- /app/src/main/java/app/Main.java
+package app;
+{members}
+"#
+    ));
+    let roots = ["/old/", "/new/", "/ext/", "/app/"];
+    let ws = workspace(&fx.db);
+    let mut files = (**ws.files(&fx.db)).clone();
+    for file in &fx.files {
+        let module = roots.iter().position(|root| file.path.starts_with(root));
+        let Some(module) = module else { continue };
+        files.insert(
+            file.file_id,
+            FileEntry {
+                source: file.source,
+                kind: FileKind::Workspace {
+                    module: Some(ModuleId(module as u32)),
+                    root: SourceRootKind::Main,
+                },
+            },
+        );
+    }
+    let module = |name: &str, deps: &[u32]| ModuleData {
+        name: name.to_owned(),
+        root: PathBuf::from(format!("/{name}")),
+        source_roots: Vec::new(),
+        compilations: Default::default(),
+        language_level: None,
+        api_release: None,
+        test_language_level: None,
+        preview: false,
+        dependencies: deps
+            .iter()
+            .map(|&m| Dependency {
+                target: DependencyTarget::Module(ModuleId(m)),
+                scope: Scope::Compile,
+            })
+            .collect(),
+        output_dirs: Vec::new(),
+        encoding: None,
+        replaced_jars: Vec::new(),
+        repackaged_jars: Vec::new(),
+        spring_active_profiles: None,
+        artifact: None,
+        transitive_dependencies: false,
+        source_sets: Vec::new(),
+    };
+    let project = ProjectGraph {
+        modules: vec![
+            module("old", &[]),
+            module("new", &[]),
+            module("ext", &[0]),
+            module("app", &[1, 2]),
+        ],
+        ..ProjectGraph::default()
+    };
+    ws.set_files(&mut fx.db).to(Arc::new(files));
+    ws.set_project(&mut fx.db).to(Arc::new(project));
+    fx
+}
+
+/// `ext` returns the old version of `lib.Item`, and `app` compiles against the new one: a fix for an error that
+/// only the old one has would change correct code.
+#[test]
+fn no_fixes_for_errors_of_another_version_of_a_library() {
+    let offered = |members: &str| -> Vec<String> {
+        let fx = between_two_versions(members);
+        let (_, file_id, offset) = fx.position();
+        let range = crate::FileRange {
+            file_id,
+            range: TextRange::empty(offset),
+        };
+        crate::assists::assists(&fx.db, range, crate::WindowScope::All)
+            .into_iter()
+            .map(|assist| assist.id.to_string())
+            .collect()
+    };
+    let method = |body: &str| {
+        offered(&format!(
+            "class Main {{ static void wrong() {{}} static void use(String s) {{}} void m(Long l) {{ {body} }} }}"
+        ))
+    };
+    let fixes = [
+        "add_throws",
+        "surround_with_try_catch",
+        "change_type_to_match",
+        "make_class_abstract",
+        "implement_methods",
+        "remove_argument",
+        "change_parameter_type",
+        "replace_with_equals",
+        "add_catch_clause",
+        "import_static_member",
+        "create_method",
+    ];
+    let mut found = [
+        method("ext.Factory.make().run(() -> { System.out.$0println(); });"),
+        method("boolean b = ext.Factory.make().value() $0== l;"),
+        method("use($0ext.Factory.make().name());"),
+        method("$0try { ext.Factory.make().close(); } finally { }"),
+        method("try { ext.Factory.make().close(); } $0finally { }"),
+        offered(
+            "class Main extends ext.Mid { public void stop(Integer i) { $0help(); } }
+             class Util { static void help() {} }",
+        ),
+        method("ext.Factory.make().$0close();"),
+        method("String s = ext.Factory.make().$0name();"),
+        method("String $0s = ext.Factory.make().name();"),
+        method("ext.Factory.make().take($0\"\");"),
+        method("ext.Factory.make().$0put(\"\");"),
+        method("ext.Factory.make().put($0\"\");"),
+        offered("class $0Main extends ext.Mid { public void stop(Integer i) {} }"),
+        offered("class Main extends $0ext.Mid { public void stop(Integer i) {} }"),
+        offered("class Main extends ext.Mid { public void $0stop(Integer i) {} }"),
+    ];
+    for ids in &mut found {
+        ids.retain(|id| fixes.contains(&id.as_str()));
+    }
+    assert_eq!(found, [const { Vec::<String>::new() }; 15]);
+    // An error of both versions
+    let ids = method("Boolean t = ext.Factory.make().$0name();");
+    assert!(ids.iter().any(|id| id == "change_type_to_match"), "{ids:?}");
+    let ids = offered("class $0Main extends ext.Mid { }");
+    assert!(ids.iter().any(|id| id == "implement_methods"), "{ids:?}");
+    // An error of both versions next to one that is dropped
+    let ids = method("for (ext.Factory.make().put(\"\"), wrong($0\"\"); ; ) { }");
+    assert!(ids.iter().any(|id| id == "remove_argument"), "{ids:?}");
+    let ids = offered(
+        "class Main implements $0Runnable { Object o = new ext.Mid() { public void stop(Integer i) {} }; }",
+    );
+    assert!(ids.iter().any(|id| id == "implement_methods"), "{ids:?}");
+    // Another error at the same place
+    let ids = method("Integer i = ext.Factory.make().$0both();");
+    assert!(ids.iter().any(|id| id == "add_throws"), "{ids:?}");
+    assert!(
+        !ids.iter().any(|id| id == "change_type_to_match"),
+        "{ids:?}"
+    );
+}
+
+/// `app` lacks a class of a member that the code does not name, or of an overload that is not chosen.
+#[test]
+fn errors_stay_when_a_member_names_a_missing_class() {
+    let errors_in = |members: &str| -> usize {
+        let fx = between_two_versions(&format!("{members}$0"));
+        let (_, file_id, _) = fx.position();
+        let file = base_db::source_file(&fx.db, file_id).unwrap();
+        let found = ide_diagnostics::diagnostics(&fx.db, file, &Default::default());
+        let found = ide_diagnostics::without_version_errors(&fx.db, file, found);
+        let is_error =
+            |d: &&ide_diagnostics::Diagnostic| d.severity == ide_diagnostics::Severity::Error;
+        found.iter().filter(is_error).count()
+    };
+    let errors = |body: &str| {
+        errors_in(&format!(
+            "class Main {{ static void t() throws Exception {{}} static boolean b() {{ return true; }} void m() {{ {body} }} }}"
+        ))
+    };
+    let consumer = "java.util.function.Consumer<String> c = ext.Factory.make()";
+    let found = [
+        errors(&format!("{consumer}::set;")),
+        errors(&format!("{consumer}::fine;")),
+        errors("ext.Factory.pick(Main::t);"),
+        errors("ext.Factory.fine(Main::t);"),
+        errors("ext.Factory.task(() -> { String s = ext.Factory.make().name(); });"),
+        errors("ext.Factory.fine(() -> { String s = ext.Factory.make().name(); });"),
+        errors_in("class Main extends ext.Parent { Main() {} }"),
+        errors_in("class Main extends ext.Parent { static void m() { new Main(); } }"),
+    ];
+    assert_eq!(found, [1, 0, 1, 0, 1, 0, 1, 1]);
+    assert_eq!(errors("try (var r = ext.Factory.open()) {}"), 1);
+    assert_eq!(
+        errors("ext.Factory.task(() -> { throw new Exception(); });"),
+        1
+    );
+    assert_eq!(
+        errors("ext.Factory.fine(() -> { throw new Exception(); });"),
+        0
+    );
+    // Wherever in the statement the method reference is
+    let pick = |argument: &str| errors(&format!("boolean b = true; ext.Factory.pick({argument});"));
+    let nested =
+        |argument: &str| errors(&format!("String.valueOf(ext.Factory.choose({argument}));"));
+    let found = [
+        pick("b ? Main::t : Main::t"),
+        pick("(b ? (Main::t) : Main::t)"),
+        pick("switch (1) { default -> Main::t; }"),
+        nested("Main::t"),
+        errors("ext.Factory.fine(b() ? Main::t : Main::t);"),
+        errors("String.valueOf(ext.Factory.chosen(Main::t));"),
+        errors("String s = ext.Factory.make().name();"),
+    ];
+    assert_eq!(found, [2, 1, 1, 1, 0, 0, 0]);
+}
+
+/// What the second check finds out about the library is not kept after an edit of it or of the class path.
+#[test]
+fn errors_follow_edits_of_the_library_that_the_module_sees() {
+    use base_db::{
+        salsa::{Durability, Setter},
+        workspace, DependencyTarget, ModuleId,
+    };
+    use std::sync::Arc;
+
+    let mut fx = between_two_versions(
+        "class Main { void m() { String s = ext.Factory.make().name(); ext.Factory.make().fine(s); } }$0",
+    );
+    let (_, main, _) = fx.position();
+    let errors = |fx: &Fixture| {
+        let file = base_db::source_file(&fx.db, main).unwrap();
+        let found = ide_diagnostics::diagnostics(&fx.db, file, &Default::default());
+        let found = ide_diagnostics::without_version_errors(&fx.db, file, found);
+        let is_error =
+            |d: &&ide_diagnostics::Diagnostic| d.severity == ide_diagnostics::Severity::Error;
+        found.iter().filter(is_error).count()
+    };
+    assert_eq!(errors(&fx), 0);
+
+    let item = (fx.files.iter())
+        .find(|file| file.path == "/new/src/main/java/lib/Item.java")
+        .unwrap()
+        .source;
+    let text = item.text(&fx.db).to_string();
+    for (from, to, expected) in [
+        ("fine(String s)", "fine(Nowhere s)", 1),
+        ("String name()", "Integer name()", 1),
+        ("", "", 0),
+    ] {
+        let edited = text.replacen(from, to, 1);
+        hir::edit_text(&mut fx.db, item, edited.into(), Durability::LOW);
+        assert_eq!(errors(&fx), expected, "{to}");
+    }
+
+    let ws = workspace(&fx.db);
+    let project = ws.project(&fx.db).clone();
+    let mut with_old = (*project).clone();
+    with_old.modules[3].dependencies[0].target = DependencyTarget::Module(ModuleId(0));
+    ws.set_project(&mut fx.db).to(Arc::new(with_old));
+    assert_eq!(errors(&fx), 2);
+    ws.set_project(&mut fx.db).to(project);
+    assert_eq!(errors(&fx), 0);
+}
+
 #[test]
 fn two_versions_of_an_interface_do_not_conflict_with_each_other() {
     // old 和 new 是同一个库的两个版本：ext 的签名里用的是 old 那一份，app 自己写的是 new 那一份

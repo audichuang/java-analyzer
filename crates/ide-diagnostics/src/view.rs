@@ -151,6 +151,28 @@ impl<'db> View<'db> {
         })
     }
 
+    /// [`Self::body`] with the copies of the classes that the module of the body compiles against.
+    pub(crate) fn body_with_own_copies(
+        db: &'db dyn Db,
+        tree: Arc<hir::BodyTree>,
+    ) -> Option<View<'db>> {
+        let view = View::body(db, tree.clone())?;
+        Some(View {
+            platform: hir::Platform::with_own_copies(db, view.file),
+            sema: Semantics::with_own_copies(db, tree),
+            ..view
+        })
+    }
+
+    /// The parts of the file outside of its bodies, seen in the same way.
+    pub(crate) fn rest_with_own_copies(db: &'db dyn Db, file: SourceFile) -> View<'db> {
+        View {
+            platform: hir::Platform::with_own_copies(db, file),
+            sema: Semantics::of_files_with_own_copies(db),
+            ..View::rest(db, file, Vec::new(), &crate::file_bodies_syntax(db, file))
+        }
+    }
+
     /// `range` 所在的体（体互不重叠）。
     pub(crate) fn body_at(&self, range: TextRange) -> Option<&FileBody> {
         let (order, before) = self.bodies_before(range.start() + TextSize::from(1));

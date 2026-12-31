@@ -618,6 +618,23 @@ pub fn has_copies(db: &dyn Db, platform: Platform, binary_name: &str) -> bool {
     }
 }
 
+/// Whether [`has_copies`] is true for some class.
+pub(crate) fn any_copies(db: &dyn Db, platform: Platform) -> bool {
+    any_copies_tracked(db, workspace(db))[platform.index() as usize]
+}
+
+#[salsa::tracked(returns(ref))]
+fn any_copies_tracked(db: &dyn Db, ws: base_db::Workspace) -> Vec<bool> {
+    let any = |platform: Platform| {
+        let index = source_class_index(db, platform);
+        let class_path = ws.class_paths(db).view(platform.index());
+        !index.shadowed.is_empty()
+            || class_path.has_shadowed()
+            || index.classes.keys().any(|name| class_path.contains(name))
+    };
+    Platform::all(db).map(any).collect()
+}
+
 /// 一个二进制名在平台 `platform` 上的所有副本 `(id, 来源)`：源码（文件号顺序）在前，类路径
 /// （容器顺序）在后。第一个是主副本。
 pub fn class_copies(

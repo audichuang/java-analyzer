@@ -445,6 +445,10 @@ impl ClassTable {
         .flatten()
     }
 
+    pub(crate) fn has_shadowed(&self) -> bool {
+        !self.shadowed.is_empty()
+    }
+
     pub(crate) fn len(&self) -> usize {
         self.classes.len()
     }

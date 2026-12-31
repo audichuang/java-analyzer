@@ -460,6 +460,8 @@ fn ctx_at(db: &dyn Db, position: FilePosition) -> Option<AssistCtx<'_>> {
         range,
         // 提取接口不按名字找类
         window: base_db::WindowScope::All,
+        diagnostics: Vec::new(),
+        version_errors: Vec::new(),
     })
 }
 

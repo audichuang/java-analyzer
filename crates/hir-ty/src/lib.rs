@@ -15,8 +15,9 @@ pub use crate::{
     body_tree::{body_member, body_tree, BodyTree},
     infer::{
         body_key, body_syntax, can_complete_normally, infer, infer_annotation_value,
-        static_members_are_known, BodyId, BodyKey, CallInfo, InferDiagnostic, InferDiagnosticKind,
-        InferenceResult, LocalData, LocalId, LocalKind, Resolution,
+        infer_body_with_own_copies, static_members_are_known, BodyId, BodyKey, CallInfo,
+        InferDiagnostic, InferDiagnosticKind, InferenceResult, LocalData, LocalId, LocalKind,
+        Resolution,
     },
     lombok::{lombok_adds_constructors, lombok_may_add_method, lombok_may_add_static},
     lower::{

@@ -59,6 +59,8 @@ pub struct Semantics<'db> {
     // Opt-in for sequential whole-file classification: nearby names usually
     // use the same inference result. Request-local, never across DB revisions.
     last_inferred: Option<LastInferred>,
+    /// See [`Self::with_own_copies`]
+    own_copies: bool,
 }
 
 type LastInferred = RefCell<Option<(BodyId, Arc<InferenceResult>)>>;
@@ -85,6 +87,7 @@ impl<'db> Semantics<'db> {
             cache: RefCell::default(),
             detached: None,
             last_inferred: None,
+            own_copies: false,
         }
     }
 
@@ -107,6 +110,7 @@ impl<'db> Semantics<'db> {
             cache: RefCell::default(),
             detached: None,
             last_inferred: None,
+            own_copies: false,
         };
         // 体的节点直接对应到这个体：初始化块的下标要数兄弟节点，树里只剩它自己
         if let Some(node) = tree.body_node(&tree.root()) {
@@ -121,8 +125,29 @@ impl<'db> Semantics<'db> {
         }
     }
 
+    /// [`Self::for_body_tree`] with the copies of the classes that the module of the body compiles against,
+    /// see [`hir_def::Platform::with_own_copies`].
+    pub fn with_own_copies(db: &'db dyn Db, tree: Arc<BodyTree>) -> Semantics<'db> {
+        let result = Arc::new(tree.infer_with_own_copies(db));
+        let mut sema = Semantics::for_body_tree(db, tree.clone());
+        sema.detached = Some(Detached { tree, result });
+        sema.own_copies = true;
+        sema
+    }
+
+    /// [`Self::with_own_copies`] for the syntax tree of a file.
+    pub fn of_files_with_own_copies(db: &'db dyn Db) -> Semantics<'db> {
+        Semantics {
+            own_copies: true,
+            ..Semantics::new(db)
+        }
+    }
+
     /// 文件的平台。
     pub fn platform(&self, file: SourceFile) -> hir_def::Platform {
+        if self.own_copies {
+            return hir_def::Platform::with_own_copies(self.db, file);
+        }
         hir_def::Platform::of_file(self.db, file)
     }
 
@@ -130,6 +155,7 @@ impl<'db> Semantics<'db> {
     pub fn infer(&self, body: BodyId) -> Arc<InferenceResult> {
         match &self.detached {
             Some(detached) if detached.tree.body == body => detached.result.clone(),
+            _ if self.own_copies => Arc::new(hir_ty::infer_body_with_own_copies(self.db, body)),
             _ => {
                 let Some(cache) = &self.last_inferred else {
                     return infer(self.db, body);

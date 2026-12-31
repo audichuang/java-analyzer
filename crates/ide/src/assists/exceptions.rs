@@ -244,6 +244,8 @@ fn add_catch(ctx: &AssistCtx<'_>, stmt: &ast::TryStmt, out: &mut Vec<Assist>) {
     } else {
         ide_diagnostics::unhandled_exceptions(ctx.db, ctx.file)
     };
+    let (right, unhandled): (Vec<_>, Vec<_>) = (unhandled.into_iter())
+        .partition(|u| ctx.is_right(u.range, ide_diagnostics::DiagnosticCode::UnhandledException));
     let name = fresh_name(ctx, "e");
     let indent = ctx.indent_at(stmt.syntax().text_range().start());
     for ty in &candidates {
@@ -256,7 +258,7 @@ fn add_catch(ctx: &AssistCtx<'_>, stmt: &ast::TryStmt, out: &mut Vec<Assist>) {
         let Some(exception) = type_name(ctx, ty, stmt.syntax()) else {
             continue;
         };
-        let needs_fix = unhandled.iter().any(|u| {
+        let escapes = |u: &ide_diagnostics::UnhandledException| {
             is_subtype(ctx.db, ctx.platform(), &u.ty, ty)
                 && roots.iter().any(|root| {
                     root.text_range().contains_range(u.site)
@@ -272,7 +274,11 @@ fn add_catch(ctx: &AssistCtx<'_>, stmt: &ast::TryStmt, out: &mut Vec<Assist>) {
                             })
                             .any(|node| node == *root)
                 })
-        });
+        };
+        let needs_fix = unhandled.iter().any(escapes);
+        if !needs_fix && right.iter().any(escapes) {
+            continue;
+        }
         let (body, label, kind) = if needs_fix {
             let Some(runtime) = java_type(ctx, "java/lang/RuntimeException")
                 .and_then(|rt| type_name(ctx, &rt, stmt.syntax()))
@@ -939,12 +945,10 @@ pub(super) fn catch_finally(ctx: &AssistCtx<'_>, out: &mut Vec<Assist>) {
         if stmt
             .body()
             .is_some_and(|body| body.syntax().text_range().contains_range(ctx.range))
-            && ide_diagnostics::cached_diagnostics(ctx.db, ctx.file)
-                .iter()
-                .any(|d| {
-                    d.code == ide_diagnostics::DiagnosticCode::UnhandledException
-                        && d.range.contains_inclusive(ctx.range.start())
-                })
+            && ctx.diagnostics.iter().any(|d| {
+                d.code == ide_diagnostics::DiagnosticCode::UnhandledException
+                    && d.range.contains_inclusive(ctx.range.start())
+            })
         {
             add_catch(ctx, &stmt, out);
         }

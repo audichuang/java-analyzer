@@ -653,6 +653,13 @@ impl InferenceResult {
         lookup_range(&self.data.calls, self.relative(arg_list_range)?)
     }
 
+    /// The calls, by the ranges of their argument lists.
+    pub fn calls(&self) -> impl Iterator<Item = (TextRange, &CallInfo)> {
+        let offset = self.offset;
+        let calls = self.data.calls.iter();
+        calls.map(move |(range, call)| (*range + offset, call))
+    }
+
     /// 推断时报告的诊断，范围已经换算到绝对位置。
     pub fn diagnostics(&self) -> impl Iterator<Item = (TextRange, &InferDiagnosticKind)> + '_ {
         let offset = self.offset;
@@ -891,19 +898,41 @@ pub(crate) fn infer_tracked<'db>(
     db: &'db dyn Db,
     key: BodyKey<'db>,
 ) -> Evictable<Arc<BodyInference>> {
+    Evictable::new(infer_source(db, key, Platform::of_file))
+}
+
+fn infer_source<'db>(
+    db: &'db dyn Db,
+    key: BodyKey<'db>,
+    platform: fn(&dyn Db, SourceFile) -> Platform,
+) -> Arc<BodyInference> {
     let body = key.id(db);
     let Some(source) = body_source(db, key) else {
-        return Evictable::new(Arc::default());
+        return Arc::default();
     };
     let root = source.root();
     let Some(node) = source.body_node(&root) else {
-        return Evictable::new(Arc::default());
+        return Arc::default();
     };
-    let mut cx = InferCtx::new(db, source, body, Platform::of_file(db, source.file));
+    let mut cx = InferCtx::new(db, source, body, platform(db, source.file));
     cx.infer_body(body, &node);
     cx.drop_enum_label_diagnostics(&node);
     cx.drop_enum_label_resolutions(&node);
-    Evictable::new(Arc::new(cx.result.finish()))
+    Arc::new(cx.result.finish())
+}
+
+/// [`infer`] with the copies of the classes that the module of the body compiles against, see
+/// [`Platform::with_own_copies`]. The result is only for checking an error again.
+#[salsa::tracked(returns(clone), lru = 256)]
+pub(crate) fn infer_with_own_copies<'db>(db: &'db dyn Db, key: BodyKey<'db>) -> Arc<BodyInference> {
+    infer_source(db, key, Platform::with_own_copies)
+}
+
+/// [`infer_with_own_copies`] at the place of the body in its file.
+pub fn infer_body_with_own_copies(db: &dyn Db, body: BodyId) -> InferenceResult {
+    let data = body_key(db, body).map(|key| infer_with_own_copies(db, key));
+    let anchor = body_syntax(db, body).map(|(_, node)| body_anchor(&node).text_range().start());
+    InferenceResult::new(data.unwrap_or_default(), anchor.unwrap_or_default())
 }
 
 /// 注解元素值 `value` 的推断。注解不在任何体里：按 `class` 里的一个表达式推断。
