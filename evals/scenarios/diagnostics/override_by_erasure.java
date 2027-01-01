@@ -8,11 +8,13 @@ class OverrideByErasure {
     S<A> values(Collection<? extends F<A>> c);
     S<A> one(A a);
     <R> S<R> as(F<R> r);
+    S<A> all(A[] a);
   }
   static class I<A, B> implements S<A> {
     @Override public I values(Collection c) { return this; }
     @Override public I one(Object a) { return this; }
     @Override public I as(F r) { return this; }
+    @Override public I all(Object[] a) { return this; }
     I a(F... x) { return values(Arrays.asList(x)); }
     I b(List<F<A>> x) { return values(x); }
   }
@@ -22,6 +24,7 @@ class OverrideByErasure {
     I b = i.one("");
     I c = j.as(f);
     I d = j.one("");
+    I k = j.all(new String[0]);
     Function<String, I> e = i::one;
     S<String> s = i;
     S<String> g = s.values(l);
