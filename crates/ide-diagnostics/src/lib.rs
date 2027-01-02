@@ -3185,6 +3185,42 @@ mod tests {
             .collect()
     }
 
+    /// The body around each token is the one that a search through all bodies of the file finds.
+    #[test]
+    fn the_body_around_a_place_is_the_body_of_the_file_that_has_it() {
+        for text in [
+            "@Deprecated class A<T extends Runnable> extends Object {
+                int a = 1, b[] = { 2 };
+                Object field = new Object() { int x = 1; { x = 2; } void f() { int y = x; } };
+                static { class L { int z = 3; L() { z = 4; } void g() { } } new L(); }
+                { Runnable r = () -> { int q = 1; }; }
+                A(int p) { this(); } A() { super(); }
+                <U> void m(U u) throws Exception { new Thread() { public void run() { int k = 1; } }; enum I { X; void h() { } } }
+                abstract static class In { int c; abstract int n(int i); class Deep { int d = 5; Deep() { } } }
+            }",
+            "enum E implements Runnable { X(1) { int i = 1; public void run() { } }, @Deprecated Y(2) { public void run() { } }; final int v; E(int v) { this.v = v; } }",
+            "record R(int x, String... y) { static int s = 1; R { int t = x; } R(long z) { this((int) z); } public int x() { return x; } record S(int w) { S(int w) { this.w = w; } } }",
+            "@interface N { int value() default 1; int K = 2; class C { void c() { } } } interface J { int K = 1; default void d() { } }",
+            "int top = 1; void main() { int i = top; class L { int l = 2; } } class Inside { int j = 3; }",
+        ] {
+            let fx = fixture(&format!("//- /src/A.java
+{text}"));
+            let file = fx.file().source;
+            let root = base_db::parse(&fx.db, file).syntax_node();
+            let bodies = file_bodies_syntax(&fx.db, file);
+            let sema = Semantics::new(&fx.db);
+            let mut inside = 0;
+            for element in root.descendants_with_tokens() {
+                let range = element.text_range();
+                let all = bodies.iter().find(|(_, node)| node.text_range().contains_range(range));
+                let found = own_copies::body_around(&fx.db, &sema, file, &root, range);
+                assert_eq!(found.as_ref(), all, "{element:?} in {text}");
+                inside += usize::from(found.is_some());
+            }
+            assert!(inside > 20 && bodies.len() > 2, "{text}");
+        }
+    }
+
     fn check_fixture(fx: test_fixture::Fixture) -> Vec<(DiagnosticCode, String)> {
         let file = fx.file().source;
         let source: &str = file.text(&fx.db);

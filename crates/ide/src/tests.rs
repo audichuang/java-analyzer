@@ -7959,6 +7959,10 @@ class Main extends spring.Holder {
 /// `members` is a file of a module that sees the new version of `lib`, and the types that `ext` names come
 /// from the old one.
 fn between_two_versions(members: &str) -> Fixture {
+    file_between_two_versions(&format!("package app;\n{members}"))
+}
+
+fn file_between_two_versions(text: &str) -> Fixture {
     use base_db::{
         salsa::Setter, workspace, Dependency, DependencyTarget, FileEntry, FileKind, ModuleData,
         ModuleId, ProjectGraph, Scope, SourceRootKind,
@@ -8032,6 +8036,7 @@ public abstract class Base {{
     protected void help() {{}}
     public void more() {{}}
     public String text = "";
+    public String Other = "";
 }}
 //- /ext/src/main/java/ext/Factory.java
 package ext;
@@ -8053,8 +8058,7 @@ public class Parent {{ public Parent() throws lib.Oops {{}} }}
 package ext;
 public abstract class Mid extends lib.Base {{}}
 //- /app/src/main/java/app/Main.java
-package app;
-{members}
+{text}
 "#
     ));
     let roots = ["/old/", "/new/", "/ext/", "/app/"];
@@ -8292,11 +8296,9 @@ fn missing_methods_are_checked_again_when_a_version_decides() {
     }
 }
 
-/// The errors of `members`, before and after those that only come from another version are left out.
-fn errors_between_two_versions(
-    members: &str,
-) -> [Vec<(ide_diagnostics::DiagnosticCode, String)>; 2] {
-    let fx = between_two_versions(&format!("{members}$0"));
+/// The errors of `text`, before and after those that only come from another version are left out.
+fn errors_between_two_versions(text: &str) -> [Vec<(ide_diagnostics::DiagnosticCode, String)>; 2] {
+    let fx = file_between_two_versions(&format!("{text}$0"));
     let (_, file_id, _) = fx.position();
     let file = base_db::source_file(&fx.db, file_id).unwrap();
     let first = ide_diagnostics::diagnostics(&fx.db, file, &Default::default());
@@ -8321,10 +8323,10 @@ fn errors_between_two_versions(
 #[test]
 fn errors_of_an_enum_at_its_constants_stay() {
     for members in [
-        "enum E { X; E(int value) {} }",
-        "enum E { A { void f() {} }, B; abstract void f(); }",
-        "class Main { enum E { X, Y(1); E(int value) {} } }",
-        "enum E implements Runnable { A { public void run() {} }, B; }",
+        "package app; enum E { X; E(int value) {} }",
+        "package app; enum E { A { void f() {} }, B; abstract void f(); }",
+        "package app; class Main { enum E { X, Y(1); E(int value) {} } }",
+        "package app; enum E implements Runnable { A { public void run() {} }, B; }",
     ] {
         let [before, after] = errors_between_two_versions(members);
         assert_eq!(before.len(), 1, "{members}: {before:?}");
@@ -8336,8 +8338,9 @@ fn errors_of_an_enum_at_its_constants_stay() {
 #[test]
 fn errors_of_a_class_at_its_members_stay() {
     for members in [
-        "class P { P(int a) {} } class C extends P { C() {} }",
-        "record R(int x) { public long x() { return 1; } }",
+        "package app; class P { P(int a) {} } class C extends P { C() {} }",
+        "package app; record R(int x) { public long x() { return 1; } }",
+        "abstract void f(); void main() { }",
     ] {
         let [before, after] = errors_between_two_versions(members);
         assert_eq!(before.len(), 1, "{members}: {before:?}");
@@ -8345,12 +8348,14 @@ fn errors_of_a_class_at_its_members_stay() {
     }
 }
 
-/// The new `lib.Base` has a field `text`, which hides the one that the name means with the old version.
+/// The fields of the new `lib.Base` hide what the names mean with the old version.
 #[test]
 fn a_name_can_mean_a_member_that_only_the_seen_version_has() {
     for members in [
-        "class Main { Object text; class Inner extends ext.Mid { public void stop(Integer i) {} void run() { text.trim(); } } }",
-        "class Main { void m(Object text) { class Inner extends ext.Mid { public void stop(Integer i) {} void run() { text.trim(); } } } }",
+        "package app; class Main { Object text; class Inner extends ext.Mid { public void stop(Integer i) {} void run() { text.trim(); } } }",
+        "package app; class Main { void m(Object text) { class Inner extends ext.Mid { public void stop(Integer i) {} void run() { text.trim(); } } } }",
+        "package app; class Main { void m(Object text) { new ext.Mid() { public void stop(Integer i) {} void run() { text.trim(); } }; } }",
+        "package app; class Other {} abstract class Main extends ext.Mid { void run() { Other.trim(); } }",
     ] {
         let [before, after] = errors_between_two_versions(members);
         let unresolved = ide_diagnostics::DiagnosticCode::UnresolvedMethod;

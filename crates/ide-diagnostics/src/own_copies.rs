@@ -58,7 +58,7 @@ struct SecondCheck<'db> {
     db: &'db dyn Db,
     file: SourceFile,
     root: SyntaxNode,
-    bodies: Vec<(hir::BodyId, SyntaxNode)>,
+    sema: hir::Semantics<'db>,
     /// All errors of the file
     all: Errors,
     rest: Option<Arc<Found>>,
@@ -79,7 +79,7 @@ impl<'db> SecondCheck<'db> {
             db,
             file,
             root: base_db::parse(db, file).syntax_node(),
-            bodies: crate::file_bodies_syntax(db, file).to_vec(),
+            sema: hir::Semantics::new(db),
             all: errors.map(|d| (d.range, d.code)).collect(),
             rest: None,
             known: Known::new(db, file),
@@ -98,11 +98,7 @@ impl<'db> SecondCheck<'db> {
             d.code,
             DiagnosticCode::InvalidOverride | DiagnosticCode::MissingImplementation
         );
-        let body = self
-            .bodies
-            .iter()
-            .find(|(_, node)| node.text_range().contains_range(d.range));
-        let Some((body, node)) = body else {
+        let Some((body, node)) = body_around(db, &self.sema, file, &self.root, d.range) else {
             // The only ones here that depend on a declaration elsewhere and that the second check repeats
             if !on_declaration {
                 return false;
@@ -114,7 +110,6 @@ impl<'db> SecondCheck<'db> {
                 self.all.contains(error)
             }) && self.known.around(&self.root, None, d.range);
         };
-        let body = *body;
         let Some(key) = hir::body_key(db, body) else {
             return false;
         };
@@ -127,33 +122,23 @@ impl<'db> SecondCheck<'db> {
             return false;
         }
         let key = crate::body_in_lang(db, key, base_db::lang());
-        let start = hir::body_member(node).text_range().start();
+        let start = hir::body_member(&node).text_range().start();
         let member = |range: TextRange| range.checked_sub(start);
         let (Some(range), Some(around)) = (member(d.range), member(around)) else {
             return false;
         };
-        // Other checks look at the whole file, and the second one does not repeat them
-        let only_in_bodies = on_declaration
-            || matches!(
-                d.code,
-                DiagnosticCode::UnresolvedMethod
-                    | DiagnosticCode::ArgumentMismatch
-                    | DiagnosticCode::AmbiguousCall
-                    | DiagnosticCode::TypeMismatch
-            );
-        if !only_in_bodies {
-            let BodyChecks::Found(first) = crate::body_full(db, key) else {
-                return false;
-            };
-            if !errors(&first).contains(&(range, d.code)) {
-                return false;
-            }
-        }
         let Some(again) = body_again(db, key) else {
             return false;
         };
         let found = |(range, code): &_| self.all.contains(&(*range + start, *code));
-        is_gone(again, (range, d.code), around, found)
+        if !is_gone(again, (range, d.code), around, found) {
+            return false;
+        }
+        // The check of a class reports errors at its members, which the check of a body never repeats
+        let BodyChecks::Found(first) = crate::body_full(db, key) else {
+            return false;
+        };
+        errors(&first).contains(&(range, d.code))
             && self.known.around(&self.root, Some(body), d.range)
     }
 
@@ -170,7 +155,8 @@ impl<'db> SecondCheck<'db> {
     }
 
     /// The class of `expr` when it is written in this file. `None` for all that depends on a member of another
-    /// class, which can have another type in another version: a call, `var`, the parameter of a lambda.
+    /// class, which can have another type in another version: a call, `var`, the parameter of a lambda. A class
+    /// can also inherit a field that hides what a name outside of it means.
     fn written_class(
         &self,
         result: &hir::InferenceResult,
@@ -182,46 +168,46 @@ impl<'db> SecondCheck<'db> {
             ast::Expr::Literal(_) | ast::Expr::CastExpr(_) => inferred(),
             ast::Expr::NewExpr(it) if it.qualifier().is_none() && it.body().is_none() => inferred(),
             ast::Expr::NameExpr(it) => {
-                match result.resolution(it.name_ref()?.syntax().text_range())? {
-                    hir::Resolution::Class(class) => Some(*class),
-                    hir::Resolution::Field(field)
-                        if hir::class_source_file(self.db, field.class) == Some(self.file) =>
-                    {
-                        hir::field_ty(self.db, *field).as_class()
-                    }
-                    hir::Resolution::Local(id) => {
-                        let local = result.local(*id);
-                        let has_type = matches!(
-                            local.kind,
-                            hir::LocalKind::Param
-                                | hir::LocalKind::Local
-                                | hir::LocalKind::CatchParam
-                                | hir::LocalKind::Resource
-                                | hir::LocalKind::ForeachVar
-                        );
-                        let decl = self.root.covering_element(result.local_decl_range(*id));
-                        let mut nodes = decl.ancestors().filter(|_| has_type);
-                        let ty =
-                            nodes.find_map(|node| node.children().find_map(ast::Type::cast))?;
-                        // Not the same for `var`, which names no class
-                        let written = hir::Semantics::new(self.db).resolve_type(self.file, &ty);
-                        (local.ty.as_class()).filter(|class| written.as_class() == Some(*class))
-                    }
-                    _ => None,
+                let name = it.name_ref()?;
+                let hir::Resolution::Local(id) = result.resolution(name.syntax().text_range())?
+                else {
+                    return None;
+                };
+                let local = result.local(*id);
+                let has_type = matches!(
+                    local.kind,
+                    hir::LocalKind::Param
+                        | hir::LocalKind::Local
+                        | hir::LocalKind::CatchParam
+                        | hir::LocalKind::Resource
+                        | hir::LocalKind::ForeachVar
+                );
+                let class_body = |node: SyntaxNode| node.ancestors().find_map(ast::ClassBody::cast);
+                let decl = self.root.covering_element(result.local_decl_range(*id));
+                let decl = decl.ancestors().next().filter(|_| has_type)?;
+                if class_body(decl.clone()) != class_body(name.syntax().clone()) {
+                    return None;
                 }
+                let ty = (decl.ancestors())
+                    .find_map(|node| node.children().find_map(ast::Type::cast))?;
+                // Not the same for `var`, which names no class
+                let written = self.sema.resolve_type(self.file, &ty);
+                (local.ty.as_class()).filter(|class| written.as_class() == Some(*class))
             }
             _ => None,
         }
     }
 }
 
-/// An error that another version of a library can cause. The names that a file writes are looked up in its
-/// own module already.
+/// An error that another version of a library can cause. The names that a file writes, in its imports too, are
+/// looked up in its own module already.
 fn is_suspect(d: &Diagnostic) -> bool {
     is_checked(d)
         && !matches!(
             d.code,
-            DiagnosticCode::UnresolvedName | DiagnosticCode::UnresolvedType
+            DiagnosticCode::UnresolvedName
+                | DiagnosticCode::UnresolvedType
+                | DiagnosticCode::UnresolvedImport
         )
 }
 
@@ -264,6 +250,20 @@ fn sees_hierarchy(db: &dyn Db, file: SourceFile, class: hir::ClassId) -> bool {
 fn sees(db: &dyn Db, file: SourceFile, class: hir::ClassId) -> bool {
     hir::lookup_class_from(db, Some(file), &class.binary_name(db)) == Some(class)
         || hir::class_source_file(db, class) == Some(file)
+}
+
+/// The body of `file` that `range` is in, one of [`crate::file_bodies_syntax`].
+pub(crate) fn body_around(
+    db: &dyn Db,
+    sema: &hir::Semantics<'_>,
+    file: SourceFile,
+    root: &SyntaxNode,
+    range: TextRange,
+) -> Option<(hir::BodyId, SyntaxNode)> {
+    let node = root.covering_element(range).ancestors().next()?;
+    let body = sema.body_of(file, &node)?;
+    let (body_file, node) = hir::body_syntax(db, body)?;
+    (body_file == file && node.text_range().contains_range(range)).then_some((body, node))
 }
 
 /// The statement, or else the member with its body, that `range` is in.
