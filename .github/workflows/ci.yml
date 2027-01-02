@@ -2,7 +2,7 @@ name: CI
 
 on:
   push:
-    branches: [main]
+    branches: ['ci/**']
   pull_request:
 
 env:
@@ -25,7 +25,7 @@ jobs:
       - name: Clippy
         run: cargo clippy --workspace --all-targets
       - name: Test
-        run: cargo test --workspace
+        run: cargo test --workspace --no-fail-fast
       - name: Benchmarks compile
         run: cargo bench --workspace --no-run
 
@@ -42,7 +42,7 @@ jobs:
           distribution: temurin
           java-version: "17"
       - name: Test
-        run: cargo test --workspace
+        run: cargo test --workspace --no-fail-fast
 
   # macOS：不区分大小写的文件系统、缓存目录的位置、共享 daemon 的进程行为和 Linux 不同
   macos:
