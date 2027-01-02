@@ -369,7 +369,10 @@ fn overrides_by_erasure(
         method_sig_from(db, platform, kept),
         method_sig_from(db, platform, found),
     );
-    if kept_sig.params.len() != found_sig.params.len() || kept_sig.params == found_sig.params {
+    if kept_sig.params.len() != found_sig.params.len()
+        || kept_sig.params == found_sig.params
+        || differ_when_erased(&kept_sig.params, &found_sig.params)
+    {
         return false;
     }
     let related = hir_def::is_subclass_from(db, platform, kept.class, found.class);
@@ -392,6 +395,17 @@ fn overrides_by_erasure(
             .eq(method_sig_from(db, platform, sub).params.iter().cloned())
     };
     same(kept, found) || !related && same(found, kept)
+}
+
+/// Two parameters at the same position are different classes or primitive types. Substitution and erasure
+/// keep both, so the signatures differ whichever of them is erased. Other types are left undecided.
+fn differ_when_erased(a: &[Ty], b: &[Ty]) -> bool {
+    a.iter().zip(b).any(|pair| match pair {
+        (Ty::Class(a, _), Ty::Class(b, _)) => a != b,
+        (Ty::Primitive(a), Ty::Primitive(b)) => a != b,
+        (Ty::Class(..), Ty::Primitive(_)) | (Ty::Primitive(_), Ty::Class(..)) => true,
+        _ => false,
+    })
 }
 
 /// The type parameters of the generic methods `id` and `other`, as many in both, have the same
