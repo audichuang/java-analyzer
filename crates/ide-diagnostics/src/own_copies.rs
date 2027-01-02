@@ -122,6 +122,10 @@ impl<'db> SecondCheck<'db> {
         if d.code == DiagnosticCode::DeprecatedUsage && !uses_another_copy(db, file, body, around) {
             return false;
         }
+        // Typing makes these, and checking the whole body again for each edit costs more than this
+        if d.code == DiagnosticCode::UnresolvedMethod && self.is_missing(body, d.range) {
+            return false;
+        }
         let key = crate::body_in_lang(db, key, base_db::lang());
         let start = hir::body_member(node).text_range().start();
         let member = |range: TextRange| range.checked_sub(start);
@@ -151,6 +155,63 @@ impl<'db> SecondCheck<'db> {
         let found = |(range, code): &_| self.all.contains(&(*range + start, *code));
         is_gone(again, (range, d.code), around, found)
             && self.known.around(&self.root, Some(body), d.range)
+    }
+
+    /// The method called at `name` is missing in the class that the module sees too: this file says what class
+    /// that is, and the module sees the same copy of it and of all classes above it.
+    fn is_missing(&self, body: hir::BodyId, name: TextRange) -> bool {
+        let at = self.root.covering_element(name);
+        let call = at.ancestors().find_map(ast::MethodCall::cast);
+        let call = call.filter(|call| {
+            (call.name_ref()).is_some_and(|called| called.syntax().text_range() == name)
+        });
+        call.and_then(|call| self.written_class(&hir::infer(self.db, body), &call.receiver()?))
+            .is_some_and(|class| sees_hierarchy(self.db, self.file, class))
+    }
+
+    /// The class of `expr` when it is written in this file. `None` for all that depends on a member of another
+    /// class, which can have another type in another version: a call, `var`, the parameter of a lambda.
+    fn written_class(
+        &self,
+        result: &hir::InferenceResult,
+        expr: &ast::Expr,
+    ) -> Option<hir::ClassId> {
+        let inferred = || result.type_of(expr.syntax().text_range())?.as_class();
+        match expr {
+            ast::Expr::ParenExpr(it) => self.written_class(result, &it.expr()?),
+            ast::Expr::Literal(_) | ast::Expr::CastExpr(_) => inferred(),
+            ast::Expr::NewExpr(it) if it.qualifier().is_none() && it.body().is_none() => inferred(),
+            ast::Expr::NameExpr(it) => {
+                match result.resolution(it.name_ref()?.syntax().text_range())? {
+                    hir::Resolution::Class(class) => Some(*class),
+                    hir::Resolution::Field(field)
+                        if hir::class_source_file(self.db, field.class) == Some(self.file) =>
+                    {
+                        hir::field_ty(self.db, *field).as_class()
+                    }
+                    hir::Resolution::Local(id) => {
+                        let local = result.local(*id);
+                        let has_type = matches!(
+                            local.kind,
+                            hir::LocalKind::Param
+                                | hir::LocalKind::Local
+                                | hir::LocalKind::CatchParam
+                                | hir::LocalKind::Resource
+                                | hir::LocalKind::ForeachVar
+                        );
+                        let decl = self.root.covering_element(result.local_decl_range(*id));
+                        let mut nodes = decl.ancestors().filter(|_| has_type);
+                        let ty =
+                            nodes.find_map(|node| node.children().find_map(ast::Type::cast))?;
+                        // Not the same for `var`, which names no class
+                        let written = hir::Semantics::new(self.db).resolve_type(self.file, &ty);
+                        (local.ty.as_class()).filter(|class| written.as_class() == Some(*class))
+                    }
+                    _ => None,
+                }
+            }
+            _ => None,
+        }
     }
 }
 
@@ -190,13 +251,13 @@ fn uses_another_copy(db: &dyn Db, file: SourceFile, body: hir::BodyId, around: T
             _ => None,
         });
     let mut classes = types.chain(owners);
-    classes.any(|(range, class)| {
-        around.contains_range(range)
-            && !(sees(db, file, class)
-                && hir::all_supers(db, class)
-                    .iter()
-                    .all(|sup| sees(db, file, *sup)))
-    })
+    classes.any(|(range, class)| around.contains_range(range) && !sees_hierarchy(db, file, class))
+}
+
+/// The module of `file` sees `class` and all classes above it.
+fn sees_hierarchy(db: &dyn Db, file: SourceFile, class: hir::ClassId) -> bool {
+    let supers = hir::all_supers(db, class);
+    sees(db, file, class) && supers.iter().all(|sup| sees(db, file, *sup))
 }
 
 /// `class` is declared in `file`, or is the copy that its module sees.

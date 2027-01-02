@@ -8027,7 +8027,11 @@ public class Item {{
 }}
 //- /new/src/main/java/lib/Base.java
 package lib;
-public abstract class Base {{ public abstract void stop(Integer i); protected void help() {{}} }}
+public abstract class Base {{
+    public abstract void stop(Integer i);
+    protected void help() {{}}
+    public void more() {{}}
+}}
 //- /ext/src/main/java/ext/Factory.java
 package ext;
 public class Factory {{
@@ -8240,6 +8244,51 @@ fn errors_stay_when_a_member_names_a_missing_class() {
         errors("String s = ext.Factory.make().name();"),
     ];
     assert_eq!(found, [2, 1, 1, 1, 0, 0, 0]);
+}
+
+/// A method that the class of the receiver lacks is only an error when the module sees that class too: the
+/// class above it or the type of what comes before the call can be another one.
+#[test]
+fn missing_methods_are_checked_again_when_a_version_decides() {
+    let errors = |body: &str| -> usize {
+        let fx = between_two_versions(&format!(
+            "class Main {{ ext.Mid mid; void m(ext.Mid param) {{ {body} }} }}$0"
+        ));
+        let (_, file_id, _) = fx.position();
+        let file = base_db::source_file(&fx.db, file_id).unwrap();
+        let first = ide_diagnostics::diagnostics(&fx.db, file, &Default::default());
+        let is_missing = |d: &&ide_diagnostics::Diagnostic| {
+            d.code == ide_diagnostics::DiagnosticCode::UnresolvedMethod
+        };
+        assert_eq!(first.iter().filter(is_missing).count(), 1, "{body}");
+        let found = ide_diagnostics::without_version_errors(&fx.db, file, first);
+        found.iter().filter(is_missing).count()
+    };
+    // The old `lib.Base` has no `more()`, and the old `name()` is an `Integer`
+    for body in [
+        "param.more();",
+        "mid.more();",
+        "((ext.Mid) param).more();",
+        "for (ext.Mid each : new ext.Mid[0]) each.more();",
+        "ext.Factory.make().name().length();",
+        "(ext.Factory.make().name()).length();",
+        "var name = ext.Factory.make().name(); name.length();",
+        "for (var name : java.util.List.of(ext.Factory.make().name())) name.length();",
+    ] {
+        assert_eq!(errors(body), 0, "{body}");
+    }
+    for body in [
+        "param.nothing();",
+        "mid.nothing();",
+        "\"\".nothing();",
+        "String name = \"\"; name.nothing();",
+        "new Main().nothing();",
+        "Main.nothing();",
+        "ext.Factory.make().name().nothing();",
+        "var name = ext.Factory.make().name(); name.nothing();",
+    ] {
+        assert_eq!(errors(body), 1, "{body}");
+    }
 }
 
 /// What the second check finds out about the library is not kept after an edit of it or of the class path.
