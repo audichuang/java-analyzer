@@ -943,7 +943,10 @@ impl Analysis {
             None => Self::config_file(db, file_id)
                 .filter(|_| config.semantic)
                 .map(|r| {
-                    let diagnostics = ide_diagnostics::config_file_diagnostics(db, &r);
+                    let readers = std::cell::LazyCell::new(|| config_file::readers(db, &r));
+                    let diagnostics = ide_diagnostics::config_file_diagnostics(db, &r, |key| {
+                        readers.contains_key(&ide_db::spring::canonical(key))
+                    });
                     Self::apply_rules(db, &r.dir, diagnostics)
                 })
                 .unwrap_or_default(),

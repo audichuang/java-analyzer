@@ -157,7 +157,8 @@ files and the next key segment at the current YAML indent, with the separator an
 indentation to insert. Value completions include booleans, enum constants and metadata
 hints. Hover shows the type, default and documentation. Go to definition opens the
 corresponding `@ConfigurationProperties` field or the library class declaring the
-property. Diagnostics flag deprecated keys and unknown keys in known groups.
+property. Diagnostics flag deprecated keys, and unknown keys in known groups unless Find
+References finds code that reads them.
 
 Known keys come from `@ConfigurationProperties` in workspace sources and from
 `META-INF/spring-configuration-metadata.json` and

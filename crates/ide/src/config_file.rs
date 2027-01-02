@@ -2,14 +2,15 @@
 //! 键的类型、默认值、说明，以及跳到绑定它的 `@ConfigurationProperties` 成员（或依赖库里的类）。
 //! 从键出发查引用：Java 代码里引用这个键的地方。
 
-use base_db::{Db, ModuleId, ResourceFile, WindowGroup};
+use base_db::{Db, FileId, ModuleId, ResourceFile, WindowGroup};
 use hir::{Definition, FieldId, MethodId};
 use ide_db::{
     javadoc::javadoc_to_markdown,
     spring,
     spring_metadata::{GroupMeta, KeyMatch, MetadataSet, PropertyDecl, PropertyMeta},
 };
-use syntax::TextSize;
+use rustc_hash::FxHashMap;
+use syntax::{TextRange, TextSize};
 
 use crate::{
     hover::HoverResult,
@@ -222,31 +223,13 @@ pub(crate) fn find_all_refs(
     let property = properties
         .into_iter()
         .find(|p| p.key_range.contains_inclusive(offset))?;
-    let mut sees_resource: rustc_hash::FxHashMap<Option<ModuleId>, bool> = Default::default();
-    let wanted = spring::canonical(&property.key);
     let mut res = Vec::new();
-    // 工作区里读配置键的位置已经按文件收集过（Spring 配置关联也用它）：这里只按
-    // 键和模块可见性筛选，不要再解析、检查一遍每个 Java 文件。
-    let group = WindowGroup::of_resource(db, resource);
-    for site in workspace_property_uses(db, base_db::workspace(db), group)
-        .iter()
-        .filter(|site| spring::canonical(&site.key) == wanted)
-    {
-        let module = match base_db::file_entry(db, site.file_id).map(|e| e.kind) {
-            Some(base_db::FileKind::Workspace { module, .. }) => module,
-            _ => continue,
-        };
-        let visible = *sees_resource.entry(module).or_insert_with(|| {
-            spring::navigation_resources(db, module, group)
-                .iter()
-                .any(|r| r.file_id == resource.file_id)
-        });
-        if !visible {
-            continue;
-        }
+    let mut readers = readers(db, resource);
+    let wanted = spring::canonical(&property.key);
+    for (file_id, range) in readers.remove(&wanted).unwrap_or_default() {
         res.push(ReferenceItem {
-            file_id: site.file_id,
-            range: site.range,
+            file_id,
+            range,
             access: AccessKind::Read,
             kind: UsageKind::Unknown,
             is_write: false,
@@ -266,4 +249,33 @@ pub(crate) fn find_all_refs(
     res.sort_by_key(|item| (item.file_id, item.range.start()));
     res.dedup_by_key(|item| (item.file_id, item.range));
     Some(res)
+}
+
+/// 能看到配置文件 `resource` 的 Java 代码里读配置键的地方，按键的规范形式分组。
+pub(crate) fn readers(
+    db: &dyn Db,
+    resource: &ResourceFile,
+) -> FxHashMap<String, Vec<(FileId, TextRange)>> {
+    let mut sees_resource: FxHashMap<Option<ModuleId>, bool> = Default::default();
+    let mut readers: FxHashMap<_, Vec<_>> = FxHashMap::default();
+    // 工作区里读配置键的位置已经按文件收集过（Spring 配置关联也用它）：这里只按
+    // 模块可见性筛选，不要再解析、检查一遍每个 Java 文件。
+    let group = WindowGroup::of_resource(db, resource);
+    for site in workspace_property_uses(db, base_db::workspace(db), group).iter() {
+        let module = match base_db::file_entry(db, site.file_id).map(|e| e.kind) {
+            Some(base_db::FileKind::Workspace { module, .. }) => module,
+            _ => continue,
+        };
+        let visible = *sees_resource.entry(module).or_insert_with(|| {
+            spring::navigation_resources(db, module, group)
+                .iter()
+                .any(|r| r.file_id == resource.file_id)
+        });
+        if !visible {
+            continue;
+        }
+        let sites = readers.entry(spring::canonical(&site.key)).or_default();
+        sites.push((site.file_id, site.range));
+    }
+    readers
 }

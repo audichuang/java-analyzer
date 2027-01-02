@@ -71,8 +71,12 @@ pub(crate) fn unresolved_properties(db: &dyn Db, file: SourceFile, out: &mut Vec
 /// Spring 配置文件本身的检查：已弃用的配置项，以及已知分组下不存在的键。
 ///
 /// 只有键的前缀属于某个已知分组（来自配置元数据或 `@ConfigurationProperties`）时才报未知的键：
-/// 完全自定义的键（通过 `@Value` 使用）不报。
-pub fn config_file_diagnostics(db: &dyn Db, resource: &base_db::ResourceFile) -> Vec<Diagnostic> {
+/// 完全自定义的键（通过 `@Value` 使用）不报，查引用能找到代码在读（`is_read`）的键也不报。
+pub fn config_file_diagnostics(
+    db: &dyn Db,
+    resource: &base_db::ResourceFile,
+    is_read: impl Fn(&str) -> bool,
+) -> Vec<Diagnostic> {
     use ide_db::spring_metadata::{KeyMatch, MetadataSet};
 
     let mut out = Vec::new();
@@ -123,6 +127,7 @@ pub fn config_file_diagnostics(db: &dyn Db, resource: &base_db::ResourceFile) ->
                     unused: false,
                 });
             }
+            KeyMatch::Unknown { group: Some(_) } if is_read(&property.key) => {}
             KeyMatch::Unknown { group: Some(group) } => out.push(Diagnostic {
                 range: property.key_range,
                 message: base_db::tr!(

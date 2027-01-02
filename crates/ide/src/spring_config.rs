@@ -347,7 +347,14 @@ pub(crate) fn workspace_module(db: &dyn Db, file_id: FileId) -> Option<ModuleId>
 #[salsa::tracked(returns(clone))]
 fn file_property_uses(db: &dyn Db, file: SourceFile) -> Arc<Vec<ConfigUseSite>> {
     let text = file.text(db);
-    if !text.contains("Value") && !text.contains("Property") {
+    let reads = [
+        "${",
+        "getProperty",
+        "getRequiredProperty",
+        "containsProperty",
+        "ConditionalOnProperty",
+    ];
+    if !reads.iter().any(|read| text.contains(read)) {
         return Arc::new(Vec::new());
     }
     let file_id = file.file_id(db);
