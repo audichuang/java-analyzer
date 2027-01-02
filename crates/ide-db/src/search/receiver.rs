@@ -2,20 +2,21 @@
 //!
 //! 推断以整个方法体为单位，而同名的调用大多属于不相干的类。这里只看接收者声明的类型：那个类
 //! （连同父类型）里的同名方法都和目标无关，这处就不会是引用。只有名字的来源唯一、类型不靠实参
-//! 就能确定时才下结论，其余（`var`、返回类型不同的重载、静态导入等）一律交给推断。
+//! 就能确定时才下结论，其余（`var`、返回类型不同的重载等）一律交给推断。
 //! 不看实参个数：参数个数对不上的调用仍然要能找到，改签名时正需要它们。
 
 use base_db::{Db, SourceFile};
 use hir::{
-    all_super_tys, field_flags, file_scope, inherited_field, is_accessible, lookup_field,
-    lookup_methods, lower_type, method_data, method_flags, methods_named, resolve_simple_type,
-    this_ty, ClassId, Definition, GenericOwner, InheritedField, MethodCandidate, MethodId,
-    Platform, Semantics, Ty, TypeNs, Visibility,
+    all_super_tys, field_flags, field_ty_from, file_scope, inherited_field, is_accessible,
+    lookup_field, lookup_methods, lower_type, method_data, method_flags, method_sig_from,
+    methods_named, resolve_qualified_class_from, resolve_simple_type, this_ty, ClassId, Definition,
+    FieldCandidate, GenericOwner, InheritedField, MethodCandidate, MethodId, Modifiers, Platform,
+    Semantics, Ty, TypeNs, Visibility,
 };
 use rustc_hash::FxHashMap;
 use syntax::{
     ast::{self, AstNode},
-    SyntaxKind, SyntaxNode,
+    SyntaxKind, SyntaxNode, TextRange,
 };
 
 use super::{is_library_file, Target};
@@ -32,6 +33,21 @@ pub(super) struct ReceiverFilter<'a> {
     classes: FxHashMap<ClassId, bool>,
     /// 最近一次查过的成员，和其中声明的变量（含局部类的字段）
     variables: Option<(SyntaxNode, FxHashMap<String, Vec<SyntaxNode>>)>,
+    types: FxHashMap<(SyntaxKind, TextRange), Option<Typed>>,
+}
+
+/// The type of an expression. When not `exact`, only its class is certain: type arguments decide which of
+/// several inherited methods stays, so the methods of such a type are not looked up with them.
+#[derive(Clone)]
+struct Typed {
+    ty: Ty,
+    exact: bool,
+}
+
+enum Named {
+    Local(ast::Type),
+    Field(FieldCandidate),
+    Class(ClassId),
 }
 
 /// 一处简单名对应的局部变量。
@@ -63,12 +79,32 @@ impl<'a> ReceiverFilter<'a> {
             target,
             classes: FxHashMap::default(),
             variables: None,
+            types: FxHashMap::default(),
         };
         // 和 `Object` 的方法在同一条覆写链上时，每个类都有它
         match Ty::object(db, res.platform) {
             Ty::Class(object, _) if res.has_target(object) => None,
             _ => Some(res),
         }
+    }
+
+    /// The field `name` of `owner`; the outer `None` when a member type of that name may take its place.
+    fn field(
+        &self,
+        enclosing: &[ClassId],
+        owner: &Ty,
+        name: &str,
+    ) -> Option<Option<FieldCandidate>> {
+        let db = self.db;
+        let Some(field) = lookup_field(db, self.platform, owner, name) else {
+            return Some(None);
+        };
+        // 访问不到的字段让位给同名的成员类型
+        let flags = field_flags(db, field.id)?;
+        enclosing
+            .iter()
+            .all(|&from| is_accessible(db, flags, field.id.class, Some(from)))
+            .then_some(Some(field))
     }
 
     /// `false` 表示这个名字肯定不指向目标。
@@ -87,13 +123,17 @@ impl<'a> ReceiverFilter<'a> {
         let enclosing = self.enclosing_classes(sema, name_ref.syntax())?;
         let ty = if let Some(call) = ast::MethodCall::cast(parent.clone()) {
             match call.receiver() {
-                Some(receiver) => self.expr_ty(sema, &enclosing, &receiver, 0)?,
-                None => return (!self.may_import(self.name)).then_some(enclosing),
+                Some(receiver) => self.expr_ty(sema, &enclosing, &receiver, 0)?.ty,
+                None => {
+                    let mut classes = enclosing;
+                    classes.extend(self.imported_from(self.name)?);
+                    return Some(classes);
+                }
             }
         } else {
             let method_ref = ast::MethodRef::cast(parent)?;
             match (method_ref.receiver_expr(), method_ref.receiver_type()) {
-                (Some(receiver), None) => self.expr_ty(sema, &enclosing, &receiver, 0)?,
+                (Some(receiver), None) => self.expr_ty(sema, &enclosing, &receiver, 0)?.ty,
                 (None, Some(ty)) => sema.resolve_type(self.file, &ty),
                 _ => return None,
             }
@@ -123,12 +163,25 @@ impl<'a> ReceiverFilter<'a> {
         known
     }
 
-    fn may_import(&self, name: &str) -> bool {
+    /// The classes whose static member `name` the file imports; `None` when one is not found.
+    fn imported_from(&self, name: &str) -> Option<Vec<ClassId>> {
         file_scope(self.db, self.file)
             .static_imports()
-            .any(|import| {
-                import.is_on_demand || import.segments.last().is_some_and(|last| last == name)
+            .filter_map(|import| {
+                let (last, prefix) = import.segments.split_last()?;
+                let class = match import.is_on_demand {
+                    true => &import.segments[..],
+                    false if last == name => prefix,
+                    false => return None,
+                };
+                Some(resolve_qualified_class_from(
+                    self.db,
+                    self.platform,
+                    Some(self.file),
+                    class,
+                ))
             })
+            .collect()
     }
 
     /// 外围各层类，由内到外；有一层认不出来（`outer.new Inner() {}` 等）时为 `None`。
@@ -162,56 +215,91 @@ impl<'a> ReceiverFilter<'a> {
         enclosing: &[ClassId],
         expr: &ast::Expr,
         depth: u32,
-    ) -> Option<Ty> {
-        // 很长的链式调用里每一环都可能同名，不能每次都从头走一遍
-        if depth > 8 {
+    ) -> Option<Typed> {
+        if depth > 64 {
             return None;
         }
+        // 很长的链式调用里每一环都可能同名，不能每次都从头走一遍
+        let key = (expr.syntax().kind(), expr.syntax().text_range());
+        if let Some(known) = self.types.get(&key) {
+            return known.clone();
+        }
+        let res = self
+            .compute_expr_ty(sema, enclosing, expr, depth)
+            .filter(|typed| matches!(typed.ty, Ty::Class(..)));
+        self.types.insert(key, res.clone());
+        res
+    }
+
+    fn compute_expr_ty(
+        &mut self,
+        sema: &Semantics<'_>,
+        enclosing: &[ClassId],
+        expr: &ast::Expr,
+        depth: u32,
+    ) -> Option<Typed> {
         let db = self.db;
-        let ty = match expr {
-            ast::Expr::NameExpr(it) => self.name_ty(sema, enclosing, &it.name_ref()?)?,
-            ast::Expr::ThisExpr(it) if it.qualifier().is_none() => this_ty(db, *enclosing.first()?),
-            ast::Expr::ParenExpr(it) => self.expr_ty(sema, enclosing, &it.expr()?, depth + 1)?,
-            // 往下还要取成员的类型时，菱形的类型实参得靠推断
-            ast::Expr::NewExpr(it)
-                if depth == 0 && it.qualifier().is_none() && it.body().is_none() =>
-            {
-                sema.resolve_type(self.file, &it.ty()?)
+        Some(match expr {
+            ast::Expr::NameExpr(it) => known(self.name_ty(sema, enclosing, &it.name_ref()?)?),
+            ast::Expr::ThisExpr(it) if it.qualifier().is_none() => {
+                known(this_ty(db, *enclosing.first()?))
             }
+            ast::Expr::ParenExpr(it) => {
+                let inner = it.expr()?;
+                // `(Foo).bar`: a class is not a value
+                if let ast::Expr::NameExpr(name) = &inner {
+                    if let Named::Class(_) = self.named(sema, enclosing, &name.name_ref()?)? {
+                        return None;
+                    }
+                }
+                self.expr_ty(sema, enclosing, &inner, depth + 1)?
+            }
+            ast::Expr::NewExpr(it) if it.qualifier().is_none() && it.body().is_none() => {
+                self.written(sema, &it.ty()?)?
+            }
+            ast::Expr::CastExpr(it) => self.written(sema, &it.ty()?)?,
             ast::Expr::FieldAccess(it) => {
                 let owner = self.expr_ty(sema, enclosing, &it.receiver()?, depth + 1)?;
-                let field = lookup_field(db, self.platform, &owner, &it.name_ref()?.text())?;
-                // 访问不到的字段让位给同名的成员类型
-                let flags = field_flags(db, field.id)?;
-                enclosing
-                    .iter()
-                    .all(|&from| is_accessible(db, flags, field.id.class, Some(from)))
-                    .then_some(field.ty)?
+                let field = self.field(enclosing, &owner.ty, &it.name_ref()?.text())??;
+                match owner.exact {
+                    true => known(field.ty),
+                    false => declared(field_ty_from(db, self.platform, field.id))?,
+                }
             }
             ast::Expr::MethodCall(it) => {
                 let name = it.name_ref()?.text();
-                let methods = match it.receiver() {
+                it.arg_list()?;
+                match it.receiver() {
                     // `getClass()` 的返回类型跟着接收者变（JLS §4.3.2）
                     _ if name == "getClass" => return None,
                     Some(receiver) => {
                         let owner = self.expr_ty(sema, enclosing, &receiver, depth + 1)?;
-                        lookup_methods(db, self.platform, &owner, &name)
+                        match owner.exact {
+                            true => self.return_ty(&lookup_methods(
+                                db,
+                                self.platform,
+                                &owner.ty,
+                                &name,
+                            ))?,
+                            false => self.any_return_ty(&[owner.ty.as_class()?], &name, false)?,
+                        }
                     }
-                    None if self.may_import(&name) => return None,
-                    None => self.enclosing_methods(enclosing, &name)?,
-                };
-                self.return_ty(&methods, depth)?
+                    None => match self.enclosing_methods(enclosing, &name)? {
+                        methods if !methods.is_empty() => self.return_ty(&methods)?,
+                        _ => self.any_return_ty(&self.imported_from(&name)?, &name, true)?,
+                    },
+                }
             }
             _ => return None,
-        };
-        matches!(ty, Ty::Class(..)).then_some(ty)
+        })
     }
 
-    /// 不带限定的调用在由内到外第一个有这个名字的方法的类里找。里面有继承不到的方法时说不准。
+    /// 不带限定的调用在由内到外第一个有这个名字的方法的类里找，都没有时为空。里面有继承不到的方法时说不准。
     fn enclosing_methods(&self, enclosing: &[ClassId], name: &str) -> Option<Vec<MethodCandidate>> {
         let db = self.db;
-        enclosing.iter().find_map(|&class| {
-            let found = lookup_methods(db, self.platform, &this_ty(db, class), name);
+        let found = enclosing.iter().find_map(|&class| {
+            let ty = this_ty(db, class);
+            let found = lookup_methods(db, self.platform, &ty, name);
             if found.is_empty() {
                 return None;
             }
@@ -220,29 +308,59 @@ impl<'a> ReceiverFilter<'a> {
                 method.id.class == class
                     || !matches!(visibility, Some(Visibility::Private | Visibility::Package))
             });
-            Some(inherited.then_some(found))
-        })?
+            Some((inherited && known(ty).exact).then_some(found))
+        });
+        found.unwrap_or_else(|| Some(Vec::new()))
     }
 
-    /// 不管选中哪个重载、传什么实参都一样的返回类型。`depth` 为 0 时只用到它是哪个类。
-    fn return_ty(&self, methods: &[MethodCandidate], depth: u32) -> Option<Ty> {
-        let mut res = None;
-        for method in methods {
+    /// 不管选中哪个重载、传什么实参都一样的返回类型。
+    fn return_ty(&self, methods: &[MethodCandidate]) -> Option<Typed> {
+        same_class(methods.iter().map(|method| {
             let ty = method.ret_ty(self.db, self.platform);
-            if depth > 0 {
-                let has_params = !method_data(self.db, method.id)?.params.is_empty();
-                // 实参要做未经检查的转换时，返回类型会被擦除（JLS §15.12.2.6）
-                let erasable = has_params && matches!(&ty, Ty::Class(_, args) if !args.is_empty());
-                if erasable || ty.mentions_params_of(GenericOwner::Method(method.id)) {
-                    return None;
-                }
-            }
-            if res.as_ref().is_some_and(|res| *res != ty) {
+            let has_params = !method_data(self.db, method.id)?.params.is_empty();
+            // 实参要做未经检查的转换时，返回类型会被擦除（JLS §15.12.2.6）
+            let erasable = has_params && matches!(&ty, Ty::Class(_, args) if !args.is_empty());
+            let typed = known(ty);
+            Some(Typed {
+                exact: typed.exact
+                    && !erasable
+                    && !typed.ty.mentions_params_of(GenericOwner::Method(method.id)),
+                ..typed
+            })
+        }))
+    }
+
+    /// The return type when it does not matter which method called `name` is meant, overridden ones included.
+    fn any_return_ty(&self, classes: &[ClassId], name: &str, imported: bool) -> Option<Typed> {
+        let db = self.db;
+        let supers = classes
+            .iter()
+            .flat_map(|&class| all_super_tys(db, self.platform, &Ty::class(class)).to_vec());
+        let methods = supers.filter_map(|ty| ty.as_class()).flat_map(|class| {
+            let found = methods_named(db, class, name);
+            found.into_iter().map(move |idx| MethodId { class, idx })
+        });
+        same_class(methods.map(|id| {
+            // others are not imported, whatever the class is
+            if imported && !method_flags(db, id).is_some_and(importable) {
                 return None;
             }
-            res = Some(ty);
-        }
-        res
+            declared(method_sig_from(db, self.platform, id).ret.clone())
+        }))
+    }
+
+    /// A type as written in a cast or after `new`.
+    fn written(&self, sema: &Semantics<'_>, ty: &ast::Type) -> Option<Typed> {
+        let resolved = sema.resolve_type(self.file, ty);
+        let generic = !matches!(this_ty(self.db, resolved.as_class()?), Ty::Class(_, args) if args.is_empty());
+        // the arguments of a diamond are inferred, and those of an outer class do not tell them
+        let complete = matches!(ty, ast::Type::ClassType(ty)
+            if ty.type_arg_list().is_some_and(|list| list.args().next().is_some()));
+        let typed = known(resolved);
+        Some(Typed {
+            exact: typed.exact && (complete || !generic),
+            ..typed
+        })
     }
 
     fn name_ty(
@@ -251,35 +369,88 @@ impl<'a> ReceiverFilter<'a> {
         enclosing: &[ClassId],
         name_ref: &ast::NameRef,
     ) -> Option<Ty> {
-        let db = self.db;
-        let name = name_ref.text();
-        match self.local(name_ref) {
-            Local::Unsure => return None,
-            Local::Typed(ty) => {
+        Some(match self.named(sema, enclosing, name_ref)? {
+            Named::Local(ty) => {
                 if lower_type(&ty).is_var() {
                     return None;
                 }
                 let ty = sema.resolve_type(self.file, &ty);
                 let lombok = matches!(ty, Ty::Class(class, _)
-                    if matches!(class.binary_name(db).as_str(), "lombok/val" | "lombok/var"));
+                    if matches!(class.binary_name(self.db).as_str(), "lombok/val" | "lombok/var"));
                 return (!lombok).then_some(ty);
             }
+            Named::Field(field) => {
+                // inference takes the type from the innermost class that has the field as a member
+                let owners = enclosing.iter().filter(|&&class| {
+                    all_super_tys(self.db, self.platform, &Ty::class(class))
+                        .iter()
+                        .any(|ty| ty.as_class() == Some(field.id.class))
+                });
+                if owners.count() > 1 {
+                    return None;
+                }
+                field.ty
+            }
+            Named::Class(class) => Ty::class(class),
+        })
+    }
+
+    /// The variable or class that a simple name means, in the order of inference.
+    fn named(
+        &mut self,
+        sema: &Semantics<'_>,
+        enclosing: &[ClassId],
+        name_ref: &ast::NameRef,
+    ) -> Option<Named> {
+        let db = self.db;
+        let name = name_ref.text();
+        // the parameters of a compact constructor are not written
+        let compact = name_ref.syntax().ancestors().any(|node| {
+            ast::ConstructorDecl::cast(node).is_some_and(|it| it.param_list().is_none())
+        });
+        if compact {
+            return None;
+        }
+        match self.local(name_ref) {
+            Local::Unsure => return None,
+            Local::Typed(ty) => return Some(Named::Local(ty)),
             Local::None => {}
         }
         for &class in enclosing {
             match inherited_field(db, self.platform, &this_ty(db, class), &name) {
-                InheritedField::One(field) => return Some(field.ty),
+                InheritedField::One(field) => return Some(Named::Field(field)),
                 InheritedField::Ambiguous => return None,
                 InheritedField::None => {}
             }
         }
-        if self.may_import(&name) {
-            return None;
+        if let Some(field) = self.imported_field(&name)? {
+            return Some(Named::Field(field));
         }
         match resolve_simple_type(db, &sema.type_scope(self.file, name_ref.syntax()), &name)? {
-            TypeNs::Class(class) => Some(Ty::class(class)),
+            TypeNs::Class(class) => Some(Named::Class(class)),
             TypeNs::TypeParam(_) => None,
         }
+    }
+
+    /// The field `name` that the file imports; the outer `None` when it may be one of several.
+    fn imported_field(&self, name: &str) -> Option<Option<FieldCandidate>> {
+        let db = self.db;
+        let mut res: Option<FieldCandidate> = None;
+        for class in self.imported_from(name)? {
+            match inherited_field(db, self.platform, &Ty::class(class), name) {
+                InheritedField::One(field) => {
+                    let flags = field_flags(db, field.id)?;
+                    if !importable(flags) || res.as_ref().is_some_and(|other| other.id != field.id)
+                    {
+                        return None;
+                    }
+                    res = Some(field);
+                }
+                InheritedField::Ambiguous => return None,
+                InheritedField::None => {}
+            }
+        }
+        Some(res)
     }
 
     fn local(&mut self, name_ref: &ast::NameRef) -> Local {
@@ -316,12 +487,68 @@ impl<'a> ReceiverFilter<'a> {
     }
 }
 
+/// A type that inference sees the same way, unless it captures a wildcard or infers the rest.
+fn known(ty: Ty) -> Typed {
+    let open =
+        matches!(&ty, Ty::Class(_, args) if args.iter().any(|arg| matches!(arg, Ty::Wildcard(_))));
+    Typed {
+        exact: !open && !ty.contains_unknown(),
+        ty,
+    }
+}
+
+/// The type when all have the same class; `None` when there is none.
+fn same_class(types: impl Iterator<Item = Option<Typed>>) -> Option<Typed> {
+    let mut res: Option<Typed> = None;
+    for typed in types {
+        let typed = typed?;
+        let class = typed.ty.as_class()?;
+        res = Some(match res {
+            None => typed,
+            Some(other) if other.ty == typed.ty => Typed {
+                exact: other.exact && typed.exact,
+                ty: typed.ty,
+            },
+            Some(other) if other.ty.as_class() == Some(class) => Typed {
+                ty: Ty::class(class),
+                exact: false,
+            },
+            Some(_) => return None,
+        });
+    }
+    res
+}
+
+/// Whether a static import surely brings in a member with these flags.
+fn importable(flags: Modifiers) -> bool {
+    flags.is_static()
+        && !matches!(
+            flags.visibility(),
+            Visibility::Private | Visibility::Package
+        )
+}
+
+/// A declared type seen without the type arguments of its owner.
+fn declared(ty: Ty) -> Option<Typed> {
+    let Ty::Class(class, args) = ty else {
+        return None;
+    };
+    Some(Typed {
+        exact: args.is_empty(),
+        ty: Ty::class(class),
+    })
+}
+
 /// 名字节点 `name` 声明的变量在 `node` 处是否可见。模式变量、资源、局部类的字段等作用域另有规则的
-/// 一律算说不准。数组变量会给出元素类型，但数组上只有 `Object` 的方法，不影响结论。
+/// 一律算说不准，`Foo a[]`、`Foo... a` 的类型不是写出来的那个，也一样。
 fn visible_local(name: &SyntaxNode, node: &SyntaxNode) -> Local {
     let Some(parent) = name.parent() else {
         return Local::Unsure;
     };
+    let array = parent
+        .children_with_tokens()
+        .filter_map(|child| child.into_token())
+        .any(|token| matches!(token.kind(), SyntaxKind::L_BRACK | SyntaxKind::ELLIPSIS));
     let (ty, scope) = if let Some(param) = ast::Param::cast(parent.clone()) {
         let list = parent.parent();
         let scope = parent.ancestors().skip(1).find(|n| {
@@ -379,7 +606,9 @@ fn visible_local(name: &SyntaxNode, node: &SyntaxNode) -> Local {
         .take_while(|n| *n != scope)
         .any(|n| n.kind() == SyntaxKind::CLASS_BODY);
     match ty {
-        Some(ty) if !crosses_class && !matches!(ty, ast::Type::UnionType(_)) => Local::Typed(ty),
+        Some(ty) if !crosses_class && !array && !matches!(ty, ast::Type::UnionType(_)) => {
+            Local::Typed(ty)
+        }
         _ => Local::Unsure,
     }
 }

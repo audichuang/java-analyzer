@@ -22,13 +22,14 @@ fn find(db: &dyn Db, position: FilePosition) -> Vec<ReferenceItem> {
     .unwrap()
 }
 
-/// 光标处方法的引用正好是标了 `/*R*/` 的那些。
-fn check(source: &str) {
+/// 光标处声明的引用正好是标了 `/*R*/` 的那些；返回推断了几个方法体。
+fn check(source: &str) -> usize {
     const MARK: &str = "/*R*/";
     let fx = fixture(source);
     let (_, file_id, offset) = fx.position();
     let position = FilePosition { file_id, offset };
-    let mut found: Vec<_> = find(&fx.db, position)
+    let (refs, executions) = record_executions(&fx.db, || find(&fx.db, position));
+    let mut found: Vec<_> = refs
         .iter()
         .map(|r| (r.file_id, usize::from(r.range.start())))
         .collect();
@@ -45,6 +46,7 @@ fn check(source: &str) {
         .collect();
     expected.sort();
     assert_eq!(found, expected);
+    executions.count("infer_tracked")
 }
 
 #[test]
@@ -583,7 +585,7 @@ class Use {
 /// 声明的类型和目标无关的调用，所在的方法体不推断。
 #[test]
 fn unrelated_receivers_do_not_infer_their_bodies() {
-    let fx = fixture(
+    let inferred = check(
         r#"
 //- /p/Use.java
 package p;
@@ -594,13 +596,226 @@ class Use {
     String a(Other o) { return o.get() + o.next().get(); }
     String b() { return field.get() + this.field.get(); }
     String c() { Other local = new Other(); return local.get() + new Other().get(); }
-    String related(Base b) { return b.get(); }
+    String related(Base b) { return b./*R*/get(); }
 }
 "#,
     );
-    let (_, file_id, offset) = fx.position();
-    let (refs, executions) =
-        record_executions(&fx.db, || find(&fx.db, FilePosition { file_id, offset }));
-    assert_eq!(refs.len(), 1, "{refs:?}");
-    assert_eq!(executions.count("infer_tracked"), 1, "{executions:?}");
+    assert_eq!(inferred, 1);
+}
+
+#[test]
+fn receivers_found_through_casts_static_imports_and_raw_chains() {
+    check(
+        r#"
+//- /p/Util.java
+package p;
+public class Util { public static final Base BASE = null; public static final Other OTHER = null; public static Base base() { return null; } public static Other other() { return null; } }
+class Base { String g$0et() { return ""; } }
+class Other { String get() { return ""; } }
+class Box<T> { T item; T value() { return null; } Box<T> with(T t) { return this; } Base base() { return null; } Other other() { return null; } }
+//- /p/Use.java
+package p;
+import static p.Util.*;
+import static p.Util.BASE;
+class Use {
+    String casts(Object o) { return ((Base) o)./*R*/get() + ((Other) o).get(); }
+    String imported() { return BASE./*R*/get() + OTHER.get() + base()./*R*/get() + other().get(); }
+    String shadowed(Other BASE) { return BASE.get(); }
+    String chains(Box<Base> a, Box<Other> b) { return a.with(null).with(null).value()./*R*/get() + b.with(null).value().get() + a.with(null).other().get() + b.with(null).base()./*R*/get(); }
+    String diamond() { return new Box<>().with(null).base()./*R*/get() + new Box<>().other().get(); }
+    String raw(Box b) { return b.with(null).base()./*R*/get() + b.with(null).other().get(); }
+}
+class Own { Other base() { return null; } String m() { return base().get(); } class In { String m() { return base().get() + other().get(); } } }
+//- /p/Gone.java
+package p;
+import static gone.Missing.*;
+import static p.Util.*;
+class Gone { String m() { return ((Base) BASE)./*R*/get() + OTHER.get(); } }
+"#,
+    );
+}
+
+/// Casts, static imports and chains through generic classes are read from the declarations too.
+#[test]
+fn unrelated_chains_and_static_imports_do_not_infer_their_bodies() {
+    let inferred = check(
+        r#"
+//- /p/Util.java
+package p;
+public class Util { public static final Other OTHER = null; public static Other other() { return null; } }
+class Base { String g$0et() { return ""; } }
+class Other { String get() { return ""; } }
+class Box<T> { T value() { return null; } Box<T> with(T t) { return this; } Other other() { return null; } }
+//- /p/Use.java
+package p;
+import static p.Util.*;
+class Use {
+    String a(Object o) { return ((Other) o).get(); }
+    String b() { return OTHER.get() + other().get(); }
+    String c(Box<Base> b) { return b.with(null).with(null).other().get(); }
+    String d() { return new Box<>().with(null).other().get(); }
+    String related(Base b) { return b./*R*/get(); }
+}
+"#,
+    );
+    assert_eq!(inferred, 1);
+}
+
+#[test]
+fn type_arguments_that_are_inferred_do_not_choose_an_inherited_method() {
+    for source in [
+        r#"
+//- /p/Use.java
+package p;
+class Base { int n; }
+class Sub extends Base { int n; void h$0it() {} }
+class Outer<A> { class Inner<T extends Base> { T item; Inner(T item) { this.item = item; } } }
+class Use extends Outer<String> { int f() { new Outer<String>.Inner<>(new Sub()).item./*R*/hit(); return new Outer<String>.Inner<>(new Sub()).item.n; } }
+"#,
+        r#"
+//- /p/Use.java
+package p;
+class Base { int n; }
+class Sub extends Base { int n$0; void hit() {} }
+class Outer<A> { class Inner<T extends Base> { T item; Inner(T item) { this.item = item; } } }
+class Use extends Outer<String> { int f() { new Outer<String>.Inner<>(new Sub()).item.hit(); return new Outer<String>.Inner<>(new Sub()).item./*R*/n; } }
+"#,
+        r#"
+//- /p/Use.java
+package p;
+class Base { int n; }
+class Sub extends Base { int n; void h$0it() {} }
+interface A { Base get(); }
+interface B<T> { T get(); }
+interface C<T extends Base> extends A, B<T> {}
+class F { C<Sub> c; F(C<Sub> c) { this.c = c; } }
+class Use { int f(C<Sub> c) { new F(c).c.get()./*R*/hit(); return new F(c).c.get().n; } }
+"#,
+        r#"
+//- /p/Use.java
+package p;
+class Base { int n; }
+class Sub extends Base { int n$0; void hit() {} }
+interface A { Base get(); }
+interface B<T> { T get(); }
+interface C<T extends Base> extends A, B<T> {}
+class F { C<Sub> c; F(C<Sub> c) { this.c = c; } }
+class Use { int f(C<Sub> c) { new F(c).c.get().hit(); return new F(c).c.get()./*R*/n; } }
+"#,
+        r#"
+//- /p/Use.java
+package p;
+import static p.Factory.make;
+class Base { int n; }
+class Sub extends Base { int n$0; void hit() {} }
+interface A { Base get(); }
+interface B<T> { T get(); }
+interface C<T extends Base> extends A, B<T> {}
+class Factory { public static C<Sub> make() { return null; } }
+class Use { int f() { return make().get()./*R*/n; } }
+"#,
+        r#"
+//- /p/Use.java
+package p;
+class A { int n; }
+class B { int n; void h$0it() {} }
+class Bag<T> {}
+class Box<T> { A pick(T x) { return null; } B pick(String x) { return null; } }
+abstract class Use { abstract Box<String> make(Bag<String> x); int f(Bag raw) { make(raw).pick("x")./*R*/hit(); return make(raw).pick("x").n; } }
+"#,
+        r#"
+//- /p/Use.java
+package p;
+class A { int n; }
+class B { int n$0; void hit() {} }
+class Bag<T> {}
+class Box<T> { A pick(T x) { return null; } B pick(String x) { return null; } }
+abstract class Use { abstract Box<String> make(Bag<String> x); int f(Bag raw) { make(raw).pick("x").hit(); return make(raw).pick("x")./*R*/n; } }
+"#,
+        r#"
+//- /p/Use.java
+package p;
+class Base { int n; }
+class Sub extends Base { int n$0; void hit() {} }
+interface A { Base get(); }
+interface B<T> { T get(); }
+interface C<T extends Base> extends A, B<T> {}
+class Holder<T extends Base> { C<T> c; Holder(T t) {} }
+class Use { Object f() { return new Holder<>(new Sub()) { int result = c.get()./*R*/n; }; } }
+"#,
+        r#"
+//- /p/Use.java
+package p;
+class Base { int n; }
+class Sub extends Base { int n; void h$0it() {} }
+interface A { Base get(); }
+interface B<T> { T get(); }
+interface C<T extends Base> extends A, B<T> {}
+class Holder<T extends Base> { C<T> c; Holder(T t) {} }
+class Use { Object f() { return new Holder<>(new Sub()) { void r() { c.get()./*R*/hit(); } }; } }
+"#,
+        r#"
+//- /p/Use.java
+package p;
+class Base { int n; }
+class Sub extends Base { int n$0; }
+interface A { Base get(); }
+interface B<T> { T get(); }
+interface C<T extends Base> extends A, B<T> {}
+class Use { <T> C<T> make() { return null; } int f() { return this.<Sub>make().get()./*R*/n; } }
+"#,
+        r#"
+//- /p/Use.java
+package p;
+class Base { }
+class Sub extends Base { void h$0it() {} }
+interface A { Base get(); }
+interface B<T> { T get(); }
+interface C<T extends Base> extends A, B<T> {}
+class Use { <T> C<T> make() { return null; } void f() { this.<Sub>make().get()./*R*/hit(); } }
+"#,
+    ] {
+        check(source);
+    }
+}
+
+#[test]
+fn a_generic_field_of_an_outer_class_that_the_inner_one_has_too() {
+    for source in [
+        r#"
+//- /p/Use.java
+package p;
+class Left { int n; }
+class Right { int n$0; }
+class Box<T> { public T value; }
+class Mask extends Box<Right> { private int value; }
+class Use extends Box<Left> { void f() { class Local extends Mask { int read() { return value./*R*/n; } } } }
+"#,
+        r#"
+//- /p/Use.java
+package p;
+class Left { int n$0; }
+class Right { int n; }
+class Box<T> { public T value; }
+class Mask extends Box<Right> { private int value; }
+class Use extends Box<Left> { void f() { class Local extends Mask { int read() { return value.n; } } } }
+"#,
+    ] {
+        check(source);
+    }
+}
+
+#[test]
+fn a_method_of_a_generic_field_that_an_inner_class_inherits_with_another_type() {
+    check(
+        r#"
+//- /p/Use.java
+package p;
+class Left { int n; }
+class Right { int n; void h$0it() {} }
+class Box<T> { public T value; }
+class Mask extends Box<Right> { private int value; }
+class Use extends Box<Left> { void f() { class Local extends Mask { void read() { value./*R*/hit(); } } } }
+"#,
+    );
 }
