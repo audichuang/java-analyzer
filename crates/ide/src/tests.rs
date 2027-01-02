@@ -8031,6 +8031,7 @@ public abstract class Base {{
     public abstract void stop(Integer i);
     protected void help() {{}}
     public void more() {{}}
+    public String text = "";
 }}
 //- /ext/src/main/java/ext/Factory.java
 package ext;
@@ -8288,6 +8289,73 @@ fn missing_methods_are_checked_again_when_a_version_decides() {
         "var name = ext.Factory.make().name(); name.nothing();",
     ] {
         assert_eq!(errors(body), 1, "{body}");
+    }
+}
+
+/// The errors of `members`, before and after those that only come from another version are left out.
+fn errors_between_two_versions(
+    members: &str,
+) -> [Vec<(ide_diagnostics::DiagnosticCode, String)>; 2] {
+    let fx = between_two_versions(&format!("{members}$0"));
+    let (_, file_id, _) = fx.position();
+    let file = base_db::source_file(&fx.db, file_id).unwrap();
+    let first = ide_diagnostics::diagnostics(&fx.db, file, &Default::default());
+    let errors = |found: &[ide_diagnostics::Diagnostic]| {
+        let errors = found
+            .iter()
+            .filter(|d| d.severity == ide_diagnostics::Severity::Error);
+        errors
+            .map(|d| (d.code, file.text(&fx.db)[d.range].to_string()))
+            .collect()
+    };
+    let before = errors(&first);
+    [
+        before,
+        errors(&ide_diagnostics::without_version_errors(
+            &fx.db, file, first,
+        )),
+    ]
+}
+
+/// The check of the enum reports these at a constant, and the code of the constant alone does not have them.
+#[test]
+fn errors_of_an_enum_at_its_constants_stay() {
+    for members in [
+        "enum E { X; E(int value) {} }",
+        "enum E { A { void f() {} }, B; abstract void f(); }",
+        "class Main { enum E { X, Y(1); E(int value) {} } }",
+        "enum E implements Runnable { A { public void run() {} }, B; }",
+    ] {
+        let [before, after] = errors_between_two_versions(members);
+        assert_eq!(before.len(), 1, "{members}: {before:?}");
+        assert_eq!(after, before, "{members}");
+    }
+}
+
+/// The same for the other errors that the check of a class reports at the name of one of its members.
+#[test]
+fn errors_of_a_class_at_its_members_stay() {
+    for members in [
+        "class P { P(int a) {} } class C extends P { C() {} }",
+        "record R(int x) { public long x() { return 1; } }",
+    ] {
+        let [before, after] = errors_between_two_versions(members);
+        assert_eq!(before.len(), 1, "{members}: {before:?}");
+        assert_eq!(after, before, "{members}");
+    }
+}
+
+/// The new `lib.Base` has a field `text`, which hides the one that the name means with the old version.
+#[test]
+fn a_name_can_mean_a_member_that_only_the_seen_version_has() {
+    for members in [
+        "class Main { Object text; class Inner extends ext.Mid { public void stop(Integer i) {} void run() { text.trim(); } } }",
+        "class Main { void m(Object text) { class Inner extends ext.Mid { public void stop(Integer i) {} void run() { text.trim(); } } } }",
+    ] {
+        let [before, after] = errors_between_two_versions(members);
+        let unresolved = ide_diagnostics::DiagnosticCode::UnresolvedMethod;
+        assert!(before.contains(&(unresolved, "trim".to_string())), "{members}: {before:?}");
+        assert_eq!(after, [], "{members}");
     }
 }
 
