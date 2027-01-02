@@ -523,13 +523,17 @@ fn organize_imports(ctx: &AssistCtx<'_>, out: &mut Vec<Assist>) {
     };
     let used = ide_diagnostics::used_identifiers_in_file(ctx.db, ctx.file);
 
+    // 按原来的顺序重新写出的全部 import
+    let mut rewritten = String::new();
     let mut modules: Vec<String> = Vec::new();
     let mut entries: Vec<(String, bool, String)> = Vec::new();
     for import in &imports {
         let Some(name) = import.name() else { continue };
         // 模块导入总是保留（看不出用没用到）
         if import.is_module() {
-            modules.push(format!("import module {};", name.text()));
+            let text = format!("import module {};", name.text());
+            rewritten.push_str(&text);
+            modules.push(text);
             continue;
         }
         let segments = name.segments();
@@ -537,9 +541,6 @@ fn organize_imports(ctx: &AssistCtx<'_>, out: &mut Vec<Assist>) {
             continue;
         };
         let on_demand = import.is_on_demand();
-        if !on_demand && !used.contains(last_segment.as_str()) {
-            continue;
-        }
         let path = if on_demand {
             format!("{}.*", name.text())
         } else {
@@ -550,7 +551,26 @@ fn organize_imports(ctx: &AssistCtx<'_>, out: &mut Vec<Assist>) {
         } else {
             format!("import {path};")
         };
-        entries.push((path, import.is_static(), text));
+        rewritten.push_str(&text);
+        if on_demand || used.contains(last_segment.as_str()) {
+            entries.push((path, import.is_static(), text));
+        }
+    }
+    let range = TextRange::new(
+        first.syntax().text_range().start(),
+        last.syntax().text_range().end(),
+    );
+    let old_text = &ctx.text[usize::from(range.start())..usize::from(range.end())];
+    // 整段替换只写回 import：除了空白和多余的 `;` 还有别的内容（注释、没写完的 import、合并冲突的
+    // 标记）时不提供，免得把它们删掉
+    let not_blank = |c: &char| !c.is_whitespace();
+    let mut old_chars: Vec<char> = old_text.chars().filter(not_blank).collect();
+    old_chars.dedup_by(|a, b| *a == ';' && *b == ';');
+    if !old_chars
+        .into_iter()
+        .eq(rewritten.chars().filter(not_blank))
+    {
+        return;
     }
     // 配置了合并成通配符 import 的阈值时，按阈值合并 / 展开
     let entries = match ide_db::imports::import_on_demand_threshold(ctx.db, ctx.file) {
@@ -568,11 +588,6 @@ fn organize_imports(ctx: &AssistCtx<'_>, out: &mut Vec<Assist>) {
     // 分组和顺序按 `.editorconfig` 的 `ij_java_imports_layout`，没有时普通 import 在前、静态 import 在后
     let new_text = ide_db::imports::import_layout(ctx.db, ctx.file).arrange(modules, entries);
 
-    let range = TextRange::new(
-        first.syntax().text_range().start(),
-        last.syntax().text_range().end(),
-    );
-    let old_text = &ctx.text[usize::from(range.start())..usize::from(range.end())];
     if old_text == new_text {
         return;
     }

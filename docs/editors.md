@@ -223,8 +223,9 @@ is unsafe, for example when it would remove an argument with side effects.
 
 ## Source actions on save
 
-`source.organizeImports` removes unused imports, sorts them and adds unambiguous missing
-imports. `source.fixAll` applies behavior-preserving fixes, such as simplifying redundant
+`source.organizeImports` removes unused imports and sorts them. It is not offered when there is
+anything but complete imports between the first and the last one, such as a comment.
+`source.fixAll` applies behavior-preserving fixes, such as simplifying redundant
 calls, avoiding unnecessary boxing, using a diamond or removing unused labels.
 
 In VS Code, enable these actions with `editor.codeActionsOnSave`.

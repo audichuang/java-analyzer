@@ -4214,6 +4214,42 @@ fn assist_organize_imports() {
 }
 
 #[test]
+fn assist_organize_imports_keeps_everything_else() {
+    for imports in [
+        "import java.util.Map; // keep\nimport java.util.List;",
+        "import java.util.Map;\n/* keep */\nimport java.util.List;",
+        "import java.util./* keep */Map;",
+        "import java.util.Map;\nimpo\nimport java.util.List;",
+        "import java.util.Map;\nimport java.util.\nimport java.util.List;",
+        "import java.util.Map;\nimport java.util.Li\nimport java.util.List;",
+        "import java.util.Map;\nimport static java.lang.Math.ma",
+        "import java.util.Map;\n<<<<<<< HEAD\nimport java.util.List;\n=======\nimport java.util.Set;\n>>>>>>> other\nimport java.util.Date;",
+        "import java.util.Map;\nclass Early {}\nimport java.util.List;",
+    ] {
+        let fx = fixture(&format!("{imports}\nclass Ma$0in {{}}"));
+        assert!(assist(&fx, "organize_imports").is_none(), "{imports}");
+    }
+    // 替换范围以外的内容和多余的 `;` 不影响
+    for (source, expected) in [
+        (
+            "// header\nimport java.util.Map;;\nimport  java.util.List ;\nclass Ma$0in { List<Map> x; }",
+            "// header\nimport java.util.List;\nimport java.util.Map;\nclass Main { List<Map> x; }",
+        ),
+        (
+            "import java.util.Map; import java.util.List; class Ma$0in { List<Map> x; }",
+            "import java.util.List;\nimport java.util.Map; class Main { List<Map> x; }",
+        ),
+        (
+            "import java.util.Map;\nimport java.util.Date; // date\nclass Ma$0in { Date d; }",
+            "import java.util.Date; // date\nclass Main { Date d; }",
+        ),
+    ] {
+        let text = assist(&fixture(source), "organize_imports");
+        assert_eq!(text.as_deref(), Some(expected));
+    }
+}
+
+#[test]
 fn generate_delegates_qualifies_a_shadowed_field() {
     let fx = fixture(
         "interface Backend {\n    int load(String backend);\n    int read(Backend backend);\n    void save(String key);\n}\nclass Main {\n    Backend back$0end;\n}\n",
