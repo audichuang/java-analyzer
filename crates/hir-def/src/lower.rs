@@ -398,6 +398,7 @@ impl Ctx<'_> {
             }
         }
 
+        let mut lombok = crate::lombok::LombokInput::default();
         // 记录组件：私有 final 字段 + 同名访问器 + 规范构造器
         let mut record_components: Vec<RecordComponent> = Vec::new();
         if let Some(components) = decl.record_components() {
@@ -405,8 +406,16 @@ impl Ctx<'_> {
                 let Some(pname) = param.name().map(|n| n.text()) else {
                     continue;
                 };
-                if has_unmodeled_lombok(param.modifier_list(), &["With", "Delegate"]) {
+                if has_unmodeled_lombok(param.modifier_list(), &["Delegate"]) {
                     data.flags.insert(Modifiers::LOMBOK_UNMODELED_METHODS);
+                }
+                let (_, annotations) = lower_modifiers(param.modifier_list());
+                if !annotations.is_empty() {
+                    lombok.fields.push(crate::lombok::FieldExtra {
+                        idx: record_components.len(),
+                        annotations,
+                        initialized: false,
+                    });
                 }
                 let ty = lower_param_type(&param);
                 let idx = self.alloc_decl(param.syntax());
@@ -432,7 +441,7 @@ impl Ctx<'_> {
         }
 
         // 字段上的注解、带 `@Builder` 的方法（Lombok 需要）
-        let extra_private_no_args = self.lombok_config.extra_private_no_args
+        lombok.extra_private_no_args = self.lombok_config.extra_private_no_args
             && kind == ClassKind::Class
             && decl.extends_clause().is_none_or(|clause| {
                 let mut types = clause.types();
@@ -457,10 +466,6 @@ impl Ctx<'_> {
                 }
                 matches!(spelling.as_str(), "Object" | "java.lang.Object")
             });
-        let mut lombok = crate::lombok::LombokInput {
-            extra_private_no_args,
-            ..Default::default()
-        };
         if let Some(body) = decl.body() {
             for constant in body.enum_constants() {
                 let Some(cname) = constant.name().map(|n| n.text()) else {

@@ -3946,6 +3946,42 @@ lombok.getter.noIsPrefix = true",
     }
 
     #[test]
+    fn record_component_accessors() {
+        let text = "import lombok.*; record R<T>(@With @Getter T id, @Setter int count) {}";
+        assert_eq!(
+            methods_of(text, "R"),
+            ["<init>/2", "count/0", "getId/0", "id/0", "withId/1"]
+        );
+        assert_eq!(
+            find(&class_of(text, "R"), "withId").ret,
+            generic("R", &["T"])
+        );
+
+        let text = "import lombok.*; @With record R(@With(AccessLevel.NONE) int x, int y) {}";
+        assert_eq!(methods_of(text, "R"), ["<init>/2", "withY/1", "x/0", "y/0"]);
+
+        // `@Singular` and `@Delegate` work as on a field too
+        let text = "import lombok.*; @Builder record R(@Singular java.util.List<String> names) {}";
+        assert_eq!(
+            methods_of(text, "RBuilder"),
+            ["build/0", "clearNames/0", "name/1", "names/1"]
+        );
+        let r = class_of("record R(@lombok.experimental.Delegate Runnable r) {}", "R");
+        assert!(r.fields[0]
+            .flags
+            .contains(crate::data::Modifiers::LOMBOK_DELEGATE));
+
+        use crate::data::NullAnnotation::{NotNull, Unknown};
+        let text =
+            "import lombok.With; record R(@With @jakarta.validation.constraints.NotNull String id,
+            @With @org.jetbrains.annotations.NotNull String name) {}";
+        let r = class_of(text, "R");
+        assert_eq!(find(&r, "R").params[0].nullness, NotNull);
+        assert_eq!(find(&r, "withId").params[0].nullness, Unknown);
+        assert_eq!(find(&r, "withName").params[0].nullness, NotNull);
+    }
+
+    #[test]
     fn to_string_equals_and_with() {
         assert_eq!(
             methods_of("@lombok.ToString @lombok.EqualsAndHashCode class I {}", "I"),

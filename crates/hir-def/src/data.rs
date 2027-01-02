@@ -270,7 +270,7 @@ impl Modifiers {
     pub const LOMBOK_KNOWN_CONSTRUCTORS: u32 = 1 << 25;
     /// 类：自己或者它的方法、构造器带 `@Builder` / `@SuperBuilder`。生成的成员类型叫什么不一定建模对了
     pub const LOMBOK_BUILDER: u32 = 1 << 26;
-    /// 类：成员上有 Lombok 注解，它生成的方法没有合成（`@WithBy`、方法和记录组件上的 `@Delegate` 等）
+    /// 类：成员上有 Lombok 注解，它生成的方法没有合成（`@WithBy`、方法上的 `@Delegate` 等）
     pub const LOMBOK_UNMODELED_METHODS: u32 = 1 << 27;
     /// 类：Lombok 往类里加哪些成员都是确定的，方法的名字也是。和 `LOMBOK_KNOWN_CONSTRUCTORS` 互不包含：
     /// 影响方法的写法和影响构造器的不一样（见 `lombok_constructors`）
