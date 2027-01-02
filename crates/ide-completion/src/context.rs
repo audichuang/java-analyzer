@@ -314,6 +314,8 @@ pub(crate) struct CompletionContext<'a> {
     pub(crate) in_static_context: bool,
     /// `new` 前面已经写了创建外层实例的表达式（`outer.new Inner()`）
     pub(crate) new_qualifier: bool,
+    /// `new` 后面的类名已经带有类型实参或菱形（`new Arr|<String>()`、`new Arr|<>()`）
+    pub(crate) new_type_args: bool,
     /// 光标（及正在输入的标识符）后面紧跟着 `(`
     pub(crate) followed_by_paren: bool,
     /// 正在输入的标识符后面已经写好的内容（修改已有代码时常见）
@@ -568,6 +570,7 @@ impl<'a> CompletionContext<'a> {
             method_ref_targets: Vec::new(),
             in_static_context,
             new_qualifier: false,
+            new_type_args: false,
             followed_by_paren,
             following,
             next_member,
@@ -886,9 +889,21 @@ impl<'a> CompletionContext<'a> {
                 // `new` 之后按期望类型推荐实现类
                 if location == TypeLocation::New {
                     self.expected_ty = self.expected_type_of(&owner);
-                    self.new_qualifier = ast::NewExpr::cast(owner.clone())
-                        .and_then(|new| new.qualifier())
-                        .is_some();
+                    let new = ast::NewExpr::cast(owner.clone());
+                    // 后面还没有构造器的实参时只看同一行：下一行开头的 `<T>` 可能是另一个方法的
+                    // 类型参数（`new Arr|\n <T> T id(T a)`）
+                    self.new_type_args = class_ty
+                        .name_ref()
+                        .zip(class_ty.type_arg_list())
+                        .is_some_and(|(name, args)| {
+                            let gap = TextRange::new(
+                                name.syntax().text_range().end(),
+                                args.syntax().text_range().start(),
+                            ) - class_ty.syntax().text_range().start();
+                            new.as_ref().is_some_and(|new| new.arg_list().is_some())
+                                || !class_ty.syntax().text().slice(gap).contains_char('\n')
+                        });
+                    self.new_qualifier = new.and_then(|new| new.qualifier()).is_some();
                 }
                 self.declared_name = declared_name(&owner);
                 self.initializer_class = initializer_new_type(&owner).and_then(|path| {

@@ -727,7 +727,7 @@ impl Completions {
             }
         }
 
-        if location == TypeLocation::New && !ctx.followed_by_paren {
+        if location == TypeLocation::New && !ctx.new_type_args && !ctx.followed_by_paren {
             if let Some(data) = class_data(db, class) {
                 // 菱形 `<>` 要 Java 7，用在匿名类上要 Java 9；更低的级别能从期望类型推出实参时
                 // 写出显式的类型实参，推不出来就不写（原始类型）

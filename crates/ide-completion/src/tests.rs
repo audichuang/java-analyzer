@@ -1172,6 +1172,35 @@ fn keywords_follow_language_level() {
 }
 
 #[test]
+fn new_expression_keeps_existing_type_arguments() {
+    for suffix in [
+        "<String>()",
+        "<>(10)",
+        " /* comment */ <String>()",
+        "\n        <String>()",
+        " // comment\n        <>(10)",
+    ] {
+        let items = complete(&format!(
+            "class Main {{ Object value = new ArrayLi$0{suffix}; }}"
+        ));
+        let item = find(&items, "ArrayList");
+        assert_eq!(item.insert_text, "ArrayList", "{suffix}");
+        assert!(!item.additional_edits.is_empty());
+    }
+}
+
+#[test]
+fn new_expression_ignores_type_parameters_on_the_next_line() {
+    for next in ["<T> T id(T a) { return a; }", "<T> Main(T a) {}"] {
+        let items = complete(&format!(
+            "class Main {{\n    Object value = new ArrayLi$0\n    {next}\n}}"
+        ));
+        let item = find(&items, "ArrayList");
+        assert_eq!(item.insert_text, "ArrayList<>($0)", "{next}");
+    }
+}
+
+#[test]
 fn new_expression_diamond_follows_language_level() {
     let source = r#"
 import java.util.ArrayList;
