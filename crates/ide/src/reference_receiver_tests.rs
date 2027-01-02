@@ -819,3 +819,333 @@ class Use extends Box<Left> { void f() { class Local extends Mask { void read() 
 "#,
     );
 }
+
+#[test]
+fn fields_hidden_by_variables_and_other_fields() {
+    check(
+        r#"
+//- /p/Base.java
+package p;
+public class Base { protected int v$0al; static Base make() { return null; } }
+class Sub extends Base {
+    int all() { return /*R*/val + this./*R*/val + super./*R*/val + make()./*R*/val; }
+    int param(int val) { return val + this./*R*/val; }
+    int local() { int a = /*R*/val; int val = a; val++; return val; }
+    int block() { { int val = 1; val++; } return /*R*/val; }
+    int old(int val[]) { return val.length; }
+    int arrays(Base a[], Base... b) { return a.val + b.val + a[0]./*R*/val; }
+    int many(int... val) { return val.length; }
+    int pattern(Object o) { return o instanceof Integer val ? val : /*R*/val; }
+    int negated(Object o) { if (!(o instanceof Integer val)) return /*R*/val; return val; }
+    int loop(int[] all) { for (int val : all) val++; for (int val = 0; val < 1; val++) { } return /*R*/val; }
+    int caught() { try { return /*R*/val; } catch (RuntimeException val) { return val.hashCode(); } }
+    Fn inferred = val -> val + this./*R*/val;
+    Fn typed = (int val) -> val + super./*R*/val;
+    Fn captured = x -> x + /*R*/val;
+    Object own = new Object() { int val; int m() { return val; } };
+    Object outer = new Object() { int m() { return /*R*/val; } int n(int val) { return val; } };
+    int localClass() { class L { int val; int m() { return val; } } return new L().val + /*R*/val; }
+}
+interface Fn { int run(int x); }
+class Hides extends Base { int val; int m() { return val + super./*R*/val + ((Base) this)./*R*/val; } }
+class Outer { int val; class In extends Base { int m() { return /*R*/val + Outer.this.val; } } }
+class Secret { private int val; } class Near { Base val; class In extends Secret { int m() { return val./*R*/val; } } }
+class Has { Base val; int m() { return val./*R*/val + this.val./*R*/val; } }
+record Rec(int val) { Rec { val++; } int twice() { return val * 2 + this.val; } }
+record Canon(int val) { Canon(int val) { this.val = val; } }
+//- /q/Far.java
+package q;
+class Far { int val; class In extends p.Base { int m() { return /*R*/val + Far.this.val; } } int m(p.Base b) { return val; } }
+"#,
+    );
+}
+
+#[test]
+fn statically_imported_fields_and_enum_constants() {
+    check(
+        r#"
+//- /p/Color.java
+package p;
+public enum Color { RE$0D, GREEN { Color other() { return /*R*/RED; } }; static final Color FIRST = /*R*/RED; Color other() { return this; } }
+//- /p/Other.java
+package p;
+public class Other { public static final int RED = 1; }
+//- /p/Use.java
+package p;
+import static p.Color./*R*/RED;
+class Use {
+    @interface Tag { Color value(); }
+    @Tag(/*R*/RED) Object a = /*R*/RED;
+    Object b = Color./*R*/RED, c = p.Color./*R*/RED, d = Other.RED;
+    int m(Color c) { switch (c) { case /*R*/RED: return 1; default: return 0; } }
+    Object n(Object RED) { return RED; }
+    class In { int RED; int m() { return RED; } }
+}
+class Own { static final int RED = 1; int m(Color c) { switch (c) { case /*R*/RED: return RED; default: return 0; } } }
+//- /p/Demand.java
+package p;
+import static p.Other.*;
+class Demand { int m() { return RED; } }
+//- /p/Gone.java
+package p;
+import static gone.Missing.*;
+import static p.Color.*;
+class Gone { Object m() { return Color./*R*/RED; } }
+"#,
+    );
+}
+
+#[test]
+fn an_instance_field_is_not_imported() {
+    check(
+        r#"
+//- /p/Use.java
+package p;
+import static p.Base./*R*/val;
+class Base { int v$0al; }
+class Use { int m() { return val; } }
+"#,
+    );
+}
+
+#[test]
+fn class_names_hidden_by_variables_and_other_classes() {
+    check(
+        r#"
+//- /p/Item.java
+package p;
+public class It$0em { public static int count; public static /*R*/Item make() { return new /*R*/Item(); } public static class Part {} }
+//- /q/Item.java
+package q;
+public class Item { public static int count; }
+//- /p/Use.java
+package p;
+class Use {
+    /*R*/Item field = new /*R*/Item();
+    int qualified() { return /*R*/Item.count + p./*R*/Item.count + q.Item.count; }
+    Object part() { return new /*R*/Item.Part(); }
+    Object array() { return new /*R*/Item[] { (/*R*/Item) null }; }
+    Object body() { return new /*R*/Item() { int m() { return /*R*/Item.count; } }; }
+    Fn ref = /*R*/Item::new;
+    int variable(Use Item) { return Item.hashCode(); }
+    Object local() { class Item { } return new Item(); }
+    class In { class Item { static int count; } int m() { return Item.count + new Item().hashCode(); } }
+    <Item> void parameter(Item it) { Item other = it; }
+}
+interface Fn { Object run(); }
+//- /r/Use.java
+package r;
+import q.Item;
+class Use { int m() { return new Item().hashCode() + Item.count; } }
+"#,
+    );
+}
+
+#[test]
+fn constructors_are_still_told_apart_by_their_arguments() {
+    check(
+        r#"
+//- /p/Use.java
+package p;
+class Item { I$0tem(int a) { } Item(String a) { /*R*/this(1); } }
+class Use { Object a = new /*R*/Item(1), b = new Item(""); Object m() { return new /*R*/Item(2); } }
+"#,
+    );
+}
+
+#[test]
+fn fields_in_broken_code() {
+    check(
+        r#"
+//- /p/Use.java
+package p;
+public class Base { protected int v$0al; Base next; Base with(int a) { return this; } public static Base of(Base a) { return a; } public Base own() { return this; } }
+class Call { int m(Base b) { return b.with(1)./*R*/val + b.with()./*R*/val; } }
+class Partial extends Missing { int m(Base b) { return b./*R*/val + b.next./*R*/val; } }
+class Twice { class In extends Base { { /*R*/val = 1; } int m() { return /*R*/val; } } class In extends Base { { val = 1; } int m() { return val; } } }
+class Use extends Base {
+    void a() { /*R*/val = ; }
+    void b(Base b) { b./*R*/val. }
+    void c() { if (/*R*/val }
+    int d() { return /*R*/val; }
+}
+//- /p/Imported.java
+package p;
+import static p.Base.of;
+import static p.Base.own;
+class Imported { int m(Base b) { return of(b)./*R*/val + of(1)./*R*/val + own().val; } }
+"#,
+    );
+}
+
+/// The names of fields and classes do not depend on arguments, so their uses do not infer the bodies.
+#[test]
+fn uses_of_fields_and_classes_do_not_infer_their_bodies() {
+    for (code, val, item) in [
+        (
+            "class Base { int v$0al; Base next; } class Item { static int val; }",
+            "/*R*/",
+            "",
+        ),
+        (
+            "class Base { int val; Base next; } class It$0em { static int val; }",
+            "",
+            "/*R*/",
+        ),
+    ] {
+        let inferred = check(&format!(
+            r#"
+//- /p/Base.java
+package p;
+{code}
+//- /p/Use.java
+package p;
+class Use extends Base {{
+    int a() {{ return {val}val + this.{val}val + {item}Item.val; }}
+    int b(Base b) {{ return b.{val}val + b.next.next.{val}val; }}
+    Object c() {{ return new {item}Item(); }}
+    Object d() {{ {item}Item it = null; return it; }}
+    int e(int val) {{ return val; }}
+}}
+"#
+        ));
+        assert_eq!(inferred, 0);
+    }
+}
+
+#[test]
+fn components_hidden_by_the_parameters_of_a_compact_constructor() {
+    check(
+        r#"
+//- /p/Use.java
+package p;
+record Rec(int v$0al) {
+    Rec { val++; }
+    int twice() { return /*R*/val + this./*R*/val + /*R*/val(); }
+}
+"#,
+    );
+}
+
+#[test]
+fn methods_of_object_called_on_interfaces() {
+    check(
+        r#"
+//- /p/Use.java
+package p;
+class Base { public String to$0String() { return ""; } }
+interface Named { }
+class Use { String m(Named n) { return n./*R*/toString(); } }
+"#,
+    );
+}
+
+#[test]
+fn the_type_arguments_of_a_diamond_are_inferred() {
+    check(
+        r#"
+//- /p/Use.java
+package p;
+class Base { }
+class Sub extends Base { void h$0it() {} }
+class Box<T extends Base> { T item; Box(T item) { } }
+class Use { void f() { new Box<>(new Sub()).item./*R*/hit(); } }
+"#,
+    );
+}
+
+#[test]
+fn array_initializers_nested_deeper_than_the_array() {
+    check(
+        r#"
+//- /p/Use.java
+package p;
+class Use {
+    int v$0al;
+    int[] flat = {/*R*/val, {val}};
+    int[][] deep = {{/*R*/val}, {this./*R*/val}};
+}
+"#,
+    );
+    check(
+        r#"
+//- /p/Use.java
+package p;
+class It$0em { static int val; }
+class Use {
+    Object[] flat = {new /*R*/Item(), /*R*/Item.val, {new /*R*/Item(), Item.val}};
+    Object[][] deep = {{new /*R*/Item(), /*R*/Item.val}};
+}
+"#,
+    );
+}
+
+#[test]
+fn classes_named_inside_a_qualified_anonymous_class() {
+    for source in [
+        r#"
+//- /p/Use.java
+package p;
+class C { C() {} }
+class Outer { class Inner { class C$0 { C() {} } } }
+class Use { Object f(Outer o) { return o.new Inner() { Object g() { return new /*R*/C(); } }; } }
+"#,
+        r#"
+//- /p/Use.java
+package p;
+class C { C() {} }
+class Outer { class Inner { class C { C$0() {} } } }
+class Use { Object f(Outer o) { return o.new Inner() { Object g() { return new /*R*/C(); } }; } }
+"#,
+        r#"
+//- /p/Use.java
+package p;
+class C$0 { C() {} }
+class Outer { class Inner { class C { C() {} } } }
+class Use { Object f(Outer o) { return o.new Inner() { Object g() { return new C(); } }; } }
+"#,
+    ] {
+        check(source);
+    }
+}
+
+#[test]
+fn places_that_inference_does_not_visit() {
+    for source in [
+        r#"
+//- /p/Use.java
+package p;
+class Elem { int l$0ength; }
+class Use { int a(Elem arr\u005b\u005d) { return arr.length; } int b(Elem \u002e\u002e\u002e xs) { return xs.length; } }
+"#,
+        r#"
+//- /p/Use.java
+package p;
+class Use { static final int K$0 = 1; void f() { record Local() { @interface Flag { int value() default K; } } } }
+"#,
+        r#"
+//- /p/Use.java
+package p;
+class A { static int n$0; int f() { return (A).n; } }
+"#,
+        r#"
+//- /p/Use.java
+package p;
+class Result { int n$0; }
+class Use { <T> Result make() { return null; } int f() { return this.<String>make.n; } }
+"#,
+        r#"
+//- /p/Use.java
+package p;
+class C { C q$0; C() { q.this(); } Object f() { return q.new C[1]; } }
+"#,
+        r#"
+//- /p/Use.java
+package p;
+interface Fn { void run(); }
+class Use { int n$0; void take(Fn f, int i) {} void g() { take(x -> { n++; }); } }
+"#,
+    ] {
+        check(source);
+    }
+}

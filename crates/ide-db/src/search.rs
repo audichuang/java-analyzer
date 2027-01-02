@@ -18,6 +18,7 @@ mod receiver;
 
 use crate::overrides::overridden_methods;
 use crate::{definition_flags, doc_links};
+use receiver::Decision;
 
 /// 库里的符号 `def` 在它的类的另一份 `class` 里的那一个（见 [`hir::classes_on`]）。成员按名字、
 /// 是不是构造器和擦除后的形参对应。
@@ -965,25 +966,20 @@ fn search_file(
         let Some(name_ref) = token.parent().and_then(ast::NameRef::cast) else {
             continue;
         };
-        let called = name_ref.syntax().parent().is_some_and(|parent| {
-            matches!(
-                parent.kind(),
-                SyntaxKind::METHOD_CALL | SyntaxKind::METHOD_REF
-            )
+        let receivers = receivers.get_or_insert_with(|| {
+            let name = std::str::from_utf8(name).ok()?;
+            receiver::ReceiverFilter::new(&sema, db, file, target, name)
         });
-        if called {
-            let receivers = receivers.get_or_insert_with(|| {
-                let name = std::str::from_utf8(name).ok()?;
-                receiver::ReceiverFilter::new(&sema, db, file, target, name)
-            });
-            if let Some(receivers) = receivers {
-                if !receivers.may_refer(&sema, &name_ref) {
-                    continue;
-                }
-            }
-        }
-        let Some(found) = sema.classify_name_ref(file, &name_ref) else {
-            continue;
+        let decision = receivers
+            .as_mut()
+            .map_or(Decision::Unsure, |it| it.decide(&sema, &name_ref));
+        let found = match decision {
+            Decision::Other => continue,
+            Decision::Is(found) => found,
+            Decision::Unsure => match sema.classify_name_ref(file, &name_ref) {
+                Some(found) => found,
+                None => continue,
+            },
         };
         if target.matches(db, &found) {
             res.push(Reference {

@@ -1,17 +1,18 @@
-//! 查找方法的引用时，不推断方法体就排除一部分同名的调用。
+//! 查找引用时，不推断方法体就认出或排除一部分同名的地方。
 //!
 //! 推断以整个方法体为单位，而同名的调用大多属于不相干的类。这里只看接收者声明的类型：那个类
 //! （连同父类型）里的同名方法都和目标无关，这处就不会是引用。只有名字的来源唯一、类型不靠实参
 //! 就能确定时才下结论，其余（`var`、返回类型不同的重载等）一律交给推断。
+//! 字段和类的名字指向什么不看这处的实参，声明齐全、推断又一定走得到的地方直接就知道。
 //! 不看实参个数：参数个数对不上的调用仍然要能找到，改签名时正需要它们。
 
 use base_db::{Db, SourceFile};
 use hir::{
     all_super_tys, field_flags, field_ty_from, file_scope, inherited_field, is_accessible,
     lookup_field, lookup_methods, lower_type, method_data, method_flags, method_sig_from,
-    methods_named, resolve_qualified_class_from, resolve_simple_type, this_ty, ClassId, Definition,
-    FieldCandidate, GenericOwner, InheritedField, MethodCandidate, MethodId, Modifiers, Platform,
-    Semantics, Ty, TypeNs, Visibility,
+    methods_named, resolve_qualified_class_from, resolve_simple_type, resolve_type_path, this_ty,
+    BodyId, ClassId, Definition, FieldCandidate, GenericOwner, InheritedField, MethodCandidate,
+    MethodId, Modifiers, Platform, Semantics, Ty, TypeNs, Visibility,
 };
 use rustc_hash::FxHashMap;
 use syntax::{
@@ -19,7 +20,7 @@ use syntax::{
     SyntaxKind, SyntaxNode, TextRange,
 };
 
-use super::{is_library_file, Target};
+use super::{is_library_file, own_class, Target};
 
 pub(super) struct ReceiverFilter<'a> {
     db: &'a dyn Db,
@@ -33,6 +34,8 @@ pub(super) struct ReceiverFilter<'a> {
     classes: FxHashMap<ClassId, bool>,
     /// 最近一次查过的成员，和其中声明的变量（含局部类的字段）
     variables: Option<(SyntaxNode, FxHashMap<String, Vec<SyntaxNode>>)>,
+    /// The target is not a method of `Object`, which every class has
+    calls: bool,
     types: FxHashMap<(SyntaxKind, TextRange), Option<Typed>>,
 }
 
@@ -42,6 +45,13 @@ pub(super) struct ReceiverFilter<'a> {
 struct Typed {
     ty: Ty,
     exact: bool,
+}
+
+/// What a name refers to, as far as the declarations tell.
+pub(super) enum Decision {
+    Other,
+    Is(Definition),
+    Unsure,
 }
 
 enum Named {
@@ -58,7 +68,7 @@ enum Local {
 }
 
 impl<'a> ReceiverFilter<'a> {
-    /// 目标不是方法，或者一处也排除不了时为 `None`。
+    /// 一处也判断不了时为 `None`。
     pub(super) fn new(
         sema: &Semantics<'a>,
         db: &'a dyn Db,
@@ -67,7 +77,11 @@ impl<'a> ReceiverFilter<'a> {
         name: &'a str,
     ) -> Option<Self> {
         // 库源码可能和 class 文件的版本不同，推断用的签名不一定是源码里写的
-        if !matches!(target.def, Definition::Method(_)) || is_library_file(db, file) {
+        if !matches!(
+            target.def,
+            Definition::Method(_) | Definition::Field(_) | Definition::Class(_)
+        ) || is_library_file(db, file)
+        {
             return None;
         }
         let mut res = Self {
@@ -79,12 +93,83 @@ impl<'a> ReceiverFilter<'a> {
             target,
             classes: FxHashMap::default(),
             variables: None,
+            calls: true,
             types: FxHashMap::default(),
         };
         // 和 `Object` 的方法在同一条覆写链上时，每个类都有它
         match Ty::object(db, res.platform) {
-            Ty::Class(object, _) if res.has_target(object) => None,
-            _ => Some(res),
+            Ty::Class(object, _) => res.calls = !res.has_target(object),
+            _ => res.calls = false,
+        }
+        Some(res)
+    }
+
+    pub(super) fn decide(&mut self, sema: &Semantics<'_>, name_ref: &ast::NameRef) -> Decision {
+        self.decision(sema, name_ref).unwrap_or(Decision::Unsure)
+    }
+
+    fn decision(&mut self, sema: &Semantics<'_>, name_ref: &ast::NameRef) -> Option<Decision> {
+        let parent = name_ref.syntax().parent()?;
+        match parent.kind() {
+            SyntaxKind::METHOD_CALL | SyntaxKind::METHOD_REF if self.calls => {
+                (!self.may_refer(sema, name_ref)).then_some(Decision::Other)
+            }
+            SyntaxKind::CLASS_TYPE => {
+                let new = ast::NewExpr::cast(parent.parent()?)?;
+                if new.qualifier().is_some() {
+                    return None;
+                }
+                // an outer class that cannot be told may have a member class of this name
+                self.enclosing_classes(sema, name_ref.syntax())?;
+                let segments = ast::ClassType::cast(parent)?.segments();
+                let scope = sema.type_scope(self.file, name_ref.syntax());
+                let TypeNs::Class(class) = resolve_type_path(self.db, &scope, &segments)? else {
+                    return None;
+                };
+                // which constructor it is depends on the arguments
+                let member = !matches!(self.target.def, Definition::Class(_))
+                    && own_class(&self.target.def) == Some(class);
+                (!member).then_some(Decision::Is(Definition::Class(class)))
+            }
+            SyntaxKind::NAME_EXPR | SyntaxKind::FIELD_ACCESS => {
+                // annotations and case labels have rules of their own
+                let special = name_ref.syntax().ancestors().any(|node| {
+                    matches!(
+                        node.kind(),
+                        SyntaxKind::ANNOTATION | SyntaxKind::SWITCH_LABEL
+                    )
+                });
+                if special {
+                    return None;
+                }
+                // Names in a class that is declared twice do not resolve: the second one's members have no
+                // body, and its initializer blocks are taken for those of the first.
+                if matches!(
+                    sema.body_of(self.file, name_ref.syntax())?,
+                    BodyId::Initializer { .. }
+                ) {
+                    return None;
+                }
+                let enclosing = self.enclosing_classes(sema, name_ref.syntax())?;
+                let def = if parent.kind() == SyntaxKind::NAME_EXPR {
+                    match self.named(sema, &enclosing, name_ref)? {
+                        Named::Local(_) => return Some(Decision::Other),
+                        Named::Field(field) => Definition::Field(field.id),
+                        Named::Class(class) => Definition::Class(class),
+                    }
+                } else {
+                    let receiver = ast::FieldAccess::cast(parent)?.receiver()?;
+                    let owner = self.expr_ty(sema, &enclosing, &receiver, 0)?;
+                    match self.field(&enclosing, &owner.ty, &name_ref.text())? {
+                        Some(field) => Definition::Field(field.id),
+                        None if matches!(self.target.def, Definition::Class(_)) => return None,
+                        None => return Some(Decision::Other),
+                    }
+                };
+                (!self.target.matches(self.db, &def) || surely_inferred(name_ref.syntax()))
+                    .then_some(Decision::Is(def))
+            }
+            _ => None,
         }
     }
 
@@ -108,7 +193,7 @@ impl<'a> ReceiverFilter<'a> {
     }
 
     /// `false` 表示这个名字肯定不指向目标。
-    pub(super) fn may_refer(&mut self, sema: &Semantics<'_>, name_ref: &ast::NameRef) -> bool {
+    fn may_refer(&mut self, sema: &Semantics<'_>, name_ref: &ast::NameRef) -> bool {
         self.receiver_classes(sema, name_ref)
             .is_none_or(|classes| classes.into_iter().any(|class| self.has_target(class)))
     }
@@ -485,6 +570,39 @@ impl<'a> ReceiverFilter<'a> {
         }
         res
     }
+}
+
+/// Whether inference surely comes to this expression. It leaves out some places, most of them in code that
+/// does not compile, so only those known to be visited count.
+fn surely_inferred(node: &SyntaxNode) -> bool {
+    use SyntaxKind::*;
+    let parents = node.ancestors().skip(1);
+    node.ancestors().zip(parents).all(|(child, parent)| {
+        let child = child.kind();
+        match parent.kind() {
+            // not the qualifier, nor the default value of an annotation element
+            NEW_EXPR => matches!(child, ARG_LIST | CLASS_BODY),
+            EXPLICIT_CONSTRUCTOR_CALL => child == ARG_LIST,
+            ARRAY_CREATION_EXPR => matches!(child, DIM_EXPR | ARRAY_INITIALIZER),
+            METHOD_DECL | CONSTRUCTOR_DECL => child == BLOCK,
+            // `int[] a = {{b}}`
+            ARRAY_INITIALIZER => child != ARRAY_INITIALIZER,
+            METHOD_CALL => parent.children().any(|it| it.kind() == ARG_LIST),
+            // the body of a lambda that does not fit its parameter
+            LAMBDA_EXPR => false,
+            COMPILATION_UNIT | CLASS_DECL | INTERFACE_DECL | ENUM_DECL | RECORD_DECL
+            | ANNOTATION_TYPE_DECL | CLASS_BODY | ENUM_CONSTANT | FIELD_DECL
+            | INITIALIZER_BLOCK | VARIABLE_DECLARATOR | BLOCK | LOCAL_VAR_DECL | EXPR_STMT
+            | IF_STMT | WHILE_STMT | DO_WHILE_STMT | FOR_STMT | FOR_INIT | FOR_UPDATE
+            | FOREACH_STMT | RETURN_STMT | THROW_STMT | YIELD_STMT | ASSERT_STMT
+            | SYNCHRONIZED_STMT | TRY_STMT | RESOURCE_LIST | RESOURCE | CATCH_CLAUSE
+            | FINALLY_CLAUSE | SWITCH_STMT | SWITCH_EXPR | SWITCH_BLOCK | SWITCH_CASE
+            | LABELED_STMT | NAME_EXPR | PAREN_EXPR | FIELD_ACCESS | ARG_LIST | DIM_EXPR
+            | ARRAY_ACCESS | UNARY_EXPR | POSTFIX_EXPR | BINARY_EXPR | ASSIGN_EXPR
+            | CONDITIONAL_EXPR | INSTANCEOF_EXPR | CAST_EXPR | METHOD_REF => true,
+            _ => false,
+        }
+    })
 }
 
 /// A type that inference sees the same way, unless it captures a wildcard or infers the rest.

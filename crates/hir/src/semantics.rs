@@ -696,8 +696,11 @@ impl<'db> Semantics<'db> {
         };
         match parent.kind() {
             SyntaxKind::CLASS_TYPE => {
-                // `new Foo(...)` 里的类名优先指向被选中的构造器
-                if let Some(def) = body_resolution() {
+                // `new Foo(...)` 里的类名优先指向被选中的构造器。别处的类型，推断不记录它指向什么
+                let new = parent
+                    .parent()
+                    .is_some_and(|it| it.kind() == SyntaxKind::NEW_EXPR);
+                if let Some(def) = new.then(body_resolution).flatten() {
                     return Some(def);
                 }
                 let class_ty = ast::ClassType::cast(parent)?;
